@@ -81,6 +81,9 @@ button interrupts the running command. Full-screen programs such as `vim` need a
   reader's probe is an exclusive non-blocking one.
 - Git metadata written by Freehand (`objects/info/alternates`, `info/exclude`, the workdir marker) uses LF even on
   Windows. Git does not trim a CR from an alternates path.
+- A working directory that contains Freehand's own home (`FREEHAND_HOME` inside a project, or a project inside the
+  default `~/.freehand`) never snapshots Freehand's files: the snapshot store lives there, so a checkpoint would copy
+  the previous checkpoints into itself and grow with every save.
 - Command output from native Windows programs is normalised from CRLF to LF before the model and the interfaces read it.
 - Settings and session files are replaced atomically. Windows refuses a rename while a reader has the file open
   (WinError 5/32) where other platforms replace it at once, so a save waits for the reader instead of failing; each

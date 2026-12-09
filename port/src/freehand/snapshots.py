@@ -134,12 +134,53 @@ class Snapshots:
                 (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n",
                                                       encoding="utf-8", newline="\n")
                 self._borrow_objects()
+            self._exclude_freehand_files()
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
             unborn = [p for p in self._leave_out_large() if not self._has_commit(p)]
             self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn))
             self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
             return self._git("rev-parse", "HEAD").strip()
+
+    def _freehand_paths_in_workdir(self) -> list[str]:
+        """Freehand's own folders when they are inside the working directory, as gitignore-style patterns.
+
+        A working directory that contains the snapshot store would otherwise snapshot the store itself: every
+        checkpoint stores the previous checkpoint's objects, and the repository grows without bound (and each
+        checkpoint copies it again). Files Freehand keeps are never part of what a person edits."""
+        try:
+            from freehand.runtime.auth import home
+        except ImportError:                          # pragma: no cover  (the runtime copied without its package)
+            home = None
+        patterns = []
+        for folder in (home() if home else None, self.git_dir):
+            if folder is None:
+                continue
+            try:
+                relative = folder.resolve().relative_to(self.workdir.resolve())
+            except (ValueError, OSError):
+                continue
+            if str(relative) in (".", ""):
+                continue
+            pattern = f"/{relative.as_posix().rstrip('/')}/"
+            if pattern not in patterns:
+                patterns.append(pattern)
+        return patterns
+
+    def _exclude_freehand_files(self) -> None:
+        patterns = self._freehand_paths_in_workdir()
+        if not patterns:
+            return
+        path = self.git_dir / "info" / "exclude"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            known = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            known = []
+        missing = [p for p in patterns if p not in known]
+        if missing:
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(missing) + "\n")
 
     def _borrow_objects(self) -> None:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""

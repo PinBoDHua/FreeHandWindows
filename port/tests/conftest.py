@@ -80,8 +80,11 @@ def pytest_runtest_makereport(item, call):
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
-    """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers)."""
-    home = tmp_path / "freehand-home"
+    """Never read or write the real ~/.freehand (a real sign-in must not reach the fake servers).
+
+    The fake home sits beside the test's own folder, never inside it: sessions snapshot their working directory, and a
+    home inside it would put the snapshot store into its own snapshots (each checkpoint copying the last one)."""
+    home = tmp_path.parent / f"{tmp_path.name}-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):

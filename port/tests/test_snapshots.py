@@ -50,6 +50,26 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
 
 
+def test_a_snapshot_store_inside_the_working_directory_is_never_snapshotted(tmp_path, monkeypatch):
+    work = tmp_path / "project"
+    work.mkdir()
+    (work / "app.py").write_text("print('one')\n")
+    monkeypatch.setenv("FREEHAND_HOME", str(work / ".freehand"))
+    (tmp_path / "session").mkdir()
+    snaps = Snapshots(tmp_path / "session", work)
+    assert snaps.checkpoint("one")
+    (work / "app.py").write_text("print('two')\n")
+    assert snaps.checkpoint("two")
+    tracked = [p for p in snaps._git("ls-files", "-z").split("\0") if p]
+    assert "app.py" in tracked and not [p for p in tracked if p.startswith(".freehand/")]
+    before = len(list((snaps.git_dir / "objects").rglob("*")))
+    for number in range(3):
+        (work / f"more{number}.txt").write_text("x\n")
+        assert snaps.checkpoint(f"more {number}")
+    after = len(list((snaps.git_dir / "objects").rglob("*")))
+    assert after - before < 30          # the store did not copy itself into its own snapshots again
+
+
 def test_snapshots_never_touch_the_projects_own_repository(tmp_path):
     work = tmp_path / "repo"
     work.mkdir()
