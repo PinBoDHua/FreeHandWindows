@@ -58,6 +58,17 @@ def test_the_session_lock_is_outside_the_session_and_stable(tmp_path):
     assert "freehand-locks" in first.parts
 
 
+@pytest.mark.parametrize("sid", [r"nested\session", "D:session", "session:stream", "session.", "session "])
+def test_web_session_ids_must_be_single_windows_directory_names(tmp_path, monkeypatch, sid):
+    from freehand import server, session
+
+    hub = server.Hub(tmp_path)
+    monkeypatch.setattr(session, "sessions_dir", lambda: pytest.fail("Invalid ID reached the filesystem"))
+    with pytest.raises(server.ApiError, match="No such session"):
+        hub.controller(sid)
+    assert not hub.controllers
+
+
 def test_conpty_is_reported_on_supported_windows():
     assert isinstance(host.conpty_supported(), bool)
 

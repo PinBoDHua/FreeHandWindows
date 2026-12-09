@@ -13,6 +13,7 @@ import re
 import subprocess
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -596,24 +597,28 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        with (d / "session.json").open(encoding="utf-8") as f:
+            data = json.load(f)
+            updated = os.fstat(f.fileno()).st_mtime
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        with (d / ".state" / "meta.json").open(encoding="utf-8") as f:
+            meta = json.load(f)
+            if isinstance(meta, dict) and meta:
+                updated = os.fstat(f.fileno()).st_mtime
     except (FileNotFoundError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
     data["turns"] = meta.get("turn", 0)
-    data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
+    data["updated"] = updated
     # when the person last sent a message: what lists are ordered by, so a session does not move while it works
     try:
-        records = json.loads((d / "messages.json").read_text(encoding="utf-8"))
-        data["asked"] = float(records[-1]["time"]) if records else 0.0
-        data["has_messages"] = bool(records)
+        messages = d / "messages.json"
+        data["asked"], data["has_messages"] = _message_summary(messages, _file_version(messages))
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
         data["asked"], data["has_messages"] = 0.0, False
     data["asked"] = data["asked"] or data["updated"]
@@ -623,12 +628,21 @@ def info(d: Path) -> dict[str, Any]:
     return data
 
 
-def _transcript_items(d: Path) -> list[dict[str, Any]]:
+def _file_version(path: Path) -> tuple[int, ...]:
+    # Detect both in-place edits and atomic replacement by another Freehand process.
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=4096)
+def _message_summary(path: Path, _version: tuple[int, ...]) -> tuple[float, bool]:
+    records = json.loads(path.read_text(encoding="utf-8"))
+    return (float(records[-1]["time"]), True) if records else (0.0, False)
+
+
+def _transcript_items(path: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
-    try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError, OSError):
-        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
     items = data.get("items") if isinstance(data, dict) else data
     if not isinstance(items, list):
         return []
@@ -637,7 +651,16 @@ def _transcript_items(d: Path) -> list[dict[str, Any]]:
 
 def first_user_text(d: Path) -> str:
     """The person's first words in the session, without the context block that precedes them."""
-    for it in _transcript_items(d):
+    path = d / "transcript.json"
+    try:
+        return _transcript_title(path, _file_version(path))
+    except (OSError, ValueError):
+        return ""
+
+
+@lru_cache(maxsize=4096)
+def _transcript_title(path: Path, _version: tuple[int, ...]) -> str:
+    for it in _transcript_items(path):
         if it.get("role") == "user":
             content = it.get("content") or []
             # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
@@ -669,7 +692,7 @@ def all_sessions() -> list[dict[str, Any]]:
     root = sessions_dir()
     if not root.is_dir():
         return []
-    found = [info(d) for d in root.iterdir() if d.is_dir() and (d / "session.json").exists()]
+    found = [info(d) for d in root.iterdir() if d.is_dir()]
     return sorted((s for s in found if s.get("turns") or s.get("has_messages")), key=lambda s: s["asked"],
                   reverse=True)
 
@@ -690,7 +713,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 
     from freehand.runtime.agent import Agent
     if items is None:
-        items = _transcript_items(d)
+        try:
+            items = _transcript_items(d / "transcript.json")
+        except (OSError, ValueError):
+            items = []
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)

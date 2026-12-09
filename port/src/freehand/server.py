@@ -304,10 +304,13 @@ class Hub:
         return self.folder(data.get("cwd"))
 
     def controller(self, sid: str) -> Controller:
+        if (not sid or sid == ".." or Path(sid).name != sid or "\0" in sid
+                or (os.name == "nt" and (":" in sid or sid.endswith((" ", "."))))):
+            raise ApiError(404, "No such session.")
         with self.lock:
             if sid not in self.controllers:
                 d = session.sessions_dir() / sid
-                if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
+                if not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
                 self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
             return self.controllers[sid]

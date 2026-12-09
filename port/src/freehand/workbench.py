@@ -410,22 +410,22 @@ class Workbench:
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
         c, cwd = self.context(data)
         if action == "files":
-            base = c.dir if data.get("root") == "session" else cwd
+            base = c.dir.resolve() if data.get("root") == "session" else cwd
             folder = inside(base, data.get("path") or ".")
             require(folder.is_dir(), "Select a directory.")
             rows = []
             for path in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
                 if len(rows) >= 2000:
                     break
-                if path.name == ".git" or not (path.resolve() == base or base in path.resolve().parents):
+                if path.name == ".git" or not path.resolve().is_relative_to(base):
                     continue
                 try:
                     stat = path.stat()
-                    rows.append({"name": path.name, "path": str(path), "directory": path.is_dir(),
+                    rows.append({"name": path.name, "path": path.as_posix(), "directory": path.is_dir(),
                                  "bytes": stat.st_size, "modified": stat.st_mtime, "symlink": path.is_symlink()})
                 except OSError:
                     pass
-            return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
+            return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": len(rows) == 2000}
         if action == "git":
             return git_status(cwd)
         if action == "git-commit":
@@ -450,8 +450,11 @@ class Workbench:
                             *(["--cached"] if staged else []), "--", path)
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
         if action == "terminals":
-            return {"items": [t.read(int(data.get("after") or 0)) for t in self.terminals.values()
-                              if t.owner == c.dir.name and (not data.get("id") or data["id"] == t.id)]}
+            tid = data.get("id")
+            terms = (self.terminals.get(tid),) if tid else list(self.terminals.values())
+            after, include_output = int(data.get("after") or 0), data.get("summary") != "1"
+            return {"items": [t.read(after, include_output=include_output) for t in terms
+                              if t is not None and t.owner == c.dir.name]}
         if action == "csv":
             path = inside(cwd, data.get("path", ""))
             require(path.is_file() and path.stat().st_size <= 2_000_000, "CSV preview is limited to 2 MB.")

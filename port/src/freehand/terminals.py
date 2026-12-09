@@ -12,15 +12,19 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
+
+OUTPUT_LIMIT = 1_000_000
 
 
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
         self.lock = threading.Lock()
-        self.output, self.offset = "", 0
+        self._chunks: deque[str] = deque()
+        self._length = self._cursor = 0
         self.started = time.time()
         self.pty = None
         self._pipe_mode = False
@@ -80,8 +84,8 @@ class Terminal:
         self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env,
                                         **host.group_kwargs())
-        self.output = ("[Freehand] This Windows session does not provide a working pseudo console; "
-                       "this terminal is line-based.\r\n")
+        self._append_output("[Freehand] This Windows session does not provide a working pseudo console; "
+                            "this terminal is line-based.\r\n")
 
     def _read(self) -> None:
         decoder = codecs.getincrementaldecoder(self._encoding)("replace")
@@ -122,17 +126,36 @@ class Terminal:
                 os.close(self.fd)
 
     def _append_output(self, text: str) -> None:
+        if not text:
+            return
         with self.lock:
-            self.output += text
-            cut = max(0, len(self.output) - 1_000_000)
-            self.output = self.output[cut:]
-            self.offset += cut
+            # Bound the chunk count even when a shell produces output one keystroke at a time.
+            if self._chunks and len(self._chunks[-1]) + len(text) <= 4096:
+                self._chunks[-1] += text
+            else:
+                self._chunks.append(text)
+            self._length += len(text)
+            self._cursor += len(text)
+            cut = self._length - OUTPUT_LIMIT
+            if cut > 0:
+                self._length = OUTPUT_LIMIT
+                while cut >= len(self._chunks[0]):
+                    cut -= len(self._chunks.popleft())
+                if cut:
+                    self._chunks[0] = self._chunks[0][cut:]
 
-    def read(self, after: int = 0) -> dict[str, Any]:
+    def read(self, after: int = 0, *, include_output: bool = True) -> dict[str, Any]:
         with self.lock:
+            remaining = min(self._length, self._cursor - after) if include_output else 0
+            chunks = []
+            for chunk in reversed(self._chunks):
+                if remaining <= 0:
+                    break
+                chunks.append(chunk[-remaining:])
+                remaining -= len(chunk)
             return {"id": self.id, "cwd": self.cwd, "owner": self.owner, "started": self.started, "name": self.name,
-                    "output": self.output[max(0, after - self.offset):], "reset": after < self.offset,
-                    "cursor": self.offset + len(self.output), "exit": self.process.poll(),
+                    "output": "".join(reversed(chunks)), "reset": after < self._cursor - self._length,
+                    "cursor": self._cursor, "exit": self.process.poll(),
                     "mode": "line" if self._pipe_mode else "pty"}
 
     def write(self, text: str) -> None:

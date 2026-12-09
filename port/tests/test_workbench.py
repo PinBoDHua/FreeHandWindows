@@ -218,6 +218,39 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
 
 
+def test_terminal_reads_return_only_retained_output_after_the_cursor(client, monkeypatch):
+    from types import SimpleNamespace
+
+    from freehand import terminals
+
+    def start(term, cwd):
+        term.process = SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(terminals.Terminal, "_start_windows", start)
+    monkeypatch.setattr(terminals.Terminal, "_start_posix", start)
+    monkeypatch.setattr(terminals.Terminal, "_read", lambda term: None)
+    sid, other = create(client), create(client, True)
+    term = terminals.Terminal(client.hub.cwd, sid)
+    client.hub.workbench.terminals[term.id] = term
+    old = "旧" * terminals.OUTPUT_LIMIT
+    term._append_output(old)
+    before = term.read()["cursor"]
+    term._append_output("新🪴")
+    term._append_output("了")
+
+    status, entries = get(client, "terminals", sid, summary=1)
+    assert status == 200
+    entry, = entries["items"]
+    assert entry["output"] == "" and entry["cursor"] == before + 3
+    status, entries = get(client, "terminals", sid, id=term.id, after=before)
+    assert status == 200 and entries["items"][0]["output"] == "新🪴了"
+    assert not entries["items"][0]["reset"]
+    retained = term.read(after=1)
+    assert retained["reset"] and retained["output"] == old[3:] + "新🪴了"
+    assert term.read(after=retained["cursor"] + 1)["output"] == ""
+    assert not get(client, "terminals", other, id=term.id)[1]["items"]
+
+
 def test_safe_undo_preserves_other_files_and_refuses_same_file_edit(client):
     sid = create(client)
     c = client.hub.controller(sid)

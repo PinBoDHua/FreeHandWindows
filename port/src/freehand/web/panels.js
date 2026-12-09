@@ -504,7 +504,7 @@
 
   const terminal = (() => {
     let list = [], current = null, cursor = 0, polling = null, timer = 0, owner = "", lastOutput = 0;
-    let revision = 0, loading = null, creating = null;
+    let revision = 0, selection = 0, loading = null, creating = null;
     const starting = new Map();
     const submitting = new Set();
     const live = (version, sid) => version === revision && sid === view.session && !dock.hidden;
@@ -526,7 +526,7 @@
     }
     function draw() { T.render(screen, screenNode); }
     function choose(t) {
-      current = t; cursor = 0;
+      current = t; cursor = 0; selection += 1;
       keys.value = "";
       keys.classList.toggle("line", t.mode === "line");
       keys.placeholder = t.mode === "line" ? tr("Type a command and press Enter", "输入命令后按回车") : "";
@@ -535,20 +535,22 @@
     }
     async function poll() {
       if (!current || dock.hidden) return;
-      const id = current.id, sid = owner, version = revision;
-      const request = `${version}:${id}`;
+      const id = current.id, sid = owner, version = revision, chosen = selection;
+      const active = () => live(version, sid) && current?.id === id && selection === chosen;
+      const request = `${version}:${chosen}`;
       if (polling === request) return;
       polling = request;
       try {
         const found = (await get("terminals", { session: sid, id, after: cursor })).items[0];
-        if (!found || !live(version, sid) || current?.id !== id) return;
+        if (!found || !active()) return;
         if (found.reset) screen.reset();
         if (found.output) { screen.write(found.output); lastOutput = Date.now(); draw(); }
         cursor = found.cursor;
         const location = (found.mode === "line" ? `${tr("Line mode", "行模式")} · ` : "") + short(found.cwd);
-        status.textContent = found.exit === null || found.exit === undefined ? location
+        const label = found.exit === null || found.exit === undefined ? location
           : `${tr("Exited", "已退出")} (${found.exit}) · ${short(found.cwd)}`;
-      } catch (err) { if (live(version, sid)) status.textContent = err.message; }
+        if (status.textContent !== label) status.textContent = label;
+      } catch (err) { if (active()) status.textContent = err.message; }
       finally { if (polling === request) polling = null; }
     }
     const tick = () => {
@@ -599,7 +601,7 @@
         return;
       }
       if (owner !== sid) { owner = sid; current = null; }
-      const found = await get("terminals", { session: sid });
+      const found = await get("terminals", { session: sid, summary: "1" });
       if (!live(version, sid)) return;
       list = found.items;
       if (!list.length) { await start(null, null, version); return; }

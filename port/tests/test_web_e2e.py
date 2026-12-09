@@ -88,11 +88,13 @@ class CDPPage:
         deadline = time.time() + 30.0
         port = 0
         while time.time() < deadline:
-            if port_file.is_file():
+            try:
                 lines = port_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                if lines and lines[0].strip().isdigit():
-                    port = int(lines[0].strip())
-                    break
+            except (FileNotFoundError, PermissionError):
+                lines = []  # Windows may still have the file open for exclusive writing.
+            if lines and lines[0].strip().isdigit():
+                port = int(lines[0].strip())
+                break
             if self.proc.poll() is not None:
                 err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
                 raise RuntimeError(f"Chrome exited early: {err[:500]}")

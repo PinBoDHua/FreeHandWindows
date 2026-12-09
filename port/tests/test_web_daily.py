@@ -135,6 +135,24 @@ def test_repeated_terminal_open_does_not_create_multiple_shells(daily):
     assert daily.eval("held.filter(r => !r.body).length") == 1
 
 
+def test_switching_back_to_a_terminal_ignores_the_old_poll(daily):
+    terminal_requests(daily)
+    daily.eval("void freehandPanels.terminal.show()")
+    assert "summary=1" in daily.eval("held[0].path")
+    daily.eval("window.shells = ['first', 'second'].map(id => ({id, name: id, cwd:'/tmp', mode:'line'})); "
+               "held[0].resolve({items: shells})")
+    daily.wait_for("held.some(r => r.path.includes('id=first'))")
+    daily.eval("window.oldPoll = held.find(r => r.path.includes('id=first')); "
+               "document.querySelectorAll('.term-tab button:first-child')[1].click(); "
+               "document.querySelectorAll('.term-tab button:first-child')[0].click()")
+    daily.wait_for("held.filter(r => r.path.includes('id=first')).length === 2")
+    daily.eval("held.filter(r => r.path.includes('id=first'))[1].resolve({items: "
+               "[{...shells[0], output:'Current output', cursor:14}]}); "
+               "oldPoll.resolve({items: [{...shells[0], output:'Stale output', cursor:12}]})")
+    daily.wait_for("document.querySelector('.terminal-screen').textContent.includes('Current output')")
+    assert "Stale output" not in daily.eval("document.querySelector('.terminal-screen').textContent")
+
+
 @pytest.mark.parametrize("stage", ["list", "start"])
 def test_terminal_late_response_stays_with_its_original_conversation(daily, client, stage):
     second = wb.create(client, True)

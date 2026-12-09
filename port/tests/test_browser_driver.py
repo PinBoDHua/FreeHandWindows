@@ -1,4 +1,7 @@
 """A broken browser should fail before an entire shard, without leaving child processes behind."""
+import io
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,6 +16,30 @@ def test_browser_connects(chrome_binary):
         assert page.eval('1 + 1') == 2
     finally:
         page.close()
+
+
+def test_devtools_port_reader_retries_until_the_browser_releases_the_file(tmp_path, monkeypatch):
+    port_file = tmp_path / 'DevToolsActivePort'
+    port_file.write_text('9222\n', encoding='utf-8')
+    read_text = Path.read_text
+    locked = True
+
+    def read(path, *args, **kwargs):
+        nonlocal locked
+        if path == port_file and locked:
+            locked = False
+            raise PermissionError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', read)
+    target = 'ws://127.0.0.1:9222/devtools/page/test'
+    payload = json.dumps([{"type": "page", "webSocketDebuggerUrl": target}]).encode()
+    monkeypatch.setattr(e2e.urllib.request, 'urlopen', Mock(return_value=io.BytesIO(payload)))
+    page = object.__new__(e2e.CDPPage)
+    page.user_dir = str(tmp_path)
+    page.proc = SimpleNamespace(poll=lambda: None)
+    assert page._wait_ws_url() == target
+    assert not locked
 
 
 @pytest.mark.parametrize('failed', ['connect', 'Runtime.enable', 'Page.enable', 'Log.enable', 'Emulation.setEmulatedMedia'])

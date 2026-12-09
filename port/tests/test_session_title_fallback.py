@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -78,3 +80,35 @@ def test_edge_case_title_keeps_other_projects_listed_and_forks_without_changing_
     assert session.info(branch)["title"] == f"{expected or 'Untitled'} (branch)"
     assert json.loads((branch / "transcript.json").read_text(encoding="utf-8")) == json.loads(before)
     assert (saved / "transcript.json").read_bytes() == before
+
+
+def test_refresh_reuses_history_summaries_until_the_files_change(tmp_path, monkeypatch):
+    saved = saved_session(tmp_path, "Old title")
+    reads = []
+    read_text = Path.read_text
+
+    def tracked(path, *args, **kwargs):
+        if path.parent == saved and path.name in ("messages.json", "transcript.json"):
+            reads.append(path.name)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracked)
+    assert session.all_sessions()[0]["title"] == "Old title"
+    assert session.all_sessions()[0]["asked"] == 1
+    assert reads == ["messages.json", "transcript.json"]
+
+    # Replacing a history file can preserve both the length and the modification time.
+    history = saved / "messages.json"
+    stamp = history.stat()
+    replacement = saved / "replacement.json"
+    replacement.write_text('[{"time": 2, "text": "hello"}]', encoding="utf-8")
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(history)
+    (saved / "transcript.json").write_text(
+        '[{"role": "user", "content": "New title edited on disk"}]', encoding="utf-8")
+
+    row, = session.all_sessions()
+    assert (row["asked"], row["title"]) == (2, "New title edited on disk")
+    assert reads == ["messages.json", "transcript.json"] * 2
+    history.unlink()
+    assert not session.all_sessions()
