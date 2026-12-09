@@ -1308,6 +1308,7 @@ class _LoopbackServer(ThreadingHTTPServer):
     # Windows' SO_REUSEADDR lets a second process bind a port that is already in use: two `freehand web --port N`
     # would both start, and the second address would be answered by the first. Only POSIX needs the flag to rebind.
     allow_reuse_address = os.name != "nt"
+    request_queue_size = 64            # a page loads images, styles and a stream at once; the default backlog of 5 refuses some
 
 
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:

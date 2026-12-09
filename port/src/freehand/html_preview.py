@@ -23,6 +23,7 @@ ASSET_MAX = 30_000_000
 
 class _PreviewServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"          # Windows: a port already taken is a failure, not a shared one
+    request_queue_size = 64                        # a preview page asks for its styles, scripts and images at once
 
 
 class HTMLPreviews:

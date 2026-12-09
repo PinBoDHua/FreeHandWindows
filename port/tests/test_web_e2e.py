@@ -149,13 +149,18 @@ class CDPPage:
     def navigate(self, url: str) -> None:
         self.call("Page.navigate", {"url": url})
         ready = "document.readyState === 'complete' && Boolean(document.getElementById('app'))"
-        try:
-            self.wait_for(ready)
-        except AssertionError:
-            # A loaded Windows machine occasionally loses the first navigation (Chrome is up and answers CDP, the page
-            # stays blank). One reload is enough; a page that is really broken fails the second wait as well.
-            self.call("Page.reload", {"ignoreCache": True})
-            self.wait_for(ready, timeout=20)
+        for attempt in range(3):
+            try:
+                self.wait_for(ready, timeout=15 if attempt == 0 else 20)
+                return
+            except AssertionError:
+                # A loaded Windows machine occasionally loses a navigation (Chrome answers CDP, the page stays blank;
+                # the listen backlog could refuse a burst of connections). Reload and let the page try again; a page
+                # that is really broken still fails the last wait.
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
+                self.call("Page.reload", {"ignoreCache": True})
 
     def set_viewport(self, width: int, height: int) -> None:
         self.call("Emulation.setDeviceMetricsOverride", {

@@ -282,6 +282,7 @@ class _CallbackServer(ThreadingHTTPServer):
     # A loopback that another process can take over is worse than a failed start: Windows' SO_REUSEADDR would let
     # another process bind the port the browser is about to call back on.
     allow_reuse_address = os.name != "nt"
+    request_queue_size = 16
 
 
 class _Callback:
