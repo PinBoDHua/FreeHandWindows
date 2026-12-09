@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from browser_ui import review_screenshots
+from browser_ui import click, key, review_screenshots
 from test_no_project import record
 import test_web_e2e as e2e
 from test_web_workbench import start
@@ -12,6 +12,24 @@ import test_workbench as wb
 
 chrome_page = e2e.chrome_page
 client = wb.client
+
+
+def test_windows_application_menu_opens_from_the_header(client, chrome_page):
+    chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
+        "source": "window.freehandDesktop = { platform: 'win32', showAppMenu(x, y) {"
+                  "window.menuPoint = [x, y]; return new Promise(resolve => { window.closeAppMenu = resolve; }); } };",
+    })
+    start(chrome_page, client, wb.create(client, True))
+    chrome_page.eval("freehandLanguage('zh'); $('app-menu').focus()")
+    button = "$('app-menu')"
+    assert chrome_page.eval(f"{button}.getAttribute('aria-label')") == "应用菜单"
+    assert chrome_page.eval(f"{button}.closest('.head-tools') !== null")
+    for activate in (lambda: key(chrome_page, "Enter"), lambda: click(chrome_page, "#app-menu")):
+        activate()
+        chrome_page.wait_for(f"{button}.getAttribute('aria-expanded') === 'true' && Boolean(window.menuPoint)")
+        assert chrome_page.eval(f"menuPoint[1] > {button}.getBoundingClientRect().bottom")
+        chrome_page.eval("closeAppMenu()")
+        chrome_page.wait_for(f"{button}.getAttribute('aria-expanded') === 'false'")
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

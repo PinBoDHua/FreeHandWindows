@@ -733,6 +733,25 @@ def test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_tak
     assert there in [path for path, _ in listed()]
 
 
+def test_overview_uses_one_git_root_for_project_and_trust(tmp_path, monkeypatch):
+    folder = tmp_path / "subfolder"
+    folder.mkdir()
+    roots = []
+
+    def git_root(cwd):
+        roots.append(cwd)
+        return tmp_path
+
+    monkeypatch.setattr(session, "git_root", git_root)
+    session.set_trust(folder, False)
+    roots.clear()
+    overview = server.Hub(tmp_path).overview(folder)
+    assert roots == [folder.resolve()]
+    assert overview["project"] == str(tmp_path)
+    assert overview["git"] is True
+    assert overview["trust"] is False
+
+
 def test_shift_enter_in_a_list_starts_the_next_item(tmp_path):
     """The composer's list continuation, run as it ships (node is not a dependency; skipped without it)."""
     import shutil

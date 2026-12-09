@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -352,8 +353,8 @@ class Hub:
         shown = [p for p in list(rows) + fresh if p not in hidden]
         # two folders of one name (~/a/proj, ~/b/proj) read as two "proj": the one above tells them apart
         names = [Path(p).name or p for p in shown]
-        twice = {n for n in names if names.count(n) > 1}
-        return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if n in twice and Path(p).parent.name else n,
+        counts = Counter(names)
+        return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if counts[n] > 1 and Path(p).parent.name else n,
                  "missing": not Path(p).is_dir(),
                  "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
                  "count": len(rows.get(p, [])), "archived": archived.get(p, 0)}
@@ -454,6 +455,9 @@ class Hub:
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
+        folder = cwd.resolve() if cwd else None
+        git_root = session.git_root(folder) if folder else None
+        project = str(git_root or folder) if folder else None
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
@@ -461,13 +465,13 @@ class Hub:
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
                 "projects": projects, "projects_total": total, "pinned": pinned,
-                "trust": session.trust(cwd) if cwd else None, "project": session.project_key(cwd) if cwd else None,
+                "trust": session.project_trust(settings, project) if project else None, "project": project,
                 "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),
                 "theme": settings.get("web_theme") or "dark",
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way
                 "show_thinking": settings.get("show_thinking") or "full",
-                "ready": self.ready(settings), "git": bool(cwd and session.git_root(cwd) is not None)}
+                "ready": self.ready(settings), "git": git_root is not None}
 
     def ready(self, settings: dict[str, Any]) -> bool:
         """Whether a new session would have something to sign its requests with."""

@@ -212,6 +212,15 @@ def test_chinese_covers_the_settings_pages_and_the_pickers(page):
         assert english not in text, english
 
 
+def test_only_changed_interface_is_translated_during_a_reply(page):
+    page.eval("freehandLanguage('zh'); show({type:'assistant', text:'Application menu'}); "
+              "$('hide-side').title = 'Application menu'")
+    page.wait_for("$('hide-side').title === '应用菜单'")
+    assert page.eval("log.querySelector('.say p').textContent") == "Application menu"
+    page.eval("freehandLanguage('en')")
+    assert page.eval("$('hide-side').title") == "Application menu"
+
+
 def test_a_reply_flows_in_at_a_pace_a_person_can_read(page, tmp_path):
     # A burst from the model is not shown in one go: it flows in over a second or so, keeps flowing after its block
     # has ended, and is only then finished off (its copy button). Stopped, what it had is there at once.

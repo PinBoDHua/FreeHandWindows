@@ -1,6 +1,7 @@
 // UI chrome only. Messages, code, paths, terminal output and model/provider diagnostics are never translated.
 (() => {
   const zh = {
+    "Application menu": "应用菜单",
     "Saved connections": "已保存的连接", "Connection name": "连接名称", "Service preset": "服务预设",
     "Context window": "上下文窗口", "Output token limit": "输出 Token 上限",
     "Override model ID": "覆盖模型 ID", "Override reasoning_effort": "覆盖推理强度",
@@ -524,9 +525,11 @@
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
-  function update() {
-    scheduled = false;
-    for (const root of document.querySelectorAll(roots)) {
+  const attributes = ["placeholder", "aria-label", "title"];
+  const labeled = "[placeholder],[aria-label],[title]";
+  function update(regions) {
+    for (const root of regions) {
+      if (!root.isConnected || root.closest(excluded)) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
@@ -539,30 +542,50 @@
         const value = language === "zh" ? translated : source;
         if (node.nodeValue !== value) node.nodeValue = value;
       }
-      for (const node of root.querySelectorAll("[placeholder],[aria-label],[title]")) {
+      const nodes = [...root.querySelectorAll(labeled)];
+      if (root.matches(labeled)) nodes.push(root);
+      for (const node of nodes) {
         if (node.closest(excluded)) continue;
-        for (const key of ["placeholder", "aria-label", "title"]) {
+        for (const key of attributes) {
           const originalKey = "data-i18n-" + key;
           const now = node.getAttribute(key);
-          let original = node.getAttribute(originalKey) || now;
+          const saved = node.getAttribute(originalKey);
+          let original = now === null ? null : saved || now;
           // set anew by the page since (a tooltip that says what is current): that is the original now
           if (now !== null && now !== original && now !== translate(original)) original = now;
           // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
           const to = original === null ? null : translate(original);
           if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
-          node.setAttribute(originalKey, original);
-          node.setAttribute(key, language === "zh" ? to : original);
+          if (saved !== original) node.setAttribute(originalKey, original);
+          const value = language === "zh" ? to : original;
+          if (now !== value) node.setAttribute(key, value);
         }
       }
     }
   }
-  const observer = new MutationObserver(() => {
-    if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
+  // Streaming answers can update every frame. Look for interface changes only in the affected subtrees.
+  const pending = new Set();
+  function queue(node) {
+    const region = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (!region?.isConnected || region.closest(excluded)) return;
+    if (region.closest(roots)) pending.add(region);
+    else for (const root of region.querySelectorAll(roots)) pending.add(root);
+  }
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "childList") {
+        for (const node of record.addedNodes) queue(node);
+      } else queue(record.target);
+    }
+    if (!scheduled && pending.size) {
+      scheduled = true;
+      requestAnimationFrame(() => { scheduled = false; update(pending); pending.clear(); });
+    }
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: attributes });
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
-    update();
+    update(document.querySelectorAll(roots));
   };
 })();

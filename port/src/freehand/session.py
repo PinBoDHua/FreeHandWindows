@@ -938,8 +938,13 @@ def project_key(cwd: Path) -> str:
 
 def trust(cwd: Path) -> bool | None:
     """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
-    projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
+    settings = load_settings()
+    return project_trust(settings, project_key(cwd)) if isinstance(settings.get("projects"), dict) else None
+
+
+def project_trust(settings: dict[str, Any], key: str) -> bool | None:
+    projects = settings.get("projects")
+    level = projects.get(key) if isinstance(projects, dict) else None
     # a value edited by hand into something else is asked about again, rather than stopping every session
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 

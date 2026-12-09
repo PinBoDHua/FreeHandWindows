@@ -254,6 +254,7 @@ function createWindow(url) {
     backgroundColor: nativeTheme?.shouldUseDarkColors ? "#0f0f11" : "#ffffff",
     // on macOS the page draws its own top edge and the window's buttons sit in the sidebar
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
+    ...(process.platform === "win32" ? { autoHideMenuBar: true } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
                       sandbox: true },
   });
@@ -291,14 +292,17 @@ function createWindow(url) {
           "({title: document.title, page: Boolean(document.getElementById('app')), " +
           "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
           "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
+          "menuButton: Boolean(document.getElementById('app-menu')), " +
           "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
           "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
           "signedIn: !location.search.includes('token=')})");
+        if (process.platform === "win32") report.menuBarVisible = win.isMenuBarVisible();
         if (process.env.FREEHAND_DESKTOP_SHOT) {
           fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
         }
         console.log(JSON.stringify(report));
-        process.exitCode = report.page && report.ready && report.bridge === "function" ? 0 : 1;
+        const menuReady = process.platform !== "win32" || (report.menuButton && !report.menuBarVisible);
+        process.exitCode = report.page && report.ready && report.bridge === "function" && menuReady ? 0 : 1;
       } catch (error) {
         console.error(error.message);
         process.exitCode = 1;
@@ -337,6 +341,17 @@ function createWindow(url) {
 }
 
 ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
+ipcMain.handle("show-app-menu", (event, x, y) => {
+  assertTrusted(event);
+  if (process.platform !== "win32" || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const menu = Menu.getApplicationMenu();
+  if (!menu) return;
+  const zoom = win.webContents.getZoomFactor();
+  const [width, height] = win.getContentSize();
+  const clamp = (value, size) => Math.max(0, Math.min(size - 1, Math.round(value * zoom)));
+  return new Promise((resolve) => menu.popup({ window: win, x: clamp(x, width), y: clamp(y, height),
+    callback: () => resolve() }));
+});
 ipcMain.handle("last-folder", (event) => { assertTrusted(event); return selectedFolder(); });
 ipcMain.on("folder", (event, folder) => { if (trusted(event)) rememberFolder(folder); });
 ipcMain.on("focus", (event) => {                     // a notification of the page was clicked

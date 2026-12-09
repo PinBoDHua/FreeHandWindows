@@ -698,11 +698,13 @@ const syncLatest = () => {
   const b = $("latest");
   if (b) {
     b.hidden = (nearBottom() && fromBottom() < 140) || !view.session;
-    b.textContent = view.unseenContent ? "New content · Back to latest ↓" : "Back to latest ↓";
+    const label = view.unseenContent ? "New content · Back to latest ↓" : "Back to latest ↓";
+    if (b.dataset.label !== label) { b.dataset.label = label; b.textContent = label; }
   }
 };
 let lastScrollTop = 0;                                // where the page last put it, or the person did
 const toBottom = () => {
+  if (view.replaying) return;                         // lay out and scroll once after the history is in place
   view.stuck = true;
   view.unseenContent = false;
   log.scrollTop = log.scrollHeight;
@@ -718,13 +720,14 @@ function followScroll() {
 
 function add(node, where) {
   if (!node.dataset.seq) node.dataset.seq = String(view.seq = (view.seq || 0) + 1);   // the order things came in
-  const stick = nearBottom();
   const parent = where || log;
   // while the model works its line stays last, at the foot of the turn: what comes in goes in above it
   const line = parent === log ? view.working || (log.lastElementChild?.matches(".turn.live") ? log.lastElementChild
     : null) : null;
   if (line && line !== node) log.insertBefore(node, line); else parent.appendChild(node);
-  if (stick) toBottom(); else syncLatest();
+  if (!view.replaying) {
+    if (nearBottom()) toBottom(); else syncLatest();
+  }
   return node;
 }
 
@@ -1128,15 +1131,25 @@ function setWorking(on) {
 function tick() {
   const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
   const title = titles[titles.length - 1];
-  if (title && title.dataset.label !== liveLabel()) {
-    title.dataset.label = liveLabel();
+  const label = liveLabel();
+  if (title && title.dataset.label !== label) {
+    title.dataset.label = label;
     title.classList.toggle("model-status", Boolean(liveDescription() && !view.state?.stopping));
-    title.textContent = liveLabel();
+    title.textContent = label;
   }
   const boxes = log.querySelectorAll(".turn.live > summary > .took");
   const took = boxes[boxes.length - 1];
-  if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
-  if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  if (took && view.turnStart) {
+    const elapsed = duration((Date.now() - view.turnStart) / 1000);
+    if (took.dataset.elapsed !== elapsed) { took.dataset.elapsed = elapsed; took.textContent = elapsed; }
+  }
+  if (view.tool) {
+    const status = view.tool.status, elapsed = duration((Date.now() - view.tool.started) / 1000);
+    if (status.dataset.elapsed !== elapsed) {
+      status.dataset.elapsed = elapsed;
+      status.textContent = `running · ${elapsed}`;
+    }
+  }
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1748,9 +1761,9 @@ function showEvent(ev) {
         view.text = paced(node, (raw) => renderMarkdown(node, raw), () => fillSay(node, node.dataset.raw));
         view.callNodes?.add(node);
         if (!view.replaying) freshly(node);           // it comes in softly, then grows as it is written
+        working("writing");
       }
       feed(view.text, ev.delta);
-      working("writing");
       break;
     case "assistant":
       closeBlocks();
@@ -5866,6 +5879,25 @@ $("settings").prepend(icon("gear"));
 const NEW_KEY = desktop ? `${MOD}N` : `⇧${MOD}O`;
 $("new").querySelector("kbd").textContent = NEW_KEY;
 if (desktop) document.documentElement.classList.add("desktop", desktop.platform === "darwin" ? "mac" : "other");
+if (desktop?.platform === "win32" && desktop.showAppMenu) {
+  const button = el("button", "icon");
+  button.id = "app-menu";
+  button.type = "button";
+  button.title = "Application menu";
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-haspopup", "menu");
+  button.setAttribute("aria-expanded", "false");
+  button.append(icon("menu"));
+  button.addEventListener("click", guard(async () => {
+    if (button.getAttribute("aria-expanded") === "true") return;
+    closeMenus();
+    const { left, bottom } = button.getBoundingClientRect();
+    button.setAttribute("aria-expanded", "true");
+    try { await desktop.showAppMenu(left, bottom + 4); }
+    finally { button.setAttribute("aria-expanded", "false"); }
+  }));
+  $("more").before(button);
+}
 
 // Safari/WebKit can emit keyCode 229 with isComposing === false when confirming an IME candidate.
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);

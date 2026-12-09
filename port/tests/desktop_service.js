@@ -14,7 +14,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness(first) {
+function harness(first, platform = "darwin") {
   const h = { outputs: [first], starts: [], loads: [], notices: [], events: [], pings: 0,
     health: { busy: true }, recovery: {}, saved: {}, flush: async () => true };
   const renderer = vm.createContext({
@@ -29,14 +29,17 @@ function harness(first) {
     } } },
   });
   class FakeWindow extends EventEmitter {
-    constructor() {
+    constructor(options) {
       super();
       h.window = this;
+      h.windowOptions = options;
       this.webContents = new EventEmitter();
+      this.webContents.getZoomFactor = () => 1.25;
       this.webContents.setWindowOpenHandler = () => {};
       this.webContents.getURL = () => this.url;
       this.webContents.executeJavaScript = async (script) => vm.runInContext(script, renderer);
     }
+    getContentSize() { return [800, 600]; }
     async loadURL(url) {
       h.events.push("load");
       h.loads.push(url);
@@ -49,7 +52,7 @@ function harness(first) {
     isDestroyed() { return false; }
   }
   const context = vm.createContext({
-    __dirname: root, URL, AbortSignal, process: { env: { FREEHAND_BIN: "/fake/freehand" }, platform: "darwin" },
+    __dirname: root, URL, AbortSignal, process: { env: { FREEHAND_BIN: "/fake/freehand" }, platform },
     setTimeout() { return 1; }, clearTimeout() {},
     setInterval(fn, ms) { assert.equal(ms, 60_000); h.tick = fn; },
     async fetch(url, options) {
@@ -68,7 +71,9 @@ function harness(first) {
     require(name) {
       if (name === "electron") return {
         app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
-        BrowserWindow: FakeWindow, ipcMain: { on() {}, handle() {} },
+        BrowserWindow: FakeWindow,
+        ipcMain: { on() {}, handle(name, handler) { if (name === "show-app-menu") h.showMenu = handler; } },
+        Menu: { getApplicationMenu: () => ({ popup: (options) => { h.popup = options; } }) },
       };
       if (name === "node:fs") return { readFileSync(file) {
         assert.equal(file, path.join("/unused", "state.json"));
@@ -119,6 +124,23 @@ function harness(first) {
 }
 
 async function check() {
+  {
+    const h = harness({ url: NEW, stale: false }, "win32");
+    await h.launch();
+    assert.equal(h.windowOptions.autoHideMenuBar, true);
+    const event = { sender: h.window.webContents, senderFrame: { url: NEW } };
+    assert.throws(() => h.showMenu({ ...event, senderFrame: { url: "https://example.test" } }, 20, 40), /Untrusted/);
+    assert.equal(h.showMenu(event, NaN, 40), undefined);
+    let closed = false;
+    const opened = h.showMenu(event, 20, 40).then(() => { closed = true; });
+    assert.equal(h.popup.window, h.window);
+    assert.deepEqual([h.popup.x, h.popup.y], [25, 50]);
+    assert.equal(closed, false);
+    h.popup.callback();
+    await opened;
+    assert.equal(closed, true);
+  }
+
   for (const stale of [false, undefined]) {
     const h = harness({ url: NEW, stale });
     await h.launch();
