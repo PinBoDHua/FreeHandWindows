@@ -82,6 +82,9 @@ button interrupts the running command. Full-screen programs such as `vim` need a
 - Git metadata written by Freehand (`objects/info/alternates`, `info/exclude`, the workdir marker) uses LF even on
   Windows. Git does not trim a CR from an alternates path.
 - Command output from native Windows programs is normalised from CRLF to LF before the model and the interfaces read it.
+- Settings and session files are replaced atomically. Windows refuses a rename while a reader has the file open
+  (WinError 5/32) where other platforms replace it at once, so a save waits for the reader instead of failing; each
+  writer uses a temporary name of its own, so two saves of one session cannot publish each other's bytes.
 - File lists shown to the page and `@` completion use `/` separators on every platform.
 - A Windows account protects `~/.freehand` with its profile ACLs; `stat` mode bits (`0600`) are a POSIX concept and
   `freehand doctor` reports the ACL situation instead.

@@ -341,9 +341,16 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    # Several threads or processes can save one session file, and Windows refuses a rename over a file another
+    # handle has open: a temporary name of its own and host.replace_file keep the write atomic there too.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_bytes(raw)
-    os.replace(tmp, path)
+    try:
+        _host.replace_file(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     return raw
 
 

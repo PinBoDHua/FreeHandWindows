@@ -12,6 +12,8 @@ WSL2。
   `~/.freehand/mcp/`（由用户配置目录的 ACL 保护），空闲 5 分钟后自动退出并删除状态文件；启动失败时同一目录会留下日志。
 - Git Bash / mintty 检测改为识别 MSYS 伪终端管道。此前 `isatty()` 会把 NUL 设备也当成终端，导致以 DEVNULL 启动的
   子进程被 winpty 重新拉起后立刻失败（持久 MCP 守护进程正是这样启动的）。
+- 原子写入（会话 `meta.json`/`transcript.json`、设置、凭据、Web 状态）在 Windows 上会短暂重试：Windows 在文件被
+  读取方打开时拒绝 `os.replace`（WinError 5/32），此前并发保存会在后台线程抛出 `PermissionError`。
 - 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
 
 ## Windows 本地更新 · 2026-12-09

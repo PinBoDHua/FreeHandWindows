@@ -569,7 +569,7 @@ class Workbench:
                 path.mkdir(parents=True, exist_ok=True)
                 temp = path / ".SKILL.md.tmp"
                 temp.write_text(text, encoding="utf-8")
-                os.replace(temp, target)
+                host.replace_file(temp, target)
             return {"ok": True}
         if action == "repair-config":
             require(data.get("confirm") is True and self.config_problem(), "Only an invalid config can be reset here.")

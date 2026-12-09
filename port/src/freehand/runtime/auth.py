@@ -152,7 +152,15 @@ class Store:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        deadline = time.monotonic() + 1.0
+        while True:                                    # Windows refuses a rename over a file a reader has open
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
         os.chmod(path, 0o600)
 
     def save(self, data: dict[str, Any]) -> None:

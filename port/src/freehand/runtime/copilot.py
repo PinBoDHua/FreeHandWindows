@@ -50,7 +50,15 @@ def remember(status: dict[str, Any]) -> None:
     try:
         with temp.open("w", encoding="utf-8") as f:
             json.dump(data, f)
-        temp.replace(path)
+        deadline = time.monotonic() + 1.0
+        while True:                                    # Windows refuses a rename over a file a reader has open
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
     finally:
         temp.unlink(missing_ok=True)
 

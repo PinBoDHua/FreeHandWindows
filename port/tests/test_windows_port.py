@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -234,3 +235,42 @@ def test_the_persistent_mcp_daemon_publishes_a_private_loopback_state(tmp_path, 
     finally:
         assert mcp.stop_daemon("counter", spec)
     wait_until(lambda: not state_path.exists(), what="the persistent daemon's state file")
+
+
+def test_an_atomic_write_waits_for_a_reader_that_holds_the_file_open(tmp_path):
+    path = tmp_path / "meta.json"
+    path.write_text("old")
+    replacement = tmp_path / "replacement.tmp"
+    replacement.write_text("new")
+    reader = open(path, encoding="utf-8")
+    closer = threading.Timer(0.15, reader.close)
+    closer.start()
+    try:
+        host.replace_file(replacement, path)      # Windows says WinError 5 until the reader lets go
+    finally:
+        closer.cancel()
+        reader.close()
+    assert path.read_text(encoding="utf-8") == "new"
+
+
+def test_concurrent_saves_of_one_session_file_all_succeed(tmp_path):
+    from freehand.runtime import agent as runtime_agent
+
+    path = tmp_path / "meta.json"
+    errors = []
+
+    def write(number):
+        try:
+            for step in range(25):
+                runtime_agent.write_json(path, {"writer": number, "step": step, "padding": "x" * 200})
+        except Exception as exc:                   # noqa: BLE001 - the assertion reports what went wrong
+            errors.append(exc)
+
+    threads = [threading.Thread(target=write, args=(number,)) for number in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not errors, errors[:3]
+    assert not [thread for thread in threads if thread.is_alive()]
+    assert json.loads(path.read_text(encoding="utf-8"))["padding"] == "x" * 200

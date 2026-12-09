@@ -547,6 +547,24 @@ def is_locked(path: Path | str) -> bool:
     return False
 
 
+def replace_file(tmp: Path | str, path: Path | str, *, timeout: float = 1.0) -> None:
+    """`os.replace`, retried while Windows reports the destination in use.
+
+    A reader that holds the file open for a few milliseconds is enough for Windows to refuse the rename (WinError 5
+    or 32), where POSIX replaces it at once; an atomic write waits for the reader rather than failing.
+    """
+    tmp, path = Path(tmp), Path(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 # ---- Windows console ------------------------------------------------------------------------------------------------ #
 def conpty_supported() -> bool:
     """Windows 10 1809 (build 17763) added the pseudo console the web terminal uses."""

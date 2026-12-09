@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__
-from freehand.runtime import auth
+from freehand.runtime import auth, host
 
 PROTOCOL = "2025-06-18"
 TIMEOUT_S = 120.0
@@ -331,7 +331,7 @@ def _write_daemon_state(path: Path, state: dict[str, Any]) -> None:
         json.dump(state, handle)
         handle.flush()
         os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    host.replace_file(tmp, path)
     with contextlib.suppress(OSError):             # Windows has ACLs, not POSIX mode bits
         os.chmod(path, 0o600)
 
@@ -434,8 +434,6 @@ def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
 def _serve_tcp_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
     """A daemon behind a loopback port: Windows Python has no AF_UNIX, so a random token in a 0600 state file
     under the account's home stands in for the socket's file permissions."""
-    from freehand.runtime import host
-
     state_path = _daemon_state_path(name, spec)
     lease = host.FileLock(state_path.with_suffix(".lock"), blocking=False)
     if not lease.acquire():
@@ -533,7 +531,6 @@ class PersistentClient:
             self.sock.unlink(missing_ok=True)          # a socket left behind by a dead daemon
         # A loopback daemon publishes its port only after it listens, so a state file left by a dead one is harmless.
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
-        from freehand.runtime import host
         log_path = _daemon_log_path(self.name, self.spec)
         try:
             if log_path.exists() and log_path.stat().st_size > 1_000_000:
