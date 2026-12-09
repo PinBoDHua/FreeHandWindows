@@ -63,18 +63,21 @@ WSL2。
 
 在 Windows 10 19045 / Python 3.15 上（2026-12-10，最新一次完整运行）：
 
-- 完整非浏览器测试：**2104 passed, 73 skipped**（跳过的都是 POSIX PTY、符号链接、POSIX 文件名等 Windows 不适用项）；
+- 完整非浏览器测试：**2117 passed, 72 skipped**（跳过的都是 POSIX PTY、符号链接、POSIX 文件名等 Windows 不适用项）；
   分 3 片并行执行，三片全部通过。
 - 真实浏览器测试（Chrome for Testing 159，用 `FREEHAND_CHROME` 指定）：**456 passed, 5 skipped**，覆盖 Web UI 交互、
   工作台、文件预览、快照仓库、会话流和设置面板。
-- Windows 专项测试（`tests/test_windows_port.py`）34 passed：shell 发现、路径转换、命令行拆分、锁、原子写入重试、
-  Mintty 管道识别、持久 MCP 守护进程、ConPTY 启动参数、安装器语法、桌面配置和 `freehand doctor`。
+- Windows 专项测试（`tests/test_windows_port.py`）42 passed：shell 发现、路径转换、命令行拆分、锁、原子写入重试、
+  Mintty 管道识别、持久 MCP 守护进程、ConPTY 启动参数、.cmd 包装程序、独占端口、core 环境变量、
+  安装器语法、桌面配置和 `freehand doctor`。
 - ConPTY 在重定向输出下也能工作：子进程现在带 `STARTF_USESTDHANDLES` 启动（此前它会拿到父进程的管道，集成终端
   始终为空、`freehand doctor` 报 ConPTY 不可用）。`freehand doctor` 现在显示 `✓ terminal  ConPTY output verified`，
   浏览器集成终端使用真正的 pty 模式（Ctrl-C、全屏程序可用）。
 - 桌面端检查：`npm audit`、构建依赖契约、更新与签名契约全部通过。
-- 桌面内置 CLI 构建通过：`desktop/runtime/freehand/freehand.exe --version` → `freehand 0.1.4`。
-- Windows x64 发行包验证通过：NSIS 安装、启动和卸载，便携版启动、服务退出和临时解包清理。
+- 桌面端从当前源码重新构建（Electron 45.3.4，本地 `electronDist` 缓存）：内置 CLI 与 `win-unpacked` 资源内的
+  CLI 都是 `freehand 0.1.4`（`build-id` 一致）；Electron smoke 显示页面与中文菜单正常。
+- Windows x64 发行包验证通过：NSIS 安装（静默安装到临时目录，安装后的 CLI 为 `freehand 0.1.4`）、静默卸载后
+  目录删除干净；便携版启动、服务退出和临时解包清理见上一轮验证。
 - PowerShell 安装脚本已用独立 uv 工具目录验证，调用脚本时可以位于源码目录之外。
 - `uv tool install` 装出的 CLI 用本机假模型服务器做过端到端验证：`freehand -p "say hi"` 完成了一个回合、
   写入会话目录并打印状态行（Python 3.12 运行时，不接触真实 API）。
@@ -152,8 +155,8 @@ integration and desktop app run natively (no WSL required). The single `bash` to
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
 and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
 
-Verification on Windows 10: **2104 passed, 73 skipped** in the non-browser suite, **456 passed, 5 skipped** in the
-real-browser suite (Chrome for Testing 159), plus 34 Windows-specific tests. The Windows desktop build produces both the
+Verification on Windows 10: **2117 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped** in the
+real-browser suite (Chrome for Testing 159), plus 42 Windows-specific tests. The Windows desktop build produces both the
 NSIS installer and a portable executable, each with a bundled CLI.
 
 See [`port/docs/windows.md`](port/docs/windows.md) for details.
