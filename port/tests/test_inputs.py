@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+from pathlib import Path
 
 import pytest
 from prompt_toolkit.document import Document
@@ -215,6 +216,21 @@ def test_posix_image_paths_still_resolve_in_both_entry_points(tmp_path, monkeypa
     images, problems = inputs.find_images(f"look at {spelling}?", tmp_path)
     assert [p for p, _ in images] == [path] and problems == []
     assert inputs.image_path(spelling, tmp_path) == path
+
+
+def test_a_too_large_image_is_not_read_before_it_is_rejected(tmp_path, monkeypatch):
+    path = tmp_path / "huge.png"
+    path.write_bytes(b"x" * 100)
+    read = Path.read_bytes
+
+    def guard(self, *args, **kwargs):
+        if self.name == "huge.png":
+            raise AssertionError("read a file that should have been rejected by its size first")
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", guard)
+    images, problems = inputs.find_images(f"look at {path}.", tmp_path, max_bytes=10)
+    assert images == [] and problems == [f"{path} was not attached (too large)"]
 
 
 @pytest.mark.parametrize("data, limit, reason", [(b"not an image", 100, "not a valid image"), (PNG, 1, "too large")])

@@ -264,3 +264,27 @@ def test_failed_broker_setup_releases_lease_and_private_socket(tmp_path, monkeyp
     monkeypatch.setattr(session, "_atomic_write_json", original_write)
     b = acp_mcp.Broker(tmp_path, {})
     b.close()
+def test_stopping_a_slot_uses_the_bounded_tree_kill_and_closes_the_pipes(monkeypatch):
+    slot = acp_mcp.Slot("host", {})
+    killed, closed = [], []
+
+    class Proc:
+        pid = 4242
+
+        class Pipe:
+            def __init__(self, name):
+                self.name = name
+
+            def close(self):
+                closed.append(self.name)
+
+        stdin, stdout = Pipe("in"), Pipe("out")
+
+    proc = Proc()
+    slot.proc = proc
+    monkeypatch.setattr(acp_mcp.host, "kill_tree", lambda target: killed.append(target))
+    slot.stop()
+    assert killed == [proc]
+    assert closed == ["in", "out"]
+    assert slot.proc is None
+

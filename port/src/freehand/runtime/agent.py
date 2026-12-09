@@ -1518,8 +1518,9 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
+        encoding = _host.shell_output_encoding()
         with open(outfile, "wb") as f:
-            f.write(f"$ {cmd}\n".encode())
+            f.write(f"$ {cmd}\n".encode(encoding, "replace"))
             f.flush()
             argv = _host.shell_command(cmd)
             p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
@@ -1555,13 +1556,14 @@ class Agent:
             if size <= 4_000_000:
                 raw = f.read()
             else:
-                raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
+                omitted = f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n"
+                raw = f.read(2_000_000) + omitted.encode(encoding, "replace")
                 f.seek(size - 2_000_000)
                 raw += f.read()
-        text = raw.decode("utf-8", errors="replace")
+        text = raw.decode(encoding, errors="replace")
         if os.name == "nt":                    # native Windows programs write CRLF; the model reads one convention
             text = text.replace("\r\n", "\n")
-        prefix = f"$ {cmd}\n"
+        prefix = f"$ {cmd}\n".encode(encoding, "replace").decode(encoding, "replace")
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))

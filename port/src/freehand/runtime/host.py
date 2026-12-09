@@ -243,6 +243,17 @@ def shell_label() -> str:
     return "cmd.exe"
 
 
+def shell_output_encoding() -> str:
+    """How the tool's shell writes bytes: Git Bash is UTF-8; Windows PowerShell 5.1 and cmd.exe use the console
+    (OEM) code page, while PowerShell 7 writes UTF-8."""
+    kind, executable = shell()
+    if not IS_WINDOWS or kind in ("bash", "sh"):
+        return "utf-8"
+    if kind == "powershell":
+        return "oem" if Path(executable).stem.lower() == "powershell" else "utf-8"
+    return "oem"
+
+
 def shell_invocation() -> str:
     """How commands are run, for the line the model reads in its environment description."""
     kind, _ = shell()
@@ -715,10 +726,10 @@ def session_lock_path(session_dir: Path) -> Path:
     return session_dir / ".state" / "session.lock"
 
 
-def child_pids(pid: int) -> list[int]:
-    """The direct children of *pid*, from a Toolhelp snapshot (no wmic, no PowerShell, fast)."""
+def _process_table() -> dict[int, tuple[int, str]]:
+    """pid -> (parent pid, executable name) for every process, from one Toolhelp snapshot (no wmic, no PowerShell)."""
     if not IS_WINDOWS:
-        return []
+        return {}
     import ctypes
     from ctypes import wintypes
 
@@ -736,24 +747,204 @@ def child_pids(pid: int) -> list[int]:
     kernel32.Process32FirstW.restype = wintypes.BOOL
     kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
     kernel32.Process32NextW.restype = wintypes.BOOL
-    found: list[int] = []
+    rows: dict[int, tuple[int, str]] = {}
     snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)      # TH32CS_SNAPPROCESS
     if snapshot in (0, -1):
-        return found
+        return rows
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
         while ok:
-            if entry.th32ParentProcessID == pid:
-                found.append(int(entry.th32ProcessID))
+            rows[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
             ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
+    return rows
+
+
+def child_pids(pid: int) -> list[int]:
+    """The direct children of *pid* (a Toolhelp snapshot: no wmic, no PowerShell, fast)."""
+    return [child for child, (parent, _) in _process_table().items() if parent == pid]
+
+
+def descendant_pids(pid: int) -> list[int]:
+    """Every process *pid* started, through shell launchers and the like (one Toolhelp snapshot)."""
+    table = _process_table()
+    by_parent: dict[int, list[int]] = {}
+    for child, (parent, _) in table.items():
+        by_parent.setdefault(parent, []).append(child)
+    found: list[int] = []
+    pending = [pid]
+    while pending:
+        for child in by_parent.get(pending.pop(), []):
+            if child not in found:
+                found.append(child)
+                pending.append(child)
     return found
 
 
-def interrupt_children(pid: int) -> None:
-    """Ctrl-C for a shell whose stdin is a pipe: stop what it is running, leave the shell itself at its prompt."""
-    for child in child_pids(pid):
+def process_name(pid: int) -> str:
+    """The executable name of *pid*, or "" when it is gone."""
+    return _process_table().get(pid, (0, ""))[1]
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with *pid* still exists."""
+    if pid <= 0:
+        return False
+    if not IS_WINDOWS:
+        try:
+            os.kill(pid, 0)
+        except (OSError, ProcessLookupError):
+            return False
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(0x1000, False, pid)       # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        # A terminated process object stays open while any handle to it exists; its exit code says it is gone.
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259                            # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+class ProcessJob:
+    """A Windows job object for the processes one terminal starts.
+
+    Git Bash's fork emulation can reparent a running command (a `sleep` under `bash` has a dead parent pid), so a walk
+    of the process tree cannot find it. The job keeps a real list: Ctrl-C can stop just the commands, and closing the
+    job ends whatever was left behind. `close()` kills every process still in the job."""
+
+    def __init__(self) -> None:
+        self._ctypes: Any = None
+        self._kernel32: Any = None
+        self.handle: Any = None
+        if not IS_WINDOWS:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        class BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                        ("PerJobUserTimeLimit", ctypes.c_longlong), ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD), ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong), ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong), ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong), ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BASIC_LIMIT), ("IoInfo", IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.c_void_p]
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return
+        limits = EXTENDED_LIMIT()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000     # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        self._ctypes, self._kernel32, self.handle = ctypes, kernel32, handle
+
+    def assign(self, proc: Any) -> bool:
+        """Put a just-started process (and everything it starts) in the job."""
+        if not self.handle:
+            return False
+        raw = getattr(proc, "_handle", None)
+        if not raw:
+            return False
+        return bool(self._kernel32.AssignProcessToJobObject(self.handle, int(raw)))
+
+    def pids(self) -> list[int]:
+        """Every process still in the job."""
+        ctypes, handle = self._ctypes, self.handle
+        if not handle:
+            return []
+        size = 8 + 8 * 512
+        buffer = ctypes.create_string_buffer(size)
+        if not self._kernel32.QueryInformationJobObject(handle, 3, buffer, size, None):
+            return []
+        count = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_uint32))[1]
+        base = ctypes.addressof(buffer) + 8
+        return [int(ctypes.c_size_t.from_address(base + index * ctypes.sizeof(ctypes.c_size_t)).value)
+                for index in range(min(count, 512))]
+
+    def close(self) -> None:
+        """Close the job: Windows terminates every process still in it."""
+        if self.handle:
+            with contextlib.suppress(Exception):
+                self._kernel32.CloseHandle(self.handle)
+            self.handle = None
+
+
+_SHELL_EXES = {"bash.exe", "sh.exe", "dash", "zsh", "cmd.exe", "powershell.exe", "pwsh.exe"}
+_CONSOLE_EXES = {"conhost.exe", "openconsole.exe", "winpty.exe", "winpty-agent.exe"}
+
+
+def interrupt_children(pid: int, job: Any = None) -> list[int]:
+    """Ctrl-C for a shell whose stdin is a pipe: stop what it is running, leave the shell at its prompt.
+
+    The process started for a shell may be a launcher (Git's bin/bash.exe starts usr/bin/bash.exe) and its console
+    host is a child as well, so walk past both to the commands; taskkill /T then ends a command with its children."""
+    if not IS_WINDOWS:
+        return []
+    if job is not None:
+        table = _process_table()
+        shells = {pid}
+        changed = True
+        while changed:                        # the launcher chain (bin/bash -> usr/bin/bash) belongs to the shell
+            changed = False
+            for child, (parent, name) in table.items():
+                if parent in shells and name.lower() in _SHELL_EXES and child not in shells:
+                    shells.add(child)
+                    changed = True
+        victims = [p for p in job.pids()
+                   if p not in shells and table.get(p, (0, ""))[1].lower() not in _CONSOLE_EXES]
+        for child in victims:
+            kill_pid(child)
+        return victims
+    by_parent: dict[int, list[tuple[int, str]]] = {}
+    for child, (parent, name) in _process_table().items():
+        by_parent.setdefault(parent, []).append((child, name))
+    victims: list[int] = []
+
+    def walk(parent: int, depth: int) -> None:
+        for child, name in by_parent.get(parent, []):
+            lower = name.lower()
+            if lower in _CONSOLE_EXES:
+                continue
+            if lower in _SHELL_EXES and depth < 8:
+                walk(child, depth + 1)
+            else:
+                victims.append(child)          # a command: taskkill /T ends it with anything it started
+
+    walk(pid, 0)
+    for child in victims:
         kill_pid(child)
+    return victims

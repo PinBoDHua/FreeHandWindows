@@ -215,6 +215,13 @@ def find_images(text: str, cwd: Path, max_bytes: int = 4_000_000) -> tuple[list[
         if path is None or path in seen:
             continue
         seen.add(path)
+        try:
+            too_large = path.stat().st_size > max_bytes
+        except OSError:
+            too_large = True
+        if too_large:
+            problems.append(f"{path} was not attached (too large)")
+            continue
         data = path.read_bytes()
         part = image_part(data) if len(data) <= max_bytes else None
         if part:
@@ -350,7 +357,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
-    text = b"".join(chunks).decode("utf-8", "replace")
+    text = b"".join(chunks).decode(host.shell_output_encoding(), "replace")
     if os.name == "nt":                        # native Windows programs write CRLF; the screen reads LF
         text = text.replace("\r\n", "\n")
     return proc.returncode, truncate_middle(text, max_chars, None)
@@ -359,7 +366,7 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
 def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
     """The end of what a running command has written, as text, for its live tail: a line a progress bar redraws
     with carriage returns as it now stands."""
-    text = b"".join(chunks[-200:])[-limit:].decode("utf-8", "replace").replace("\r\n", "\n")
+    text = b"".join(chunks[-200:])[-limit:].decode(host.shell_output_encoding(), "replace").replace("\r\n", "\n")
     return "\n".join(line.rstrip("\r").rsplit("\r", 1)[-1] for line in text.split("\n"))
 
 

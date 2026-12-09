@@ -7,6 +7,9 @@ import base64
 import hashlib
 import json
 import stat
+import subprocess
+import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -184,3 +187,27 @@ def test_the_home_is_private_to_its_owner_even_if_an_older_version_left_it_open(
     auth.home()
     if os.name != "nt":  # Windows has ACLs, not POSIX permission bits
         assert stat.S_IMODE(old.stat().st_mode) == 0o700
+
+
+def test_the_refresh_lock_is_held_across_processes(tmp_path):
+    """A rotating refresh token can be spent once: two processes must not refresh at the same time."""
+    root = tmp_path / "home"
+    store = auth.Store(root)
+    code = ("import sys, time\n"
+            "from pathlib import Path\n"
+            "from freehand.runtime.auth import Store\n"
+            "s = Store(Path(sys.argv[1]))\n"
+            "with s._locked():\n"
+            "    print('held', flush=True)\n"
+            "    time.sleep(1.2)\n")
+    child = subprocess.Popen([sys.executable, "-c", code, str(root)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        with store._locked():
+            pass
+        waited = time.monotonic() - started
+        assert waited >= 0.6, f"the other process held the refresh lock for 1.2s; this took {waited:.2f}s"
+    finally:
+        child.wait(timeout=10)

@@ -81,9 +81,12 @@ class Stdio:
             argv[0] = host.resolve_program(argv[0])
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         env=env, cwd=spec.get("cwd") or None)
+                                         env=env, cwd=spec.get("cwd") or None, **host.group_kwargs())
         except OSError as exc:
             raise McpError(f"could not start `{' '.join(argv)}` ({exc.strerror or exc})") from None
+        # A .cmd shim's real server is a grandchild; the job keeps it findable (and killable) however the shim exits.
+        self.job = host.ProcessJob()
+        self.job.assign(self.proc)
         self.inbox: queue.Queue[Any] = queue.Queue()
         self.errors: deque[str] = deque(maxlen=40)
         threading.Thread(target=self._read, daemon=True).start()
@@ -141,7 +144,10 @@ class Stdio:
                 self.proc.stdin.close()
             self.proc.wait(3)
         except (OSError, subprocess.TimeoutExpired):
-            self.proc.kill()
+            pass
+        # Closing the job also ends a grandchild left behind when the .cmd shim itself has already exited.
+        self.job.close()
+        host.kill_tree(self.proc)
 
 
 class Http:

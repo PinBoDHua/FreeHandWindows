@@ -31,6 +31,9 @@ WSL2。
   由系统重新摆放；`install.ps1` 在 Freehand 正在运行时会先提示退出；便携版会清理一周前的旧 CLI 运行时。
 - 更新体验与安装器健壮性：更新对话框选“稍后”会记住该版本，启动检查不再每次追问（手动检查或出现新版本时仍提示）；
   `install.ps1` 不再因 `uv tool dir --bin` 的多行/非零管线状态误判安装失败。
+- 运行时与集成审计修复：Windows 上并发刷新登录令牌现在跨进程串行，不再互相作废；行模式终端 Ctrl-C 只停止正在运行的命令、
+  终端继续可用（Windows 作业对象跟踪 Git Bash fork 出来的进程）；PowerShell/cmd 输出按控制台代码页解码，中文不再乱码；
+  `freehand mcp` 关闭 stdio 服务器时结束整个进程树；ACP 停止服务器改为有界等待；过大的图片在读取前按文件大小拒绝。
 - 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
 
 ## Windows 本地更新 · 2026-12-09

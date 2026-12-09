@@ -166,10 +166,11 @@ class Slot:
             proc, self.proc = self.proc, None
             if proc:
                 # Killing the whole group also closes any browser/MCP descendants started by the server.
-                host.kill_pid(proc.pid)
-                proc.wait()
-                proc.stdin.close()
-                proc.stdout.close()
+                host.kill_tree(proc)               # bounded: taskkill, a short wait, then a hard kill
+                for stream in (proc.stdin, proc.stdout):
+                    with contextlib.suppress(OSError):
+                        if stream:
+                            stream.close()
 
     def request(self, msg: dict[str, Any], allowed: Callable[[], bool]) -> Any:
         # Do not execute queued tool calls after their CLI process has timed out or its turn was cancelled.

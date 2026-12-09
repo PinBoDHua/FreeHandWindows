@@ -110,7 +110,7 @@ def test_failed_conpty_spawn_closes_both_descriptors(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("shell", "command", "expected"), [
-    ("bash", "printf 'line-%s\\n' 中文", "line-中文"),
+    ("bash", "printf 'line-%s\\n' 涓枃", "line-涓枃"),
     ("powershell", "[Console]::WriteLine('line-' + 'ready')", "line-ready"),
     ("cmd", "echo line-ready", "line-ready"),
 ])
@@ -342,7 +342,7 @@ def test_a_bare_program_name_resolves_to_its_windows_batch_shim(tmp_path, monkey
 
 def test_git_output_is_decoded_as_utf8_on_a_python_with_a_legacy_locale(tmp_path):
     """The installed 3.12 CLI and CI run with the ANSI code page; git writes UTF-8 paths."""
-    work = tmp_path / "项目说明"
+    work = tmp_path / "椤圭洰璇存槑"
     work.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=work, check=True)
     code = ("import sys; from pathlib import Path; from freehand import session; "
@@ -386,7 +386,7 @@ def test_the_tui_copy_uses_the_windows_clipboard():
     from freehand.runtime import host
 
     previous = _read_windows_clipboard()
-    text = "freehand clipboard 中文"
+    text = "freehand clipboard 涓枃"
     if not host.set_clipboard_text(text):
         pytest.skip("this session has no clipboard")
     try:
@@ -478,4 +478,105 @@ def test_the_installer_handles_a_chatty_uv_and_still_finds_the_installed_cli(tmp
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Freehand is installed" in result.stdout
     assert (bin_dir / "freehand.exe").is_file()
+
+
+
+def test_interrupting_a_command_in_a_line_terminal_keeps_the_shell(tmp_path, monkeypatch):
+    """Ctrl-C in the line-mode terminal must stop the command, not the shell (Git Bash wraps itself twice)."""
+    from freehand.runtime import host
+    from freehand.terminals import Terminal
+
+    if host.shell()[0] not in ("bash", "sh"):
+        pytest.skip("needs Git Bash as the shell")
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    terminal = Terminal(tmp_path, "owner")
+    try:
+        assert terminal.read()["mode"] == "line"
+        terminal.write("sleep 30\r")
+        # Git Bash fork-reparents a command, so the terminal's job, not the process tree, lists it.
+        running = lambda: any(host.process_name(pid).lower() == "sleep.exe" for pid in terminal.job.pids())
+        wait_until(running, what="the sleep command")
+        terminal.write("\x03")
+        wait_until(lambda: not running(), what="the command to stop")
+        assert terminal.process.poll() is None, "the shell itself must stay alive"
+    finally:
+        terminal.close()
+
+
+def test_the_tool_decodes_cmd_output_in_the_console_code_page(monkeypatch):
+    from freehand.runtime import host
+
+    monkeypatch.setenv("FREEHAND_SHELL", "cmd")
+    assert host.shell_output_encoding() == "oem"
+    result = subprocess.run(host.shell_command("echo 涓枃"), capture_output=True, stdin=subprocess.DEVNULL,
+                            **host.group_kwargs(), timeout=60)
+    assert "涓枃" in result.stdout.decode(host.shell_output_encoding(), "replace")
+
+
+def test_the_tool_decodes_powershell_output_in_its_own_encoding(monkeypatch):
+    from freehand.runtime import host
+
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
+    kind, executable = host.shell()
+    expected = "oem" if Path(executable).stem.lower() == "powershell" else "utf-8"
+    assert kind == "powershell" and host.shell_output_encoding() == expected
+    result = subprocess.run(host.shell_command("Write-Output '涓枃'"), capture_output=True,
+                            stdin=subprocess.DEVNULL, **host.group_kwargs(), timeout=60)
+    assert "涓枃" in result.stdout.decode(expected, "replace")
+
+
+def test_an_mcp_server_that_ignores_stdin_eof_is_killed_with_its_shim(tmp_path, monkeypatch):
+    """A .cmd shim leaves the real MCP server as its grandchild; closing must not orphan it."""
+    from freehand import mcp
+
+    pidfile = tmp_path / "server.pid"
+    script = tmp_path / "stubborn.py"
+    script.write_text(
+        "import json, os, sys, time\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' not in m:\n"
+        "        continue\n"
+        "    result = ({'protocolVersion': m['params']['protocolVersion'], 'capabilities': {}}\n"
+        "              if m.get('method') == 'initialize' else {'tools': []})\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': result}), flush=True)\n"
+        "time.sleep(60)\n")
+    shim = tmp_path / "stubborn-mcp.cmd"
+    shim.write_text(f'@echo off\r\n"{sys.executable}" "{script}" "{pidfile}" %*\r\n')
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + (os.environ.get("PATH") or ""))
+    started = time.monotonic()
+    with mcp.Client("stubborn", {"command": "stubborn-mcp"}) as client:
+        assert client.tools() == []
+    elapsed = time.monotonic() - started
+    worker = int(pidfile.read_text())
+    wait_until(lambda: not host.pid_alive(worker), what="the real MCP server behind the .cmd shim to stop")
+    assert elapsed < 15
+
+
+def test_an_mcp_shim_that_exits_and_leaves_the_server_behind_is_still_cleaned_up(tmp_path, monkeypatch):
+    """`start /b` lets cmd.exe exit at once; the job object still owns (and ends) the real server."""
+    from freehand import mcp
+
+    pidfile = tmp_path / "detached.pid"
+    script = tmp_path / "detached.py"
+    script.write_text(
+        "import json, os, sys, time\n"
+        "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' not in m:\n"
+        "        continue\n"
+        "    result = ({'protocolVersion': m['params']['protocolVersion'], 'capabilities': {}}\n"
+        "              if m.get('method') == 'initialize' else {'tools': []})\n"
+        "    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': result}), flush=True)\n"
+        "time.sleep(60)\n")
+    shim = tmp_path / "detached-mcp.cmd"
+    shim.write_text(f'@echo off\r\nstart "" /b "{sys.executable}" "{script}" "{pidfile}"\r\n')
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + (os.environ.get("PATH") or ""))
+    with mcp.Client("detached", {"command": "detached-mcp"}) as client:
+        assert client.tools() == []
+    worker = int(pidfile.read_text())
+    wait_until(lambda: not host.pid_alive(worker), what="the detached MCP server to stop")
 

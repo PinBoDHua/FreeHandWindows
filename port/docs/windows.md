@@ -50,6 +50,10 @@ If no bash is found, the tool runs **PowerShell** (`pwsh` when installed, else W
 description tells the model so. Install Git for Windows for POSIX commands (`ls`, `grep`, `sed`, `&&`, heredocs,
 nohup, …). `FREEHAND_SHELL=bash|powershell|cmd` chooses explicitly.
 
+Command output is decoded in the shell's own encoding: Git Bash and PowerShell 7 write UTF-8, while Windows
+PowerShell 5.1 and cmd.exe use the console OEM code page. Non-ASCII output, localised error messages and file names
+therefore reach the model intact, and the live tail of a running command uses the same decoding.
+
 Commands get a process group of their own (and a hidden console), so a timeout or **Esc** stops the command and every
 child it started (`taskkill /T /F`). The session's environment is filtered as on other platforms;
 `FREEHAND_SESSION`, `FREEHAND_HOME`, `HOME` and `TMPDIR` are translated to `/c/...` form for bash.
@@ -80,6 +84,10 @@ the running command. Full-screen programs such as `vim` need a working ConPTY.
 
 `Ctrl+V` (and `Ctrl+Shift+V`) pastes into the terminal on Windows; the key is left to the browser's paste event instead
 of being sent as `^V` to the shell. The page's menu Edit▸Paste does the same.
+
+When no working pseudo console is available the terminal runs line-based. Its toolbar Ctrl-C stops the running command
+and keeps the shell at its prompt: a Windows job object tracks the commands Git Bash starts, including the ones its fork
+emulation reparents out of the process tree, and the job also cleans them up when the terminal closes.
 
 ## Locks, snapshots and paths
 

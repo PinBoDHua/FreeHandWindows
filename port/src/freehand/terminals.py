@@ -27,6 +27,7 @@ class Terminal:
         self._length = self._cursor = 0
         self.started = time.time()
         self.pty = None
+        self.job = None
         self._pipe_mode = False
         self._encoding = "utf-8"
         self._pipe_lock = threading.Lock()
@@ -84,6 +85,8 @@ class Terminal:
         self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env,
                                         **host.group_kwargs())
+        self.job = host.ProcessJob()
+        self.job.assign(self.process)
         self._append_output("[Freehand] This Windows session does not provide a working pseudo console; "
                             "this terminal is line-based.\r\n")
 
@@ -166,8 +169,8 @@ class Terminal:
             raise ValueError("Terminal input is limited to 64 KB.")
         if self._pipe_mode:
             from freehand.runtime import host
-            if data == b"":              # a pipe has no console to deliver Ctrl-C to; stop the running child
-                host.interrupt_children(self.process.pid)
+            if data == b"\x03":                # a pipe has no console to deliver Ctrl-C to; stop the running child
+                host.interrupt_children(self.process.pid, job=self.job)
                 return
             line = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
             try:
@@ -212,6 +215,8 @@ class Terminal:
     def close(self) -> None:
         if self._pipe_mode:
             from freehand.runtime import host
+            if self.job is not None:
+                self.job.close()                 # kills a command that fork-reparented itself out of the tree
             host.terminate_tree(self.process)
             return
         if os.name == "nt":
