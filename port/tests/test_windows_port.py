@@ -414,3 +414,10 @@ def test_the_editor_command_resolves_a_windows_batch_shim(tmp_path, monkeypatch)
     argv = tui.editor_command("notes.md", "text")
     assert os.path.normcase(argv[0]) == os.path.normcase(str(shim))
 
+
+
+def test_the_powershell_installer_refuses_to_replace_a_running_freehand():
+    script = (Path(__file__).resolve().parents[1] / "install.ps1").read_text(encoding="utf-8")
+    assert "Get-Process -Name freehand" in script
+    assert "then run this installer again" in script
+

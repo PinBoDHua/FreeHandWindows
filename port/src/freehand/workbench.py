@@ -635,7 +635,9 @@ class Workbench:
             # Windows absolute paths start with a drive letter (C:\...), not only with "/" or "~".
             require(candidate is not None and candidate.is_absolute(), "Choose an absolute destination path.")
             target = candidate.resolve()
-            require(not target.exists(),
+            # A native save dialog already asked about replacing an existing file; the browser's prompt cannot.
+            replace = action == "save-as" and data.get("replace") is True
+            require(not target.exists() or replace,
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
             require(target.parent.is_dir(), "The destination's parent folder does not exist.")
             require(target != source and source not in target.parents, "Choose a destination outside the source.")

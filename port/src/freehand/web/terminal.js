@@ -363,7 +363,14 @@
     if (atEnd) node.scrollTop = node.scrollHeight;
   }
 
-  const api = { Screen, keyInput, render, wide };
+  // A paste shortcut has to reach the browser's paste event: terminal.js would otherwise send a control byte.
+  function isPasteKey(event, windows) {
+    const key = String(event.key || "").toLowerCase();
+    if (key !== "v" || event.altKey) return false;
+    return windows ? Boolean(event.ctrlKey) && !event.metaKey : Boolean(event.metaKey) && !event.ctrlKey;
+  }
+
+  const api = { Screen, keyInput, isPasteKey, render, wide };
   if (typeof module !== "undefined") module.exports = api;
   else globalThis.FreehandTerminal = api;
 })();

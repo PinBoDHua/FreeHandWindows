@@ -217,9 +217,13 @@
   }
   async function saveAs(path, sid) {
     const name = path.split("/").pop();
-    const destination = desktop?.saveAs ? await desktop.saveAs(name) : await askText("Save a copy",
+    const chosen = desktop?.saveAs ? await desktop.saveAs(name) : await askText("Save a copy",
       "Absolute destination path, including the new name. Existing files are never overwritten.");
-    if (destination) { await post("save-as", { path, destination }, sid); toast("Copy saved"); }
+    const destination = typeof chosen === "string" ? chosen : chosen?.path;
+    if (!destination) return;
+    // The desktop's save dialog has already asked about replacing a file; the browser prompt cannot.
+    await post("save-as", { path, destination, replace: Boolean(chosen?.existed) }, sid);
+    toast("Copy saved");
   }
   // where Models is: a connection open, adding one, or one's advanced settings; forgotten when Settings opens
   const modelsView = {};

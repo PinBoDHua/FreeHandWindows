@@ -6,7 +6,7 @@ const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMa
 const base = "https://github.com/microsoft/FreeHand/releases";
 function release(version = "0.2.0", changes = {}) {
   const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
-    `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`];
+    `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`, `Freehand-${version}-x64.exe`];
   return { tag_name: `v${version}`, draft: false, prerelease: true,
     assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })), ...changes };
 }
@@ -74,7 +74,9 @@ test("manual links select the exact architecture and package, never arbitrary as
   assert.ok(installerURL(release(), "linux", "x64", "deb").endsWith("_amd64.deb"));
   assert.ok(installerURL(release(), "linux", "x64", "AppImage").endsWith(".AppImage"));
   assert.ok(installerURL(release(), "linux", "x64", "rpm").endsWith(".x86_64.rpm"));
+  assert.ok(installerURL(release(), "win32", "x64").endsWith("-x64.exe"));
   assert.equal(installerURL(release(), "linux", "arm64"), null);
+  assert.equal(installerURL(release(), "win32", "arm64"), null);
   const malicious = release();
   malicious.assets.forEach((asset) => { asset.browser_download_url = "https://example.invalid/installer"; });
   assert.equal(installerURL(malicious, "darwin", "arm64"), null);
@@ -99,7 +101,15 @@ test("Windows uses Chinese for the manual update dialog and the result", async (
   assert.equal((await f.check()).message, "已推迟更新。");
   const options = f.calls.find(([name]) => name === "dialog")[1];
   assert.equal(options.message, "发现新版本 Freehand 0.2.0");
-  assert.deepEqual(options.buttons, ["打开发布页面", "稍后"]);
+  assert.deepEqual(options.buttons, ["下载安装包", "稍后"]);
+  assert.match(options.detail, /未签名/);
+  assert.equal(f.count("updater"), 0);
+});
+
+test("Windows opens the official installer download when the person accepts", async () => {
+  const f = fixture({ platform: "win32", arch: "x64", text: (_en, zh) => zh }); f.answers.push(0);
+  assert.match((await f.check()).message, /已打开官方下载/);
+  assert.ok(f.calls.find(([name]) => name === "open")[1].endsWith("/Freehand-0.2.0-x64.exe"));
   assert.equal(f.count("updater"), 0);
 });
 

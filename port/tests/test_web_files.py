@@ -241,6 +241,23 @@ def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches)
     assert not launches
 
 
+def test_reveal_on_windows_accepts_explorers_exit_code(client, monkeypatch):
+    """explorer.exe exits with 1 even when it opened and selected the file; that is not a failure."""
+    sid = client.request("/api/sessions", {})[1]["id"]
+    file = client.hub.cwd / "reveal-me.txt"
+    file.write_text("x")
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 1)
+
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(server.subprocess, "run", run)
+    assert client.request(f"/api/sessions/{sid}/file-action", {"path": file.name, "action": "reveal"}) == (200, {"ok": True})
+    assert calls[-1] == ["explorer.exe", "/select,", str(file)]
+
+
 def test_native_actions_are_authenticated_post_only_and_use_argv(client, launches):
     sid = client.request("/api/sessions", {})[1]["id"]
     file = client.hub.cwd / "a ; $(touch nope) '中文'.pdf"

@@ -228,7 +228,8 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         # Paths are absolute, separate argv entries: spaces, quotes and shell syntax are just filename characters.
         result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=10)
-        if result.returncode:
+        # explorer.exe exits with 1 even when it opened and selected the file; only other openers' status means failure.
+        if result.returncode and not (sys.platform == "win32" and action == "reveal"):
             raise ApiError(409, "The system could not open this file. Check that a suitable application is installed.")
     except (OSError, subprocess.TimeoutExpired):
         raise ApiError(409, "The system could not open this file. Use Download or Copy path instead.") from None

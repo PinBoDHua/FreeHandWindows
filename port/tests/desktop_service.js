@@ -17,7 +17,8 @@ function deferred() {
 function harness(first, platform = "darwin") {
   const h = { outputs: [first], starts: [], loads: [], notices: [], events: [], pings: 0,
     health: { busy: true }, recovery: {}, saved: {}, flush: async () => true,
-    handlers: {}, menuBuilds: 0, desktopState: { session: "#session/s1" } };
+    handlers: {}, menuBuilds: 0, desktopState: { session: "#session/s1" },
+    displays: [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }] };
   const renderer = vm.createContext({
     document: { body: { inert: false }, documentElement: { lang: "en" } }, notice: (text) => h.notices.push(text),
     keepDraft() { h.events.push("keep"); },
@@ -74,6 +75,7 @@ function harness(first, platform = "darwin") {
       if (name === "electron") return {
         app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
         BrowserWindow: FakeWindow,
+        screen: { getAllDisplays: () => h.displays },
         ipcMain: { on() {}, handle(name, handler) { h.handlers[name] = handler; } },
         Menu: { buildFromTemplate: (items) => ({ items, popup: (options) => { h.popup = options; } }),
           setApplicationMenu(menu) { h.menuBuilds++; h.menu = menu; }, getApplicationMenu: () => h.menu },
@@ -260,6 +262,24 @@ async function check() {
     h.outputs.push({ url: NEW, stale: false });
     await h.tick();
     assert.equal(h.state().address, NEW, "two missed heartbeats still recover a lost service");
+  }
+
+  {
+    const h = harness({ url: NEW, stale: false }, "win32");
+    h.desktopState.bounds = { x: -4000, y: -4000, width: 900, height: 700 };
+    await h.launch();
+    assert.equal(h.windowOptions.x, undefined, "a window saved off-screen leaves its place to the OS");
+    assert.equal(h.windowOptions.y, undefined);
+    assert.equal(h.windowOptions.width, 900);
+    h.close();
+  }
+
+  {
+    const h = harness({ url: NEW, stale: false }, "win32");
+    h.desktopState.bounds = { x: 100, y: 50, width: 900, height: 700 };
+    await h.launch();
+    assert.deepEqual([h.windowOptions.x, h.windowOptions.y], [100, 50]);
+    h.close();
   }
 
   {

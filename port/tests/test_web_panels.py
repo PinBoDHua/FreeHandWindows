@@ -111,3 +111,14 @@ def test_diff_lines_carry_their_numbers_and_file_for_a_review_comment_and_are_co
     assert numbers == [3, 4, 4, 5]                    # kept 3; old line 4 removed; new lines 4 and 5 added
     assert '<span class="t-c"># changed</span>' in html                     # coloured as Python
     assert "d-ctx" in html and not html.rstrip().endswith('<span class="d-num">0</span>')
+
+
+def test_paste_shortcut_is_ctrl_v_on_windows_and_cmd_v_on_mac():
+    windows = run("(() => { const t = (key, extra) => FreehandTerminal.isPasteKey({ key, ...extra }, true); "
+                  "return [t('v', { ctrlKey: true }), t('V', { ctrlKey: true, shiftKey: true }), "
+                  "t('v', { metaKey: true }), t('v', { ctrlKey: true, altKey: true })]; })()", "terminal.js")
+    mac = run("(() => { const t = (key, extra) => FreehandTerminal.isPasteKey({ key, ...extra }, false); "
+              "return [t('v', { metaKey: true }), t('v', { ctrlKey: true })]; })()", "terminal.js")
+    assert windows == [True, True, False, False]
+    assert mac == [True, False]
+

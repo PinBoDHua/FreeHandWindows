@@ -112,6 +112,7 @@ def test_export_and_project_promotion_preserve_old_context(client, tmp_path):
     assert post(client, "save-as", sid, path="a.txt", destination=str(target))[0] == 200
     assert target.read_text() == "hello"
     assert post(client, "save-as", sid, path="a.txt", destination=str(target))[0] == 409
+    assert post(client, "save-as", sid, path="a.txt", destination=str(target), replace=True)[0] == 200
     project = tmp_path / "promoted"
     assert post(client, "promote", sid, destination=str(project))[0] == 200
     assert (project / "a.txt").read_text() == "hello" and (c.cwd / "a.txt").exists()

@@ -30,6 +30,8 @@ function latestRelease(releases, current, channel) {
 function installerNames(version, platform, arch, packageType) {
   if (platform === "darwin" && arch === "arm64") return [`Freehand-${version}-arm64.dmg`];
   if (platform === "darwin" && arch === "x64") return [`Freehand-${version}.dmg`];
+  // The NSIS installer; a portable build cannot replace itself, so only its download link is offered.
+  if (platform === "win32" && arch === "x64") return [`Freehand-${version}-x64.exe`];
   if (platform === "linux" && arch === "x64") {
     if (packageType === "deb") return [`freehand-desktop_${version}_amd64.deb`];
     if (packageType === "rpm") return [`freehand-desktop-${version}.x86_64.rpm`];
@@ -147,12 +149,16 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
     const release = latestRelease(await releases(channel), currentVersion, channel);
     if (!release) return { message: text(`You're up to date on the ${channel} channel.`,
       `当前已是${channel === "preview" ? "预览" : "稳定"}渠道的最新版本。`) };
-    if ((platform === "darwin" && !macSigned) || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
+    if ((platform === "darwin" && !macSigned) || platform === "win32"
+      || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"
         ? text("This Mac build cannot install updates in place: a Developer ID signature is required.",
           "此 macOS 构建需要 Developer ID 签名才能直接安装更新。")
-        : text("This package cannot install updates in place.", "此安装包需要手动更新。"));
+        : platform === "win32"
+          ? text("This Windows preview is not signed, so it updates from the official installer.",
+            "此 Windows 预览版未签名，需通过官方安装包更新。")
+          : text("This package cannot install updates in place.", "此安装包需要手动更新。"));
     }
     try {
       failed = false;

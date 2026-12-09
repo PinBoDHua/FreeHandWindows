@@ -61,6 +61,27 @@ function bundledFreehand() {
     process.platform === "win32" ? "freehand.exe" : "freehand");
 }
 
+async function prunePortableRuntimes(cache, current) {
+  // Every portable build stages its own full CLI runtime. Keep the current one and anything a live service may still
+  // run from; remove older copies once a week has passed, so updates do not add 56 MB each, forever.
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  let entries = [];
+  try {
+    entries = await fs.promises.readdir(cache, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  await Promise.all(entries.filter((entry) => entry.isDirectory() && entry.name !== current
+    && !entry.name.startsWith("copy-")).map(async (entry) => {
+    const folder = path.join(cache, entry.name);
+    try {
+      const info = await fs.promises.stat(folder);
+      if (info.mtimeMs >= cutoff) return;
+      await fs.promises.rm(folder, { recursive: true, force: true });
+    } catch { /* still in use by an older service: a later launch can remove it */ }
+  }));
+}
+
 async function stagePortableCli(bin) {
   if (process.platform !== "win32" || !process.env.PORTABLE_EXECUTABLE_FILE || bin !== bundledFreehand()) return bin;
   // NSIS deletes its extraction directory as the window exits. The service and its assets have to outlive it.
@@ -82,6 +103,7 @@ async function stagePortableCli(bin) {
       await fs.promises.rm(temp, { recursive: true, force: true });
     }
   }
+  await prunePortableRuntimes(cache, id);
   return executable;
 }
 
@@ -251,11 +273,28 @@ function buildMenu({ shortcuts = {}, menuLanguage } = readState()) {
   ]));
 }
 
+function restoredBounds() {
+  const saved = readState().bounds || {};
+  const width = Number.isFinite(saved.width) && saved.width >= 420 ? Math.round(saved.width) : 1280;
+  const height = Number.isFinite(saved.height) && saved.height >= 480 ? Math.round(saved.height) : 860;
+  if (!Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return { width, height };
+  const rect = { x: Math.round(saved.x), y: Math.round(saved.y), width, height };
+  try {
+    const visible = screen.getAllDisplays().some(({ workArea }) => rect.x < workArea.x + workArea.width
+      && rect.x + rect.width > workArea.x && rect.y < workArea.y + workArea.height
+      && rect.y + rect.height > workArea.y);
+    // A window saved on a monitor that is gone would open off-screen: let the OS place it instead.
+    return visible ? rect : { width, height };
+  } catch {
+    return rect;
+  }
+}
+
 function createWindow(url) {
   allowedOrigin = new URL(url).origin;
-  const bounds = readState().bounds || {};
+  const bounds = restoredBounds();
   win = new BrowserWindow({
-    width: bounds.width || 1280, height: bounds.height || 860, x: bounds.x, y: bounds.y, minWidth: 420,
+    width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, minWidth: 420,
     // shown once the page has drawn its first frame, never as an empty window first; until then, and while it is
     // resized, the window is the colour of the system's appearance
     minHeight: 480, show: false, title: "Freehand", icon: ICON,
@@ -529,7 +568,9 @@ ipcMain.handle("file-thumbnail", async (event, file) => {
 ipcMain.handle("save-as", async (event, name) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   const result = await dialog.showSaveDialog(win, { defaultPath: path.basename(String(name || "artifact")) });
-  return result.canceled ? null : result.filePath;
+  // The dialog itself asked about replacing an existing file; the page needs to know it happened.
+  return result.canceled || !result.filePath
+    ? null : { path: result.filePath, existed: fs.existsSync(result.filePath) };
 });
 ipcMain.handle("restart-service", async (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");

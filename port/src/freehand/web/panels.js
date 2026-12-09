@@ -2,6 +2,7 @@
 // These are the person's actions: none runs a model or adds a tool to its context.
 (() => {
   const T = window.FreehandTerminal;
+  const isWindows = /^Win/i.test(navigator.platform || "");
   const zh = () => document.documentElement.lang === "zh-CN";
   const tr = (en, cn) => (zh() && cn ? cn : en);
   let summary = null, summaryFor = "", summaryReq = 0, scripts = [], scriptsFor = "";
@@ -677,7 +678,7 @@
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" &&
         window.getSelection()?.toString()) return;
-      if (event.metaKey && event.key.toLowerCase() === "v") return;          // the paste event sends it
+      if (T.isPasteKey(event, isWindows)) return;      // Cmd+V on macOS, Ctrl+V on Windows: the paste event sends it
       if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) return;   // the input event
       const value = T.keyInput(event, screen);
       if (value) { event.preventDefault(); event.stopPropagation(); send(value); }

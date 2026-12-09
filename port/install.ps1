@@ -69,6 +69,18 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw "uv is not on PATH. Open a new terminal, or install it from https://docs.astral.sh/uv/getting-started/installation/"
 }
 
+# uv must replace freehand.exe, and Windows cannot replace a running image: say that plainly before uv fails halfway.
+$toolBin = (& uv tool dir --bin 2>$null | Select-Object -First 1)
+if ($toolBin) {
+    $running = @(Get-Process -Name freehand -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith($toolBin.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase) })
+    if ($running.Count -gt 0) {
+        Write-Host "Freehand is running from $toolBin (PID $($running[0].Id))." -ForegroundColor Yellow
+        Write-Host "Quit Freehand, close its integrated terminals, and stop its background service, then run this installer again."
+        exit 1
+    }
+}
+
 Write-Host "Installing Freehand (Python 3.12) from $InstallSpec ..."
 & uv tool install --upgrade --reinstall-package freehand-ai --python 3.12 $InstallSpec
 if ($LASTEXITCODE -ne 0) { throw "uv tool install failed with exit code $LASTEXITCODE" }
