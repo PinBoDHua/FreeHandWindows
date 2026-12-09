@@ -26,6 +26,8 @@ let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
+let chineseMenu = process.platform === "win32";
+const menuText = (en, zh) => chineseMenu ? zh : en;
 
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
@@ -197,47 +199,53 @@ async function pickFolder() {
   return picked.filePaths[0];
 }
 
-function buildMenu() {
+function buildMenu({ shortcuts = {}, menuLanguage } = readState()) {
   const mac = process.platform === "darwin";
-  const shortcuts = readState().shortcuts || {};
-  const accelerator = (name, fallback) => (shortcuts[name] || fallback).replace("Mod", "CmdOrCtrl");
-  const settings = { label: "Settings…", accelerator: accelerator("settings", "Mod+,"), click: () => tell("settings") };
+  chineseMenu = process.platform === "win32" && menuLanguage !== "en";
+  const accelerator = (name, fallback) => (shortcuts?.[name] || fallback).replace("Mod", "CmdOrCtrl");
+  const native = (role, label) => chineseMenu ? { role, label } : { role };
+  const rule = { type: "separator" };
+  const settings = { label: menuText("Settings…", "设置…"), accelerator: accelerator("settings", "Mod+,"),
+    click: () => tell("settings") };
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(mac ? [{ role: "appMenu", submenu: [{ role: "about" }, { type: "separator" }, settings,
                                              { type: "separator" }, { role: "hide" }, { role: "hideOthers" },
                                              { role: "unhide" }, { type: "separator" }, { role: "quit" }] }] : []),
-    { label: "File", submenu: [
-      { label: "New Session", accelerator: accelerator("new", "Mod+N"), click: () => tell("new") },
-      { label: "Open Folder…", accelerator: "CmdOrCtrl+O",
+    { label: menuText("File", "文件"), submenu: [
+      { label: menuText("New Session", "新建会话"), accelerator: accelerator("new", "Mod+N"), click: () => tell("new") },
+      { label: menuText("Open Folder…", "打开文件夹…"), accelerator: "CmdOrCtrl+O",
         click: async () => { const folder = await pickFolder(); if (folder) tell("folder", folder); } },
-      { label: "Go Anywhere…", accelerator: accelerator("switcher", "Mod+K"), click: () => tell("find") },
-      ...(mac ? [] : [{ type: "separator" }, settings, { type: "separator" }, { role: "quit" }]),
+      { label: menuText("Go Anywhere…", "快速跳转…"), accelerator: accelerator("switcher", "Mod+K"),
+        click: () => tell("find") },
+      ...(mac ? [] : [rule, settings, rule, native("quit", "退出")]),
     ] },
-    { label: "Edit", submenu: [
-      { role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" },
-      { role: "paste" }, { role: "selectAll" }, { type: "separator" },
+    { label: menuText("Edit", "编辑"), submenu: [
+      native("undo", "撤销"), native("redo", "重做"), rule, native("cut", "剪切"), native("copy", "复制"),
+      native("paste", "粘贴"), native("selectAll", "全选"), rule,
       // Electron has no find of its own: the page's looks through the conversation, folded work included
-      { label: "Find…", accelerator: "CmdOrCtrl+F", click: () => tell("findtext") },
-      { label: "Find Next", accelerator: "CmdOrCtrl+G", click: () => tell("findnext") },
-      { label: "Find Previous", accelerator: "CmdOrCtrl+Shift+G", click: () => tell("findprev") },
+      { label: menuText("Find…", "在会话中查找…"), accelerator: "CmdOrCtrl+F", click: () => tell("findtext") },
+      { label: menuText("Find Next", "查找下一处"), accelerator: "CmdOrCtrl+G", click: () => tell("findnext") },
+      { label: menuText("Find Previous", "查找上一处"), accelerator: "CmdOrCtrl+Shift+G", click: () => tell("findprev") },
     ] },
-    { label: "View", submenu: [
-      ...[["files", "Files", "Alt+1"], ["git", "Git", "Alt+2"], ["terminal", "Terminal", "Alt+3"],
-        ["tasks", "Inbox", "Alt+4"], ["health", "Service Health", "Alt+5"]].map(([key, label, fallback]) => ({
-          label, accelerator: accelerator(key, fallback), click: () => tell("workbench", key),
+    { label: menuText("View", "视图"), submenu: [
+      ...[["files", "Files", "文件", "Alt+1"], ["git", "Git", "Git", "Alt+2"],
+        ["terminal", "Terminal", "终端", "Alt+3"], ["tasks", "Inbox", "活动", "Alt+4"],
+        ["health", "Service Health", "服务状态", "Alt+5"]].map(([key, en, zh, fallback]) => ({
+          label: menuText(en, zh), accelerator: accelerator(key, fallback), click: () => tell("workbench", key),
         })),
-      { type: "separator" }, { label: "Toggle Sidebar", accelerator: accelerator("sidebar", "Mod+B"),
+      rule, { label: menuText("Toggle Sidebar", "显示或隐藏侧边栏"), accelerator: accelerator("sidebar", "Mod+B"),
         click: () => tell("sidebar") },
-                               { type: "separator" }, { role: "reload" }, { role: "toggleDevTools" },
-                               { type: "separator" },
-                               { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" },
-                               { type: "separator" }, { role: "togglefullscreen" }] },
-    { role: "windowMenu" },
-    { label: "Help", submenu: [
-      { label: "Service Health & Recovery", click: () => tell("workbench", "health") },
-      { label: "Check for Updates…", click: async () => {
+      rule, native("reload", "重新加载"), native("toggleDevTools", "开发者工具"),
+      rule, native("resetZoom", "重置缩放"), native("zoomIn", "放大"), native("zoomOut", "缩小"),
+      rule, native("togglefullscreen", "切换全屏"),
+    ] },
+    chineseMenu ? { label: "窗口", submenu: [native("minimize", "最小化"), native("zoom", "最大化或还原"),
+      native("close", "关闭窗口")] } : { role: "windowMenu" },
+    { label: menuText("Help", "帮助"), submenu: [
+      { label: menuText("Service Health & Recovery", "服务状态与恢复"), click: () => tell("workbench", "health") },
+      { label: menuText("Check for Updates…", "检查更新…"), click: async () => {
         const result = await checkUpdates();
-        dialog.showMessageBox(win, { type: "info", message: result.message });
+        dialog.showMessageBox(win, { type: "info", message: result.message, buttons: [menuText("OK", "确定")] });
       } },
     ] },
   ]));
@@ -293,15 +301,20 @@ function createWindow(url) {
           "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
           "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
           "menuButton: Boolean(document.getElementById('app-menu')), " +
+          "language: document.documentElement.lang, " +
           "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
           "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
           "signedIn: !location.search.includes('token=')})");
-        if (process.platform === "win32") report.menuBarVisible = win.isMenuBarVisible();
+        if (process.platform === "win32") {
+          report.menuBarVisible = win.isMenuBarVisible();
+          report.menuLabels = Menu.getApplicationMenu().items.map((item) => item.label);
+        }
         if (process.env.FREEHAND_DESKTOP_SHOT) {
           fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
         }
         console.log(JSON.stringify(report));
-        const menuReady = process.platform !== "win32" || (report.menuButton && !report.menuBarVisible);
+        const menuReady = process.platform !== "win32" || (report.menuButton && !report.menuBarVisible
+          && report.language === "zh-CN" && report.menuLabels.join(",") === "文件,编辑,视图,窗口,帮助");
         process.exitCode = report.page && report.ready && report.bridge === "function" && menuReady ? 0 : 1;
       } catch (error) {
         console.error(error.message);
@@ -341,6 +354,14 @@ function createWindow(url) {
 }
 
 ipcMain.handle("pick-folder", (event) => { assertTrusted(event); return pickFolder(); });
+ipcMain.handle("set-menu-language", (event, language) => {
+  assertTrusted(event);
+  if (process.platform !== "win32" || !["zh", "en"].includes(language)) return;
+  const state = readState();
+  if ((state.menuLanguage === "en" ? "en" : "zh") === language) return;
+  remember({ menuLanguage: language });
+  buildMenu({ ...state, menuLanguage: language });
+});
 ipcMain.handle("show-app-menu", (event, x, y) => {
   assertTrusted(event);
   if (process.platform !== "win32" || !Number.isFinite(x) || !Number.isFinite(y)) return;
@@ -525,7 +546,8 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 });
 let installedUpdates = null;
 async function checkUpdates() {
-  if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
+  if (DEVELOPMENT) return { message: menuText("Updates are available in installed releases, not development builds.",
+    "开发版本请通过项目源码更新。") };
   if (!installedUpdates) {
     const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
@@ -535,6 +557,7 @@ async function checkUpdates() {
     }
     const { createUpdates, prepareMacInstall } = require("./updates");
     installedUpdates = createUpdates({ currentVersion: app.getVersion(),
+      text: menuText,
       channel: metadata.freehandUpdateChannel, macSigned: metadata.freehandMacSigned === true,
       platform: process.platform, arch: app.runningUnderARM64Translation ? "arm64" : process.arch, packageType,
       getUpdater: () => require("electron-updater").autoUpdater,
@@ -558,10 +581,15 @@ ipcMain.handle("set-shortcuts", (event, keys) => {
   const allowed = new Set(["new", "switcher", "settings", "sidebar", "files", "git", "terminal", "tasks", "health",
     "panel"]);
   const values = Object.values(keys);
-  if (new Set(values).size !== values.length || Object.entries(keys).some(([key, value]) => !allowed.has(key)
+  const entries = Object.entries(keys);
+  if (new Set(values).size !== values.length || entries.some(([key, value]) => !allowed.has(key)
     || typeof value !== "string" || !/^(?:Mod\+)?(?:Alt\+)?(?:Shift\+)?[A-Z0-9,./;`=-]$/.test(value)
     || !value.includes("+") || ["Mod+Q", "Mod+W", "Mod+R", "Mod+L", "Mod+T", "Mod+C", "Mod+V", "Mod+X",
       "Mod+Z", "Mod+A"].includes(value))) throw new Error("Invalid or conflicting shortcut");
+  const state = readState(), previous = state.shortcuts || {};
+  const unchanged = Object.keys(previous).length === entries.length
+    && entries.every(([key, value]) => previous[key] === value);
+  if (unchanged) return;
   remember({ shortcuts: keys });
-  buildMenu();
+  buildMenu({ ...state, shortcuts: keys });
 });

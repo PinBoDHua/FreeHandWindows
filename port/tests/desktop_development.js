@@ -99,7 +99,7 @@ async function check() {
   assert.equal(cli(), installedCli);
 
   let setShortcuts, remembered;
-  const shortcuts = vm.createContext({ trusted: () => true, buildMenu() {},
+  const shortcuts = vm.createContext({ trusted: () => true, buildMenu() {}, readState: () => remembered || {},
     remember(value) { remembered = value; }, ipcMain: { handle(name, handler) {
       assert.equal(name, "set-shortcuts"); setShortcuts = handler;
     } },

@@ -94,6 +94,15 @@ test("unsupported and missing packages offer the official release page instead o
   assert.equal(f.count("updater"), 0);
 });
 
+test("Windows uses Chinese for the manual update dialog and the result", async () => {
+  const f = fixture({ platform: "win32", arch: "x64", text: (_en, zh) => zh });
+  assert.equal((await f.check()).message, "已推迟更新。");
+  const options = f.calls.find(([name]) => name === "dialog")[1];
+  assert.equal(options.message, "发现新版本 Freehand 0.2.0");
+  assert.deepEqual(options.buttons, ["打开发布页面", "稍后"]);
+  assert.equal(f.count("updater"), 0);
+});
+
 test("download Later retains the update; the next check installs without network or a second download", async () => {
   const f = fixture(); f.answers.push(0, 1, 0);
   assert.match((await f.check()).message, /Update downloaded/);

@@ -6,7 +6,8 @@
     ["usage", "Usage", "用量"], ["trash", "Trash", "废纸篓"],
     ["skills", "Skills", "技能管理"], ["appearance", "Appearance", "外观"],
     ["health", "About", "关于"], ["compaction", "Context", "上下文"], ["shortcuts", "Shortcuts", "快捷键"]];
-  const prefs = recall("freehand.appearance", { language: "en", font: "system", size: 14, density: "comfortable" });
+  const prefs = { language: desktop?.platform === "win32" ? "zh" : "en", font: "system", size: 14,
+    density: "comfortable", ...recall("freehand.appearance", {}) };
   // The active language may change after the startup preferences were loaded.
   const tr = (en, zh) => document.documentElement.lang === "zh-CN" ? zh || en : en;
   const label = (key) => { const s = sections.find((s) => s[0] === key); return tr(s[1], s[2]); };
@@ -2547,9 +2548,14 @@
       const px = Math.min(22, Math.max(12, Number(prefs.size) || 14));
       const sizes = [...new Set([12, 13, 14, 15, 16, 17, 18, 20, 22, px])].sort((a, b) => a - b);
       const fontSize = select(sizes.map((n) => [String(n), `${n} px`]), String(px), (v) => change("size", Number(v)));
-      const language = select([["en", "English"], ["zh", "简体中文"]], prefs.language, (v) => change("language", v));
+      const language = select([["zh", "简体中文"], ["en", "English"]], prefs.language, async (v) => {
+        change("language", v);
+        await open("appearance");
+        settingsHost?.querySelector("[data-language-choice]")?.focus({ preventScroll: true });
+      });
       font.setAttribute("aria-label", "Font"); fontSize.setAttribute("aria-label", "Font size");
       language.setAttribute("aria-label", "Language");
+      language.dataset.languageChoice = "";
       body.append(el("h3", "", tr("Appearance", "外观")),
         card(tr("Theme", "主题"), tr("System follows your computer's light or dark setting",
           "“系统”跟随电脑的浅色或深色设置"), seg([["system", tr("System", "系统"), "monitor"],
@@ -2690,9 +2696,12 @@
     for (const [selector, labels] of Object.entries(translations)) {
       const node = document.querySelector(selector); if (node) node.textContent = tr(...labels);
     }
-    input.placeholder = tr("Ask anything, or describe a task", "问个问题，或描述你想完成的任务");
-    if (!view.state?.title && !$("title").isContentEditable) $("title").textContent = tr("New conversation", "新建会话");
+    if (!view.state?.title && !$("title").isContentEditable) $("title").textContent = newConversationTitle();
     window.freehandLanguage?.(prefs.language);
+    if (desktop?.platform === "win32") {
+      desktop.setMenuLanguage?.(prefs.language)
+        .catch(() => toast("The application menu language could not be changed."));
+    }
   }
   const inbox = $("inbox");
   inbox.prepend(activityGlyph());

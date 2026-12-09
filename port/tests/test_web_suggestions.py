@@ -229,12 +229,16 @@ def test_model_generated_status_and_suggestion_are_not_translated_as_interface_l
     page.eval("show({type:'suggestion',turn:'one',status:'ready',text:'Continue'}); freehandLanguage('zh')")
     pause(page)
     assert page.eval("$('next-question-text').textContent") == "Continue"
+    assert page.eval("input.placeholder") == "问个问题，或描述你想完成的任务"
+    assert page.eval("getComputedStyle(input, '::placeholder').opacity") == "0"
     page.eval("setState({...view.state,busy:true}); show({type:'user',text:'test',n:0}); "
               "show({type:'tool_start',name:'bash',args:{command:'pytest -q',description:'Working'}})")
     head = "document.querySelector('.turn.live > summary .model-status')"
     page.wait_for(f"Boolean({head})")
     pause(page)
     assert page.eval(f"{head}.textContent") == "Working"
+    assert page.eval("input.placeholder") == "问个问题，或描述你想完成的任务"
+    assert page.eval("getComputedStyle(input, '::placeholder').opacity") == "1"
 
 
 

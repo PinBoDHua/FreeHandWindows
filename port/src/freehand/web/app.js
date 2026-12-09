@@ -763,7 +763,7 @@ function scheduleRender() {
    PACE.catchup seconds), within a floor and a ceiling, so a long burst neither crawls nor lands all at once. A block
    that has ended keeps flowing to its end before it is finished off. Read back, or with reduced motion, it is simply
    there. */
-const PACE = { min: 45, max: 900, catchup: 1.2 };     // characters a second; seconds
+const PACE = { min: 45, max: 900, catchup: 1.2, frameMs: 1000 / 32 };
 let pacer = 0, pacedAt = 0;
 
 function paced(node, draw, end) {
@@ -796,17 +796,20 @@ function pace() {
 
 function paceFrame(now) {
   pacer = 0;
+  const immediate = view.replaying || calm();
+  // Markdown is parsed again on each paint. Coalesce frames while keeping the pacing budget based on elapsed time.
+  if (!immediate && pacedAt && now - pacedAt < PACE.frameMs) { pace(); return; }
   // a frame long in coming (a tab in the background) does not turn into a burst
   const dt = pacedAt ? Math.min(now - pacedAt, 100) : 1000 / 60;
   pacedAt = now;
   const stick = nearBottom();
   const picked = getSelection();
-  let more = false;
+  let more = false, painted = false;
   for (const p of [...view.paced]) {
     if (!p.node.isConnected) { view.paced.delete(p); continue; }
     const behind = p.raw.length - p.shown;
     if (!picked.isCollapsed && p.node.contains(picked.anchorNode)) { more ||= behind > 0 || p.closed; continue; }
-    if (behind > 0 && (view.replaying || calm() || p.node.closest("details:not([open])"))) p.shown = p.raw.length;
+    if (behind > 0 && (immediate || p.node.closest("details:not([open])"))) p.shown = p.raw.length;
     else if (behind > 0) {
       p.budget += Math.min(PACE.max, Math.max(PACE.min, behind / PACE.catchup)) * dt / 1000;
       const step = Math.floor(p.budget);
@@ -819,12 +822,19 @@ function paceFrame(now) {
       view.paced.delete(p);
       p.drawn = p.shown;
       p.end();
+      painted = true;
       continue;
     }
-    if (p.shown !== p.drawn) { p.drawn = p.shown; p.draw(p.raw.slice(0, p.shown)); }
+    if (p.shown !== p.drawn) {
+      p.drawn = p.shown;
+      p.draw(p.raw.slice(0, p.shown));
+      painted = true;
+    }
     more ||= p.shown < p.raw.length;
   }
-  if (stick) toBottom(); else syncLatest();
+  if (painted) {
+    if (stick) toBottom(); else syncLatest();
+  }
   if (more) pace(); else pacedAt = 0;
 }
 
@@ -2595,6 +2605,7 @@ function setStopping(on) {
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
 }
+const newConversationTitle = () => document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation";
 function setState(state) {
   view.state = state;
   if (syncModels() && state) prefetchModels();
@@ -2602,7 +2613,7 @@ function setState(state) {
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
-    $("title").textContent = state?.title || (document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation");
+    $("title").textContent = state?.title || newConversationTitle();
   }
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
@@ -6148,7 +6159,7 @@ $("title").addEventListener("click", () => {
     title.removeEventListener("keydown", keys);
     const cur = view.state?.title || "";
     const name = title.textContent.trim();
-    if (!save || !view.session || !name || name === cur) { title.textContent = cur || "New conversation"; return; }
+    if (!save || !view.session || !name || name === cur) { title.textContent = cur || newConversationTitle(); return; }
     setState((await api(at("title"), { title: name })).state);
     loadOverview();
   });

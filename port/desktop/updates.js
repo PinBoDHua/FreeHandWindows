@@ -67,7 +67,7 @@ function prepareMacInstall(nativeUpdater, timeoutMs = 120000) {
 
 function createUpdates({ currentVersion, channel, platform, arch, packageType, macSigned,
   getUpdater, showDialog, openExternal, callService, saveDrafts, prepareInstall, recoverService,
-  releases = publishedReleases }) {
+  releases = publishedReleases, text = (en) => en }) {
   let pending = null, ready = null, autoUpdater = null, failed = false, prepared = false;
 
   function updater() {
@@ -87,26 +87,38 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
 
   async function manual(release, reason) {
     const url = installerURL(release, platform, arch, packageType);
-    const answer = await showDialog({ type: "info", message: `Freehand ${release.tag_name.slice(1)} is available`,
-      detail: `${reason}\n${url ? "Download the installer for this computer, then install it manually."
-        : "No matching installer was found. Open the release page to review supported platforms."}`,
-      buttons: [url ? "Open installer download" : "Open release page", "Later"], cancelId: 1 });
-    if (answer.response !== 0) return { message: "Update postponed." };
+    const version = release.tag_name.slice(1);
+    const detail = url ? text("Download the installer for this computer, then install it manually.",
+      "请下载适合这台电脑的安装包，然后手动安装。")
+      : text("No matching installer was found. Open the release page to review supported platforms.",
+        "未找到匹配的安装包。可打开发布页面查看支持的平台。");
+    const answer = await showDialog({ type: "info",
+      message: text(`Freehand ${version} is available`, `发现新版本 Freehand ${version}`), detail: `${reason}\n${detail}`,
+      buttons: [url ? text("Open installer download", "下载安装包") : text("Open release page", "打开发布页面"),
+        text("Later", "稍后")], cancelId: 1 });
+    if (answer.response !== 0) return { message: text("Update postponed.", "已推迟更新。") };
     await openExternal(url || `${RELEASES}/tag/${release.tag_name}`);
-    return { message: "Opened the official download. Finish tasks and close Freehand before replacing the app." };
+    return { message: text("Opened the official download. Finish tasks and close Freehand before replacing the app.",
+      "已打开官方下载。更新前请等待任务完成并退出 Freehand。") };
   }
 
   async function install() {
     const release = ready;
     let stopped = false;
-    const answer = await showDialog({ type: "info", message: `Freehand ${ready.tag_name.slice(1)} is ready`,
-      detail: "Installation waits until tasks and integrated terminals are finished.",
-      buttons: ["Restart and install", "Later"], cancelId: 1 });
-    if (answer.response !== 0) return { message: "Update downloaded. Check for updates again when ready to install." };
+    const version = ready.tag_name.slice(1);
+    const answer = await showDialog({ type: "info",
+      message: text(`Freehand ${version} is ready`, `Freehand ${version} 已准备好安装`),
+      detail: text("Installation waits until tasks and integrated terminals are finished.",
+        "请等待任务完成并关闭集成终端后再安装。"),
+      buttons: [text("Restart and install", "重启并安装"), text("Later", "稍后")], cancelId: 1 });
+    if (answer.response !== 0) return {
+      message: text("Update downloaded. Check for updates again when ready to install.", "更新已下载。准备安装时，请再次检查更新。"),
+    };
     try {
       const health = await callService("/api/ping");
       if (health.busy !== false) {
-        return { message: "Finish running tasks and close integrated terminals before installing." };
+        return { message: text("Finish running tasks and close integrated terminals before installing.",
+          "请等待运行中的任务完成，并关闭集成终端后再安装。") };
       }
       if (platform === "darwin" && !prepared) {
         await prepareInstall();
@@ -118,26 +130,29 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       stopped = true;
       updater().quitAndInstall(false, true);
       if (failed) throw new Error("Installer refused the update");
-      return { message: "Restarting to install the update." };
+      return { message: text("Restarting to install the update.", "正在重启并安装更新。") };
     } catch {
       if (stopped) {
         try { await recoverService(); } catch { /* the existing Service Health panel offers recovery */ }
       }
       if (!ready) return manual(release,
-        "Update verification or installation failed. No automatic update was installed.");
-      return { message: "Installation could not start. Your update is kept; check Service Health and try again." };
+        text("Update verification or installation failed. No automatic update was installed.", "更新验证或安装失败。请手动安装更新。"));
+      return { message: text("Installation could not start. Your update is kept; check Service Health and try again.",
+        "无法启动安装。已保留下载的更新，请检查服务状态后重试。") };
     }
   }
 
   async function check() {
     if (ready) return install();
     const release = latestRelease(await releases(channel), currentVersion, channel);
-    if (!release) return { message: `You're up to date on the ${channel} channel.` };
+    if (!release) return { message: text(`You're up to date on the ${channel} channel.`,
+      `当前已是${channel === "preview" ? "预览" : "稳定"}渠道的最新版本。`) };
     if ((platform === "darwin" && !macSigned) || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"
-        ? "This Mac build cannot install updates in place: a Developer ID signature is required."
-        : "This package cannot install updates in place.");
+        ? text("This Mac build cannot install updates in place: a Developer ID signature is required.",
+          "此 macOS 构建需要 Developer ID 签名才能直接安装更新。")
+        : text("This package cannot install updates in place.", "此安装包需要手动更新。"));
     }
     try {
       failed = false;
@@ -148,7 +163,9 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       const found = await engine.checkForUpdates();
       if (!found || found.updateInfo.version !== release.tag_name.slice(1)) throw new Error("Missing update metadata");
       if (platform === "darwin" && found.updateInfo.freehandMacSigned !== true) {
-        return manual(release, "This release is not marked Developer ID signed; automatic installation is disabled.");
+        return manual(release,
+          text("This release is not marked Developer ID signed; automatic installation is disabled.",
+            "此版本未标记为使用 Developer ID 签名。请手动安装更新。"));
       }
       const version = release.tag_name.slice(1);
       const expected = platform === "darwin"
@@ -159,25 +176,30 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
         throw new Error("Missing update for this architecture and package");
       }
       if (found.isUpdateAvailable === false) {
-        return manual(release, "This update cannot be installed automatically on this system.");
+        return manual(release, text("This update cannot be installed automatically on this system.",
+          "请在此系统上手动安装更新。"));
       }
-      const answer = await showDialog({ type: "info", message: `Freehand ${found.updateInfo.version} is available`,
-        detail: "Download the update? You will be asked again before restarting to install.",
-        buttons: ["Download", "Later"], cancelId: 1 });
-      if (answer.response !== 0) return { message: "Update postponed." };
+      const answer = await showDialog({ type: "info",
+        message: text(`Freehand ${version} is available`, `发现新版本 Freehand ${version}`),
+        detail: text("Download the update? You will be asked again before restarting to install.",
+          "要下载更新吗？重启安装前会再次确认。"),
+        buttons: [text("Download", "下载"), text("Later", "稍后")], cancelId: 1 });
+      if (answer.response !== 0) return { message: text("Update postponed.", "已推迟更新。") };
       await engine.downloadUpdate();
       if (failed) throw new Error("Update download failed");
       ready = release;
       prepared = false;
     } catch {
-      return manual(release, "Automatic update failed. Check your connection or use the official installer.");
+      return manual(release, text("Automatic update failed. Check your connection or use the official installer.",
+        "自动更新失败。请检查网络连接，或使用官方安装包。"));
     }
     return install();
   }
 
   return function checkUpdates() {
     if (!pending) pending = check().catch(() => ({
-      message: "Update check failed. Check your connection and try again; no update was installed.",
+      message: text("Update check failed. Check your connection and try again; no update was installed.",
+        "检查更新失败。请检查网络连接后重试。"),
     })).finally(() => { pending = null; });
     return pending;
   };

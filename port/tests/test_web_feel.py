@@ -251,6 +251,30 @@ def test_a_reply_flows_in_at_a_pace_a_person_can_read(page, tmp_path):
     assert page.eval(f"{reply}.textContent.includes('THE END') && !view.paced.size")
 
 
+def test_fast_displays_batch_markdown_paints_without_slowing_text(page):
+    page.call("Emulation.setEmulatedMedia", MOTION)
+    pacing = page.eval("""(() => {
+      const node = log.appendChild(el('div'));
+      const request = window.requestAnimationFrame;
+      let paints = 0, broken = false;
+      window.requestAnimationFrame = () => 1;
+      const reply = paced(node, (text) => { paints++; broken ||= !text.isWellFormed(); }, () => {});
+      try {
+        feed(reply, '🪴'.repeat(1400));
+        for (let frame = 1; frame <= 120; frame++) paceFrame(frame * 1000 / 120);
+        return { paints, broken, shown: reply.shown };
+      } finally {
+        window.requestAnimationFrame = request;
+        view.paced.delete(reply);
+        pacer = pacedAt = 0;
+        node.remove();
+      }
+    })()""")
+    assert 20 <= pacing["paints"] <= 32
+    assert 850 <= pacing["shown"] <= 950
+    assert not pacing["broken"]
+
+
 DRAG = """((type) => {
   const transfer = new DataTransfer();
   transfer.items.add(new File(['bytes'], 'notes.txt', {type: 'text/plain'}));

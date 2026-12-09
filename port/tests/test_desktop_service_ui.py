@@ -1,4 +1,4 @@
-"""Render the desktop's deferred-update notice in the real page, without a model or a running task."""
+"""Desktop language, menu and service-update UI in the real page, without a model call."""
 import json
 from pathlib import Path
 
@@ -16,11 +16,15 @@ client = wb.client
 
 def test_windows_application_menu_opens_from_the_header(client, chrome_page):
     chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {
-        "source": "window.freehandDesktop = { platform: 'win32', showAppMenu(x, y) {"
+        "source": "window.freehandDesktop = { platform: 'win32', "
+                  "async setMenuLanguage(value) { window.nativeLanguage = value; }, showAppMenu(x, y) {"
                   "window.menuPoint = [x, y]; return new Promise(resolve => { window.closeAppMenu = resolve; }); } };",
     })
     start(chrome_page, client, wb.create(client, True))
-    chrome_page.eval("freehandLanguage('zh'); $('app-menu').focus()")
+    assert chrome_page.eval("window.nativeLanguage") == "zh"
+    assert chrome_page.eval("input.placeholder") == "问个问题，或描述你想完成的任务"
+    assert chrome_page.eval("input.getAttribute('aria-label')") == "发给模型的消息"
+    chrome_page.eval("$('app-menu').focus()")
     button = "$('app-menu')"
     assert chrome_page.eval(f"{button}.getAttribute('aria-label')") == "应用菜单"
     assert chrome_page.eval(f"{button}.closest('.head-tools') !== null")
@@ -30,6 +34,17 @@ def test_windows_application_menu_opens_from_the_header(client, chrome_page):
         assert chrome_page.eval(f"menuPoint[1] > {button}.getBoundingClientRect().bottom")
         chrome_page.eval("closeAppMenu()")
         chrome_page.wait_for(f"{button}.getAttribute('aria-expanded') === 'false'")
+    chrome_page.eval("void openSettings('appearance')")
+    language = "document.querySelector('[data-language-choice]')"
+    chrome_page.wait_for(f"{language}?.value === 'zh'")
+    chrome_page.eval(f"{language}.value = 'en'; {language}.dispatchEvent(new Event('change'))")
+    chrome_page.wait_for(f"{language}?.value === 'en' && document.activeElement === {language}")
+    assert chrome_page.eval("window.nativeLanguage") == "en"
+    assert chrome_page.eval(f"{button}.getAttribute('aria-label')") == "Application menu"
+    assert chrome_page.eval("input.placeholder") == "Ask anything, or describe a task"
+    assert chrome_page.eval("window.freehandStorage.flush()")
+    chrome_page.call("Page.reload")
+    chrome_page.wait_for("!document.querySelector('dialog[open]') && window.nativeLanguage === 'en'")
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])

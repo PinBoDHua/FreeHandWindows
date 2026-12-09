@@ -16,7 +16,8 @@ function deferred() {
 
 function harness(first, platform = "darwin") {
   const h = { outputs: [first], starts: [], loads: [], notices: [], events: [], pings: 0,
-    health: { busy: true }, recovery: {}, saved: {}, flush: async () => true };
+    health: { busy: true }, recovery: {}, saved: {}, flush: async () => true,
+    handlers: {}, menuBuilds: 0, desktopState: { session: "#session/s1" } };
   const renderer = vm.createContext({
     document: { body: { inert: false }, documentElement: { lang: "en" } }, notice: (text) => h.notices.push(text),
     keepDraft() { h.events.push("keep"); },
@@ -38,6 +39,7 @@ function harness(first, platform = "darwin") {
       this.webContents.setWindowOpenHandler = () => {};
       this.webContents.getURL = () => this.url;
       this.webContents.executeJavaScript = async (script) => vm.runInContext(script, renderer);
+      this.webContents.send = (...args) => { h.command = args; };
     }
     getContentSize() { return [800, 600]; }
     async loadURL(url) {
@@ -72,12 +74,16 @@ function harness(first, platform = "darwin") {
       if (name === "electron") return {
         app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
         BrowserWindow: FakeWindow,
-        ipcMain: { on() {}, handle(name, handler) { if (name === "show-app-menu") h.showMenu = handler; } },
-        Menu: { getApplicationMenu: () => ({ popup: (options) => { h.popup = options; } }) },
+        ipcMain: { on() {}, handle(name, handler) { h.handlers[name] = handler; } },
+        Menu: { buildFromTemplate: (items) => ({ items, popup: (options) => { h.popup = options; } }),
+          setApplicationMenu(menu) { h.menuBuilds++; h.menu = menu; }, getApplicationMenu: () => h.menu },
       };
       if (name === "node:fs") return { readFileSync(file) {
         assert.equal(file, path.join("/unused", "state.json"));
-        return JSON.stringify({ session: "#session/s1" });
+        return JSON.stringify(h.desktopState);
+      }, mkdirSync() {}, writeFileSync(file, data) {
+        assert.equal(file, path.join("/unused", "state.json"));
+        h.desktopState = JSON.parse(data);
       } };
       if (name === "node:os") return { homedir: () => "/home" };
       if (name === "node:path") return path;
@@ -116,6 +122,7 @@ function harness(first, platform = "darwin") {
   });
   vm.runInContext(source, context, { timeout: 1000 });
   h.launch = () => context.launchWithRecovery();
+  h.buildMenu = () => context.buildMenu();
   h.restart = () => context.restartService(false);
   h.state = () => vm.runInContext("({address, allowedOrigin, serviceStale, restarting})", context);
   h.inert = () => renderer.document.body.inert;
@@ -126,19 +133,44 @@ function harness(first, platform = "darwin") {
 async function check() {
   {
     const h = harness({ url: NEW, stale: false }, "win32");
+    h.buildMenu();
     await h.launch();
     assert.equal(h.windowOptions.autoHideMenuBar, true);
     const event = { sender: h.window.webContents, senderFrame: { url: NEW } };
-    assert.throws(() => h.showMenu({ ...event, senderFrame: { url: "https://example.test" } }, 20, 40), /Untrusted/);
-    assert.equal(h.showMenu(event, NaN, 40), undefined);
+    const showMenu = h.handlers["show-app-menu"], setMenuLanguage = h.handlers["set-menu-language"];
+    const untrusted = { ...event, senderFrame: { url: "https://example.test" } };
+    assert.throws(() => showMenu(untrusted, 20, 40), /Untrusted/);
+    assert.throws(() => setMenuLanguage(untrusted, "en"), /Untrusted/);
+    assert.equal(showMenu(event, NaN, 40), undefined);
+    assert.equal(h.menu.items.map((item) => item.label).join(","), "文件,编辑,视图,窗口,帮助");
+    for (const group of h.menu.items) for (const item of group.submenu) {
+      if (item.type !== "separator") assert.match(item.label, /[\p{Script=Han}]|^Git$/u);
+    }
+    assert.equal(h.menu.items[1].submenu.find((item) => item.role === "copy").label, "复制");
+    assert.equal(h.menu.items[3].submenu.map((item) => item.role).join(","), "minimize,zoom,close");
+    h.menu.items[0].submenu[0].click();
+    assert.deepEqual(h.command, ["command", "new", undefined]);
     let closed = false;
-    const opened = h.showMenu(event, 20, 40).then(() => { closed = true; });
+    const opened = showMenu(event, 20, 40).then(() => { closed = true; });
     assert.equal(h.popup.window, h.window);
     assert.deepEqual([h.popup.x, h.popup.y], [25, 50]);
     assert.equal(closed, false);
     h.popup.callback();
     await opened;
     assert.equal(closed, true);
+    h.handlers["set-shortcuts"](event, { new: "Mod+Shift+N" });
+    setMenuLanguage(event, "en");
+    assert.equal(h.desktopState.menuLanguage, "en");
+    assert.equal(h.menu.items[0].label, "File");
+    assert.equal(h.menu.items[0].submenu[0].accelerator, "CmdOrCtrl+Shift+N");
+    const menuBuilds = h.menuBuilds;
+    setMenuLanguage(event, "en");
+    setMenuLanguage(event, "unknown");
+    h.handlers["set-shortcuts"](event, { new: "Mod+Shift+N" });
+    assert.equal(h.menuBuilds, menuBuilds);
+    setMenuLanguage(event, "zh");
+    assert.equal(h.menu.items[0].label, "文件");
+    assert.equal(h.menu.items[0].submenu[0].accelerator, "CmdOrCtrl+Shift+N");
   }
 
   for (const stale of [false, undefined]) {
