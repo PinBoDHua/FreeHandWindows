@@ -38,6 +38,11 @@ def _find_chrome() -> str | None:
         shutil.which("chromium") or "",
         shutil.which("chromium-browser") or "",
     ]
+    if sys.platform == "win32":
+        roots = ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+        candidates += [str(Path(os.environ[root]) / "Google" / "Chrome" / "Application" / "chrome.exe")
+                       for root in roots if os.environ.get(root)]
+        candidates.append(shutil.which("chrome") or "")
     for path in candidates:
         if path and os.path.isfile(path) and os.access(path, os.X_OK):
             return path

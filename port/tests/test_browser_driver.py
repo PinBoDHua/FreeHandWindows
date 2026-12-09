@@ -1,6 +1,7 @@
 """A broken browser should fail before an entire shard, without leaving child processes behind."""
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,6 +9,18 @@ from unittest.mock import Mock
 import pytest
 
 import test_web_e2e as e2e
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows install locations")
+def test_find_chrome_checks_the_windows_install_locations(monkeypatch, tmp_path):
+    exe = tmp_path / "Google" / "Chrome" / "Application" / "chrome.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    monkeypatch.delenv("FREEHAND_CHROME", raising=False)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert e2e._find_chrome() == str(exe)
 
 
 def test_browser_connects(chrome_binary):

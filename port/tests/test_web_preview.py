@@ -237,7 +237,10 @@ def test_image_file_entry_points_share_popup(preview, launches, entry):
 
 def test_image_symlink_with_document_name_uses_server_type(preview, launches):
     page, sid, cwd = preview
-    (cwd / 'alias.txt').symlink_to(cwd / 'figure.png')
+    try:
+        (cwd / 'alias.txt').symlink_to(cwd / 'figure.png')
+    except OSError:
+        pytest.skip("creating a symlink needs Developer Mode or SeCreateSymbolicLinkPrivilege on Windows")
     open_pdf(page)
     page.eval("log.append(sayNode('[Image alias](alias.txt)'))")
     click(page, '[data-file="alias.txt"]')
