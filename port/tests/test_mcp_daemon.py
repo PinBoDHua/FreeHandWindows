@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 
-from freehand import mcp
+from freehand import cli, mcp, session
 from test_mcp import STDIO_SERVER
 
 
@@ -79,3 +79,26 @@ def test_stop_asks_a_running_daemon_to_exit(tmp_path):
         mcp.stop_daemon("stopped", spec)
         thread.join(10)
     assert mcp._read_daemon_state("stopped", spec) is None
+
+
+def test_the_mcp_stop_command_stops_a_running_persistent_server(tmp_path, capsys):
+    script = tmp_path / "server.py"
+    script.write_text(STDIO_SERVER)
+    spec = {"command": sys.executable, "args": [str(script)], "persistent": True}
+    session.save_setting("mcp_servers", {"counter": spec})
+    outcome = {}
+    thread = threading.Thread(target=lambda: outcome.setdefault(
+        "code", mcp.serve_daemon("counter", spec, idle_s=60.0)), daemon=True)
+    thread.start()
+    try:
+        assert wait_for(lambda: ping("counter", spec)), "the daemon never answered"
+        assert cli.main(["mcp", "stop", "counter"]) == 0
+        assert capsys.readouterr().out.strip() == "Stopped counter."
+        assert wait_for(lambda: not marker("counter", spec).exists()), "stop did not stop it"
+        thread.join(10)
+        assert not thread.is_alive() and outcome.get("code") == 0
+        assert cli.main(["mcp", "stop", "counter"]) == 1
+        assert "is not running in the background" in capsys.readouterr().err
+    finally:
+        mcp.stop_daemon("counter", spec)
+        thread.join(10)
