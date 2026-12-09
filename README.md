@@ -14,6 +14,13 @@ WSL2。
   子进程被 winpty 重新拉起后立刻失败（持久 MCP 守护进程正是这样启动的）。
 - 原子写入（会话 `meta.json`/`transcript.json`、设置、凭据、Web 状态）在 Windows 上会短暂重试：Windows 在文件被
   读取方打开时拒绝 `os.replace`（WinError 5/32），此前并发保存会在后台线程抛出 `PermissionError`。
+- 真实浏览器测试套件现在能在 Windows 上跑：`FREEHAND_CHROME` 可指向 Chrome for Testing 或已安装的 Chrome
+  （`_find_chrome` 也会查找常见安装目录），并修掉了三处 POSIX 假设：文本附件按平台换行写入、符号链接用例缺少
+  权限跳过、快照用例把路径分隔符硬编码成 `/`。
+- 快照不再收录项目目录中的 Freehand 自身文件：`FREEHAND_HOME` 位于项目内时，检查点会把快照仓库自己再存一遍、
+  导致仓库指数增长（`git add -A` 从毫秒变成数秒）；测试夹具的假 home 也移到被测目录之外。
+- 被拒绝的 POST 会读完请求体再关闭连接，避免 Windows 连接的 RST 抢在 403 响应之前；被停止的 `!command` 不再
+  等待残留孙进程关闭输出管道（`taskkill /T` 偶尔漏掉刚启动的 `sleep`）。
 - 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
 
 ## Windows 本地更新 · 2026-12-09
@@ -47,14 +54,17 @@ WSL2。
   关闭窗口后后台服务仍能继续运行。
 - **文档**：新增 [`port/docs/windows.md`](port/docs/windows.md)；README 的中英文安装说明已更新。
 
-## 初版移植验证
+## 移植验证
 
-在 Windows 10 19045 / Python 3.15 上：
+在 Windows 10 19045 / Python 3.15 上（2026-12-10，最新一次完整运行）：
 
-- 完整非浏览器测试：**2056 passed, 68 skipped**（跳过的都是 POSIX PTY、符号链接、POSIX 文件名等 Windows 不适用项）。
-- 运行时测试 32 passed；ACP 18 passed；Web/工作台/快照/MCP 全部通过。
-- Windows 专项测试（`tests/test_windows_port.py`）9 passed：shell 发现、路径转换、命令行拆分、锁、安装器语法、桌面配置、
-  `freehand doctor`。
+- 完整非浏览器测试：**2104 passed, 73 skipped**（跳过的都是 POSIX PTY、符号链接、POSIX 文件名等 Windows 不适用项）；
+  分 3 片并行执行，三片全部通过。
+- 真实浏览器测试（Chrome for Testing 159，用 `FREEHAND_CHROME` 指定）：**456 passed, 5 skipped**，覆盖 Web UI 交互、
+  工作台、文件预览、快照仓库、会话流和设置面板。
+- Windows 专项测试（`tests/test_windows_port.py`）34 passed：shell 发现、路径转换、命令行拆分、锁、原子写入重试、
+  Mintty 管道识别、持久 MCP 守护进程、安装器语法、桌面配置和 `freehand doctor`。
+- 桌面端检查：`npm audit`、构建依赖契约、更新与签名契约全部通过。
 - 桌面内置 CLI 构建通过：`desktop/runtime/freehand/freehand.exe --version` → `freehand 0.1.4`。
 - Windows x64 发行包验证通过：NSIS 安装、启动和卸载，便携版启动、服务退出和临时解包清理。
 - PowerShell 安装脚本已用独立 uv 工具目录验证，调用脚本时可以位于源码目录之外。
@@ -128,7 +138,8 @@ integration and desktop app run natively (no WSL required). The single `bash` to
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
 and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
 
-Verification on Windows 10: **2056 passed, 68 skipped** in the non-browser suite, plus 9 Windows-specific tests. The
-Windows desktop build produces both the NSIS installer and a portable executable, each with a bundled CLI.
+Verification on Windows 10: **2104 passed, 73 skipped** in the non-browser suite, **456 passed, 5 skipped** in the
+real-browser suite (Chrome for Testing 159), plus 34 Windows-specific tests. The Windows desktop build produces both the
+NSIS installer and a portable executable, each with a bundled CLI.
 
 See [`port/docs/windows.md`](port/docs/windows.md) for details.
