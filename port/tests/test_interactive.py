@@ -1,10 +1,14 @@
 """Interactive sessions: turns that end on a reply, interrupts, sessions on disk, the display and the REPL."""
 from __future__ import annotations
 
+import csv
 import io
 import json
+import os
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -16,7 +20,7 @@ from rich.console import Console
 from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript
 from repl_driver import Driver, wait_until
 from freehand import cli, session, ui
-from freehand.runtime import agent as runtime, progress
+from freehand.runtime import agent as runtime, host, progress
 
 
 # ---- turns ------------------------------------------------------------------------------------------------------------ #
@@ -103,8 +107,23 @@ def test_an_interrupt_closes_open_tool_calls_and_tells_the_model(tmp_path):
     assert any("interrupted your previous turn" in t for t in developer_texts(sent))
 
 
+def sleeping_child():
+    # MSYS bash's $$ is not the Windows PID seen by native process APIs.
+    code = "import os, time; from pathlib import Path; Path('pid').write_text(str(os.getpid())); time.sleep(30)"
+    return f"{host.quote_path(sys.executable)} -c {shlex.quote(code)}; exit $?"
+
+
+def process_running(pid):
+    if os.name == "nt":
+        result = subprocess.run(["tasklist.exe", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                capture_output=True, check=True)
+        rows = csv.reader(result.stdout.decode("oem", errors="replace").splitlines())
+        return any(len(row) >= 2 and row[1] == str(pid) for row in rows)
+    return subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 0
+
+
 def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
+    srv = FakeResponses([[call("bash", 1, command=sleeping_child())]])
     try:
         h = make_session(tmp_path, srv.url)
         agent = load_runtime(h).Agent(h)
@@ -115,9 +134,7 @@ def test_ctrl_c_during_a_command_kills_its_process_group(tmp_path):
     finally:
         srv.close()
     pid = int((tmp_path / "work" / "pid").read_text())
-    time.sleep(0.2)
-    alive = subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode == 0
-    assert not alive
+    wait_until(lambda: not process_running(pid), what="the command's child process to exit")
 
 
 def test_reasoning_items_rejected_after_a_model_switch_are_dropped(tmp_path):
@@ -317,22 +334,28 @@ def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):
 
 
 def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")], [say("Stopped, as you asked.")]])
+    srv = FakeResponses([[call("bash", 1, command=sleeping_child())], [say("Stopped, as you asked.")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
-        drv.send("run the long job\r")
-        wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip(), what="the command")
-        t0 = time.time()
-        drv.send("\x1b")
-        drv.wait_idle()
-        assert time.time() - t0 < 5
-        assert "Interrupted" in drv.out
-        pid = int((tmp_path / "pid").read_text())
-        wait_until(lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0,
-                   what="the command's process to exit")
-        drv.turn("ok, what happened?")
-        drv.quit()
+        try:
+            drv.send("run the long job\r")
+            pid_file = tmp_path / "pid"
+            wait_until(lambda: pid_file.exists() and pid_file.read_text().strip(), what="the command")
+            pid = int(pid_file.read_text())
+            assert process_running(pid)
+            t0 = time.time()
+            drv.send("\x1b")
+            drv.wait_idle()
+            assert time.time() - t0 < 5
+            assert "Interrupted" in drv.out
+            wait_until(lambda: not process_running(pid), what="the command's child process to exit")
+            drv.turn("ok, what happened?")
+        finally:
+            if drv.app.busy:
+                drv.send("\x1b")
+                drv.wait_idle()
+            drv.quit()
     finally:
         srv.close()
     sent = srv.requests[1]["input"]

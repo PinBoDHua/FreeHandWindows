@@ -3,7 +3,10 @@ hidden behind a long paste, cache files offered for @, and your own command's ou
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import subprocess
+import sys
 import time
 
 from rich.console import Console
@@ -70,19 +73,25 @@ def test_your_own_command_shows_most_of_its_output():
 
 
 def test_context_says_whether_it_was_edited(tmp_path, monkeypatch):
+    editor = tmp_path / "test editor.py"
+    editor.write_text("pass\n", encoding="utf-8")
+    argv = [sys.executable, str(editor)]
+    monkeypatch.setenv("VISUAL", subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv))
     srv = FakeResponses([[say("Hi.")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
-        drv.turn("hello")
-        monkeypatch.setenv("VISUAL", "true")                         # an editor left without a change
-        drv.send("/context\r")
-        wait_until(lambda: "The context is unchanged." in drv.out, what="the unchanged note")
-        assert "Your edits are sent" not in drv.out
-        monkeypatch.setenv("VISUAL", """sh -c 'printf " " >> "$0"'""")   # an edit (still valid JSON)
-        drv.send("/context\r")
-        wait_until(lambda: "Your edits are sent" in drv.out, what="the edited note")
-        drv.quit()
+        try:
+            drv.turn("hello")
+            drv.send("/context\r")
+            wait_until(lambda: "The context is unchanged." in drv.out, what="the unchanged note")
+            assert "Your edits are sent" not in drv.out
+            editor.write_text("import sys\nwith open(sys.argv[1], 'a', encoding='utf-8') as f:\n    f.write(' ')\n",
+                              encoding="utf-8")
+            drv.send("/context\r")
+            wait_until(lambda: "Your edits are sent" in drv.out, what="the edited note")
+        finally:
+            drv.quit()
     finally:
         srv.close()
 
