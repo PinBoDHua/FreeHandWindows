@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import csv
 import io
 import hmac
@@ -810,6 +811,28 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(given.encode(), self.hub.token.encode())
 
     # ---- replies -------------------------------------------------------------------------------------------------- #
+    def _drain_body(self) -> None:
+        """Read a body the answer did not consume, so the close is a FIN rather than a reset that can reach the client
+        before the answer (Windows resets a connection closed with unread input). Bounded and time-limited: a refused
+        request need not be honest."""
+        if getattr(self, "_body_read", False):
+            return
+        try:
+            length = int((self.headers.get("Content-Length") or "0").strip())
+        except ValueError:
+            return
+        if not 0 < length <= BODY_MAX:
+            return
+        previous = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(1.0)
+            self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                self.connection.settimeout(previous)
+
     def reply(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -838,7 +861,9 @@ class Handler(BaseHTTPRequestHandler):
         if n > BODY_MAX:
             raise ApiError(413, "The request is too large.")
         try:
-            data = json.loads(self.rfile.read(n) or b"{}")
+            raw = self.rfile.read(n)
+            self._body_read = True
+            data = json.loads(raw or b"{}")
         except ValueError:
             raise ApiError(400, "The request body is not JSON.") from None
         if not isinstance(data, dict):
@@ -1101,10 +1126,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self.hub.active = time.time()
+        self._body_read = False
         if not self.allowed(changing=True):
             # the body is not read: the connection cannot carry another request, which would start inside it
             self.close_connection = True
             self.json({"error": "This request did not come from Freehand's own page.", "code": "forbidden"}, 403)
+            self._drain_body()
             return
         try:
             self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
@@ -1118,6 +1145,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"error": str(exc), "code": "refused", "detail": getattr(exc, "detail", "")}, 409)
         except Exception as exc:  # noqa: BLE001
             self.json(unexpected(exc), 500)
+        self._drain_body()
 
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
         hub = self.hub

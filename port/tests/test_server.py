@@ -1146,8 +1146,10 @@ def test_the_persons_own_command_is_stopped_by_an_interrupt(tmp_path):
     worker.start()
     wait_until(lambda: c.shell_proc, what="the command")
     c.interrupt()
-    worker.join(10)
-    assert time.time() - t0 < 8 and done["output"].endswith("[stopped]") and "never" not in done["output"]
+    limit = 20 if os.name == "nt" else 8      # taskkill walks the process tree; a loaded Windows takes seconds
+    worker.join(limit)
+    output = done.get("output", "")
+    assert time.time() - t0 < limit and output.endswith("[stopped]") and "never" not in output
 
 
 def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, client):
