@@ -309,6 +309,18 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
                 break
             chunks.append(chunk)
         proc.wait()
+    except (OSError, ValueError):
+        # stop_shell closed the pipe as well as killing the command. A grandchild of a stopped shell can keep the
+        # write end of that pipe open (Git Bash's `sleep` survives `taskkill /T` often enough to matter), and the read
+        # above would then wait for a command that has already been stopped.
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
@@ -332,3 +344,10 @@ def stop_shell(proc: Any) -> None:
         host.kill_tree(proc)
     else:
         host.terminate_tree(proc)
+    # The command's descendants may outlive `taskkill /T` for a moment and keep its output pipe open; closing the read
+    # end ends a stop at once rather than when the last straggler exits.
+    try:
+        if proc.stdout:
+            proc.stdout.close()
+    except (OSError, ValueError):
+        pass
