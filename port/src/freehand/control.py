@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
+from freehand.runtime import host
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -749,7 +750,8 @@ class Controller:
 
     def messages(self) -> list[dict[str, Any]]:
         try:
-            return json.loads((self.dir / "messages.json").read_text(encoding="utf-8"))
+            with host.open_text(self.dir / "messages.json") as handle:
+                return json.load(handle)
         except (FileNotFoundError, ValueError):
             return []
 

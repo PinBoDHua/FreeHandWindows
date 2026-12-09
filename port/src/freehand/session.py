@@ -157,7 +157,8 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        text = path.read_text(encoding="utf-8")
+        with host.open_text(path) as handle:
+            text = handle.read()
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -597,7 +598,7 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        with (d / "session.json").open(encoding="utf-8") as f:
+        with host.open_text(d / "session.json") as f:
             data = json.load(f)
             updated = os.fstat(f.fileno()).st_mtime
     except (FileNotFoundError, ValueError):
@@ -605,7 +606,7 @@ def info(d: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     try:
-        with (d / ".state" / "meta.json").open(encoding="utf-8") as f:
+        with host.open_text(d / ".state" / "meta.json") as f:
             meta = json.load(f)
             if isinstance(meta, dict) and meta:
                 updated = os.fstat(f.fileno()).st_mtime
@@ -619,7 +620,7 @@ def info(d: Path) -> dict[str, Any]:
     try:
         messages = d / "messages.json"
         data["asked"], data["has_messages"] = _message_summary(messages, _file_version(messages))
-    except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         data["asked"], data["has_messages"] = 0.0, False
     data["asked"] = data["asked"] or data["updated"]
     data["title"] = data.get("title") or first_user_text(d)
@@ -636,13 +637,15 @@ def _file_version(path: Path) -> tuple[int, ...]:
 
 @lru_cache(maxsize=4096)
 def _message_summary(path: Path, _version: tuple[int, ...]) -> tuple[float, bool]:
-    records = json.loads(path.read_text(encoding="utf-8"))
+    with host.open_text(path) as handle:
+        records = json.load(handle)
     return (float(records[-1]["time"]), True) if records else (0.0, False)
 
 
 def _transcript_items(path: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    with host.open_text(path) as handle:
+        data = json.load(handle)
     items = data.get("items") if isinstance(data, dict) else data
     if not isinstance(items, list):
         return []

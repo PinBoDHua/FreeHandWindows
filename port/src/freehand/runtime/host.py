@@ -565,6 +565,22 @@ def replace_file(tmp: Path | str, path: Path | str, *, timeout: float = 1.0) -> 
             time.sleep(0.01)
 
 
+def open_text(path: Path | str, encoding: str = "utf-8", *, timeout: float = 1.0) -> Any:
+    """Open a text file for reading, waiting while Windows refuses because the file is being replaced atomically.
+
+    The writer retries its rename while a reader has the file open (replace_file); the reader must likewise wait for a
+    rename in flight, or a session saved in a background thread makes a page's next read fail with a sharing error."""
+    path = Path(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return path.open(encoding=encoding)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def resolve_program(command: str) -> str:
     """A program name as the OS will start it. On Windows `code`, `npx` and an editor on PATH are often a .cmd shim,
     which CreateProcess cannot start by name: shutil.which finds the shim (and the PATH entry, as before, elsewhere)."""
