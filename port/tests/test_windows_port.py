@@ -74,6 +74,18 @@ def test_conpty_is_reported_on_supported_windows():
     assert isinstance(host.conpty_supported(), bool)
 
 
+def test_the_conpty_child_starts_with_the_pseudo_console_handles():
+    """Without STARTF_USESTDHANDLES a child under redirected stdio keeps the parent's pipe and the terminal stays empty."""
+    if not host.conpty_supported():
+        pytest.skip("ConPTY APIs require Windows 10 1809")
+    from freehand import winpty
+
+    startup = winpty.ConPty._startup_info(ctypes.create_string_buffer(8))
+    assert startup.StartupInfo.dwFlags & winpty.STARTF_USESTDHANDLES
+    assert startup.StartupInfo.hStdInput is None and startup.StartupInfo.hStdOutput is None
+    assert startup.StartupInfo.hStdError is None and startup.StartupInfo.cb == ctypes.sizeof(winpty.STARTUPINFOEXW)
+
+
 def test_failed_conpty_spawn_closes_both_descriptors(tmp_path, monkeypatch):
     if not host.conpty_supported():
         pytest.skip("ConPTY APIs require Windows 10 1809")

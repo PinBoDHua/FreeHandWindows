@@ -67,10 +67,12 @@ conventions to use.
 ## Web terminal
 
 The browser's terminal uses a Windows pseudo console (ConPTY), implemented in `src/freehand/winpty.py` with the
-Windows API and no extra package. It needs Windows 10 1809 or later. Some locked-down or remote sessions create the
-pseudo console but never deliver its output. Freehand tests this and provides a command input below the output in line
-mode. Edit or paste a command, then press Enter to run it. Shift+Enter inserts a new line, and the Ctrl-C toolbar
-button interrupts the running command. Full-screen programs such as `vim` need a working ConPTY.
+Windows API and no extra package. It needs Windows 10 1809 or later. The child is started with `STARTF_USESTDHANDLES`
+so that it takes the pseudo console's handles; without it, a server whose own output is redirected (which is how
+Freehand runs) leaves the terminal empty. Some locked-down or remote sessions can still create the pseudo console
+without delivering its output. Freehand tests this and provides a command input below the output in line mode. Edit or
+paste a command, then press Enter to run it. Shift+Enter inserts a new line, and the Ctrl-C toolbar button interrupts
+the running command. Full-screen programs such as `vim` need a working ConPTY.
 
 ## Locks, snapshots and paths
 
@@ -100,7 +102,8 @@ keeps its token in the session's `.state/acp-mcp.json`, and a persistent MCP dae
 publishes its port and token in a file under `~/.freehand/mcp/`, which the account's profile ACLs protect. Both listen
 on `127.0.0.1` only, the token never appears in `config.json`, and clients still reach the servers through
 `freehand mcp`. A persistent daemon ends after five idle minutes, as on other platforms, and removes its state file
-when it exits. If a daemon cannot start, its log (next to the state file) says why.
+when it exits; `freehand mcp stop NAME` ends it immediately. If a daemon cannot start, its log (next to the state
+file) says why.
 
 ## Desktop app
 

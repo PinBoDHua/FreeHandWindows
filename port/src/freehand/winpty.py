@@ -21,6 +21,7 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
+STARTF_USESTDHANDLES = 0x00000100
 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
 WAIT_TIMEOUT = 258
 
@@ -170,9 +171,7 @@ class ConPty:
                "InitializeProcThreadAttributeList")
         process = PROCESS_INFORMATION()
         try:
-            startup = STARTUPINFOEXW()
-            startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
-            startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+            startup = self._startup_info(attributes)
             _check(kernel32.UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                                       self._hpc, ctypes.sizeof(wintypes.HANDLE),
                                                       None, None), "UpdateProcThreadAttribute")
@@ -187,6 +186,21 @@ class ConPty:
         kernel32.CloseHandle(process.hThread)
         self._process = process.hProcess
         self.pid = process.dwProcessId
+
+    @staticmethod
+    def _startup_info(attributes: Any) -> STARTUPINFOEXW:
+        """The STARTUPINFOEX a child of a pseudo console starts with.
+
+        STARTF_USESTDHANDLES is what makes the console handles the child's own: without it a child of a process whose
+        stdout is redirected (Freehand's web server, the desktop app, `freehand doctor | tee`) keeps the parent's
+        pipe and writes there instead of into the pseudo console, so the terminal stays empty. Windows Terminal sets
+        the same flag, with the hStd* fields left null.
+        """
+        startup = STARTUPINFOEXW()
+        startup.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
+        return startup
 
     def _write_loop(self) -> None:
         try:
