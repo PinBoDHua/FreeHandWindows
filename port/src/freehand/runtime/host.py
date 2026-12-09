@@ -82,16 +82,65 @@ def winpty_path() -> str | None:
     return None
 
 
-def needs_winpty() -> bool:
-    """A terminal session started from mintty: stdin/stdout are a tty, but not a Win32 console."""
-    if not IS_WINDOWS or os.environ.get("FREEHAND_WINPTY"):
+_FILE_TYPE_PIPE = 3
+_FILE_NAME_INFO = 2
+
+
+def _pipe_name(handle: int) -> str:
+    """The name of a named pipe handle (GetFileInformationByHandleEx with FileNameInfo)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                      wintypes.DWORD]
+    kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    size = 2 + 2 * 1024
+    buffer = ctypes.create_string_buffer(size)
+    if not kernel32.GetFileInformationByHandleEx(handle, _FILE_NAME_INFO, buffer, size):
+        return ""
+    length = ctypes.cast(buffer, ctypes.POINTER(wintypes.DWORD)).contents.value
+    if not 0 < length < size:
+        return ""
+    return ctypes.wstring_at(ctypes.addressof(buffer) + ctypes.sizeof(wintypes.DWORD), length // 2)
+
+
+def is_cygwin_pty_name(name: str) -> bool:
+    """Cygwin's and MSYS2's pseudo terminals are named pipes called `\\msys-<id>-ptyN-from|to-master`."""
+    parts = name.split("-")
+    roots = (r"\msys", r"\cygwin", r"\Device\NamedPipe\msys", r"\Device\NamedPipe\cygwin")
+    if len(parts) < 5 or parts[0] not in roots or not parts[1] or not parts[2].startswith("pty"):
+        return False
+    return parts[3] in ("from", "to") and parts[4] == "master" and all(parts[5:])
+
+
+def cygwin_terminal(stream: Any) -> bool:
+    """Whether *stream* is a mintty pseudo terminal: a terminal a native Windows program cannot use as a console."""
+    if not IS_WINDOWS or stream is None:
         return False
     try:
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+        kernel32.GetFileType.restype = wintypes.DWORD
+        if kernel32.GetFileType(handle) != _FILE_TYPE_PIPE:
             return False
-    except (AttributeError, ValueError):
+        return is_cygwin_pty_name(_pipe_name(handle))
+    except (AttributeError, OSError, ValueError):
         return False
-    return not has_console(sys.stdout)
+
+
+def needs_winpty() -> bool:
+    """A terminal session started from mintty: stdin and stdout are a pseudo terminal, not a Win32 console that
+    prompt_toolkit can draw on. `isatty()` is not the test: it is true for the NUL device too, and false under
+    mintty, where a native program only sees the pseudo terminal's pipes."""
+    if not IS_WINDOWS or os.environ.get("FREEHAND_WINPTY"):
+        return False
+    return cygwin_terminal(sys.stdin) and cygwin_terminal(sys.stdout)
 
 
 def reexec_under_winpty(argv: list[str]) -> int | None:

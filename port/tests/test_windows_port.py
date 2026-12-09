@@ -149,3 +149,88 @@ def test_windows_update_points_to_the_port_installer(tmp_path):
     result = subprocess.run([sys.executable, "-m", "freehand", "update"], capture_output=True, text=True,
                             env=env, timeout=15, check=True)
     assert "install.ps1" in result.stdout
+
+
+def test_devnull_streams_are_not_a_terminal(monkeypatch):
+    with open(os.devnull, "r") as stdin, open(os.devnull, "w") as stdout:
+        assert stdin.isatty() and stdout.isatty()      # the NUL device is a character device, not a terminal
+        monkeypatch.setattr(sys, "stdin", stdin)
+        monkeypatch.setattr(sys, "stdout", stdout)
+        monkeypatch.delenv("FREEHAND_WINPTY", raising=False)
+        assert host.needs_winpty() is False
+
+
+def test_a_cli_with_devnull_streams_does_not_restart_itself_under_winpty(tmp_path):
+    env = {**os.environ, "FREEHAND_HOME": str(tmp_path / "home")}
+    result = subprocess.run([sys.executable, "-m", "freehand", "mcp", "list"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=60)
+    assert result.returncode == 0 and b"tty" not in result.stderr.lower()
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    (r"\msys-0123456789abcdef-pty0-from-master", True),
+    (r"\cygwin-0123456789abcdef-pty3-to-master", True),
+    (r"\Device\NamedPipe\msys-0123456789abcdef-pty1-to-master", True),
+    (r"\msys-0123456789abcdef-pty0-from-master-nat", True),
+    (r"\msys-", False),
+    (r"\msys-0123-pty0-from-master-", False),
+    (r"\msys-0123-console-from-master", False),
+    (r"\.\pipe\something", False),
+    ("", False),
+])
+def test_only_msys_and_cygwin_pty_pipes_are_mintty_terminals(name, expected):
+    assert host.is_cygwin_pty_name(name) is expected
+
+
+def test_a_plain_pipe_is_not_a_mintty_terminal():
+    read, write = os.pipe()
+    try:
+        with os.fdopen(read, "rb", 0) as reader:
+            assert host.cygwin_terminal(reader) is False
+    finally:
+        os.close(write)
+    assert host.cygwin_terminal(None) is False
+
+
+def test_the_persistent_mcp_daemon_publishes_a_private_loopback_state(tmp_path, capsys):
+    from freehand import cli, mcp, session
+    from freehand.runtime import auth
+
+    server = tmp_path / "stateful.py"
+    server.write_text(
+        "import json, sys\n"
+        "count = 0\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    method = m.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        res = {'protocolVersion': m['params']['protocolVersion'], 'capabilities': {}}\n"
+        "    elif method == 'tools/list':\n"
+        "        res = {'tools': [{'name': 'inc'}]}\n"
+        "    elif method == 'tools/call':\n"
+        "        count += 1\n"
+        "        res = {'content': [{'type': 'text', 'text': f'n={count}'}]}\n"
+        "    else:\n"
+        "        continue\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8")
+    assert cli.main(["mcp", "add", "counter", "--persistent", "--", sys.executable, str(server)]) == 0
+    capsys.readouterr()
+    spec = session.load_settings()["mcp_servers"]["counter"]
+    assert isinstance(mcp.open_client("counter", spec), mcp.PersistentClient)
+    state_path = mcp._daemon_state_path("counter", spec)
+    try:
+        assert cli.main(["mcp", "call", "counter", "inc"]) == 0
+        assert capsys.readouterr().out.strip() == "n=1"
+        assert cli.main(["mcp", "call", "counter", "inc"]) == 0
+        assert capsys.readouterr().out.strip() == "n=2"       # one server lived across both calls
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state["url"].startswith("tcp://127.0.0.1:") and state["pid"] > 0
+        assert len(state["token"]) >= 32
+        assert state["token"] not in (auth.home() / "config.json").read_text(encoding="utf-8")
+        with pytest.raises(mcp.McpError):
+            mcp._sock_call(state["url"], {"op": "ping"}, 2.0, token="wrong")
+    finally:
+        assert mcp.stop_daemon("counter", spec)
+    wait_until(lambda: not state_path.exists(), what="the persistent daemon's state file")

@@ -485,8 +485,6 @@ def test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state(tmp_path
                            save_dir=tmp_path)
     assert (tmp_path / "image-1.bin").is_file() and "image-1.bin" in text
 
-    if not hasattr(socket, "AF_UNIX"):
-        pytest.skip("Unix sockets required")
     script = tmp_path / "stateful_mcp.py"
     script.write_text(
         "import json, sys\n"
@@ -516,11 +514,7 @@ def test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state(tmp_path
         if os.name != "nt":  # Windows has ACLs, not POSIX permission bits
             assert stat.S_IMODE(sock.stat().st_mode) == 0o600
     finally:
-        if sock.exists():
-            try:
-                mcp._sock_call(sock, {"op": "stop"}, timeout=2.0)
-            except Exception:
-                pass
+        mcp.stop_daemon("counter", spec)
 
 
 def test_snapshots_batch_restore_and_md_js_nested_links(tmp_path):

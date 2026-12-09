@@ -6,6 +6,14 @@ WSL2。
 
 源码位于 [`port/`](port/)。它基于上游 `main` 分支（v0.1.4）移植，并保留了原有的 MIT 许可证。
 
+## Windows 本地更新 · 2026-12-10
+
+- `mcp add --persistent` 在 Windows 上可用：守护进程只监听 `127.0.0.1` 的随机端口，端口和随机 token 写入
+  `~/.freehand/mcp/`（由用户配置目录的 ACL 保护），空闲 5 分钟后自动退出并删除状态文件；启动失败时同一目录会留下日志。
+- Git Bash / mintty 检测改为识别 MSYS 伪终端管道。此前 `isatty()` 会把 NUL 设备也当成终端，导致以 DEVNULL 启动的
+  子进程被 winpty 重新拉起后立刻失败（持久 MCP 守护进程正是这样启动的）。
+- 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
+
 ## Windows 本地更新 · 2026-12-09
 
 - 集成终端在 ConPTY 无法传递输出时提供行模式输入框，支持编辑、粘贴和回车执行。`freehand doctor` 会实测 ConPTY 输出。
@@ -30,7 +38,8 @@ WSL2。
 - **路径与编码**：MSYS 路径转换、Windows 命令行拆分、驱动器路径、Unicode 控制台、Git 元数据强制 LF、文件列表统一
   使用 `/` 分隔符。
 - **ACP/MCP**：ACP 的 stdio 循环改用读队列（Windows 的 `select` 不支持管道）；没有 `AF_UNIX` 的 Python 构建使用带
-  token 的本地 TCP 回环 socket。
+  token 的本地 TCP 回环 socket，`--persistent` 守护进程在 Windows 上也走同样的回环 socket，状态文件与日志位于
+  `~/.freehand/mcp/`。
 - **安装器**：新增 `install.ps1`（PowerShell），自动处理 uv、Git for Windows 和 PATH。
 - **桌面端**：可生成 Windows x64 的 NSIS 安装包和便携版，均内置 CLI。便携版把 CLI 缓存到应用数据目录，
   关闭窗口后后台服务仍能继续运行。
@@ -91,7 +100,6 @@ python -m venv .venv
 - 需要 POSIX 文件名（含反斜杠、引号、换行）的测试在 Windows 上无意义，已跳过。
 - Git 无法创建文件夹名含双引号的工作树；Freehand 自己的工作树使用安全名称，不受影响。
 - 没有可用 ConPTY 的受限/远程会话中，Web 终端回退为行模式（普通命令可用，`vim` 等全屏程序不可用）。
-- `--persistent` MCP 守护进程仍依赖 Unix socket；Windows 上每次调用会重新启动服务器。
 - 预览版安装包未签名，SmartScreen 可能提示未知发布者。
 
 ## 结构
@@ -116,7 +124,7 @@ This workspace contains a native **Windows port of microsoft/FreeHand**, based o
 integration and desktop app run natively (no WSL required). The single `bash` tool uses Git for Windows' POSIX bash
 (never WSL) and falls back to PowerShell when Git is absent. The port also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
-and TCP MCP transport, and Windows desktop packaging (NSIS/portable + `icon.ico`).
+and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
 
 Verification on Windows 10: **2056 passed, 68 skipped** in the non-browser suite, plus 9 Windows-specific tests. The
 Windows desktop build produces both the NSIS installer and a portable executable, each with a bundled CLI.

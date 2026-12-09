@@ -19,11 +19,13 @@ elicitation) are answered "not supported".
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import queue
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -269,20 +271,69 @@ class Client:
         return self.request("tools/call", {"name": tool, "arguments": arguments})
 
 
-def _socket_path(name: str, spec: dict[str, Any]) -> Path:
-    """Stable Unix socket path for a persistent stdio server (changes when its command, args or env change)."""
+def _daemon_identity(name: str, spec: dict[str, Any]) -> tuple[str, str]:
+    """The safe name and signature that identify one persistent server's state (they follow its command)."""
     sig = hashlib.sha256(json.dumps({
         "command": spec.get("command"), "args": spec.get("args") or [],
         "cwd": spec.get("cwd"), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
     }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20], sig
+
+
+def _socket_path(name: str, spec: dict[str, Any]) -> Path:
+    """Stable Unix socket path for a persistent stdio server (changes when its command, args or env change)."""
+    short, sig = _daemon_identity(name, spec)
     root = auth.home() / "mcp"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Unix socket paths are limited (~104 bytes on macOS), so keep the basename short.
-    short = re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:20]
     path = root / f"{short}-{sig}.sock"
     if len(os.fsencode(path)) > 96:
         path = Path(tempfile.gettempdir()) / f"fh-mcp-{os.getuid() if hasattr(os, 'getuid') else 0}-{sig}.sock"
     return path
+
+
+def _daemon_state_path(name: str, spec: dict[str, Any]) -> Path:
+    """Where a Windows daemon publishes its loopback port and token: under the account's own home."""
+    short, sig = _daemon_identity(name, spec)
+    root = auth.home() / "mcp"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root / f"{short}-{sig}.json"
+
+
+def _daemon_log_path(name: str, spec: dict[str, Any]) -> Path:
+    """What a daemon that could not start wrote: the reason, kept for the next command that starts it."""
+    short, sig = _daemon_identity(name, spec)
+    root = auth.home() / "mcp"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root / f"{short}-{sig}.log"
+
+
+def _log_tail(path: Path, lines: int = 5) -> str:
+    try:
+        tail = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-lines:]
+    except OSError:
+        return ""
+    return ": " + " | ".join(tail) if tail else ""
+
+
+def _read_daemon_state(name: str, spec: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        state = json.loads(_daemon_state_path(name, spec).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
+
+
+def _write_daemon_state(path: Path, state: dict[str, Any]) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    with contextlib.suppress(OSError):             # Windows has ACLs, not POSIX mode bits
+        os.chmod(path, 0o600)
 
 
 def _sock_call(sock_path: Path | str, payload: dict[str, Any], timeout: float, token: str = "") -> dict[str, Any]:
@@ -314,9 +365,14 @@ def _sock_call(sock_path: Path | str, payload: dict[str, Any], timeout: float, t
 
 
 def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
-    """Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for *idle_s* seconds."""
-    if not hasattr(socket, "AF_UNIX"):
-        return 1
+    """Keep one stdio MCP server alive until nothing has called it for *idle_s* seconds."""
+    if hasattr(socket, "AF_UNIX"):
+        return _serve_unix_daemon(name, spec, idle_s)
+    return _serve_tcp_daemon(name, spec, idle_s)
+
+
+def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
+    """A daemon behind a 0600 Unix socket: only this account can open it."""
     sock_path = _socket_path(name, spec)
     sock_path.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -375,35 +431,125 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     return 0
 
 
+def _serve_tcp_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
+    """A daemon behind a loopback port: Windows Python has no AF_UNIX, so a random token in a 0600 state file
+    under the account's home stands in for the socket's file permissions."""
+    from freehand.runtime import host
+
+    state_path = _daemon_state_path(name, spec)
+    lease = host.FileLock(state_path.with_suffix(".lock"), blocking=False)
+    if not lease.acquire():
+        return 0                                   # this server's daemon is already running
+    token = secrets.token_hex(24)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lock = threading.Lock()
+    last_active = time.time()
+    try:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        srv.settimeout(1.0)
+        _write_daemon_state(state_path, {"url": f"tcp://127.0.0.1:{srv.getsockname()[1]}", "token": token,
+                                         "pid": os.getpid(), "started": time.time()})
+        with Client(name, {**spec, "persistent": False}) as client:
+            while time.time() - last_active < idle_s:
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                last_active = time.time()
+                stop = False
+                with conn:
+                    conn.settimeout(TIMEOUT_S)
+                    buf = b""
+                    while not buf.endswith(b"\n"):
+                        chunk = conn.recv(65536)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    try:
+                        req = json.loads(buf.decode("utf-8", "replace") or "{}")
+                        op = req.get("op")
+                        if req.get("token") != token:
+                            reply: dict[str, Any] = {"error": "the persistent server rejected the token"}
+                        else:
+                            with lock:
+                                if op == "ping":
+                                    reply = {"ok": True}
+                                elif op == "tools":
+                                    reply = {"tools": client.tools()}
+                                elif op == "call":
+                                    reply = {"result": client.call(str(req.get("tool") or ""),
+                                                                   dict(req.get("arguments") or {}))}
+                                elif op == "stop":
+                                    reply, stop = {"ok": True}, True
+                                else:
+                                    reply = {"error": f"unknown op {op!r}"}
+                    except Exception as exc:  # noqa: BLE001
+                        reply = {"error": str(exc) or exc.__class__.__name__}
+                    try:
+                        conn.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+                last_active = time.time()
+                if stop:
+                    break
+    finally:
+        srv.close()
+        current = _read_daemon_state(name, spec)
+        if current and current.get("token") == token:       # a newer daemon's state is left alone
+            state_path.unlink(missing_ok=True)
+        lease.release()
+    return 0
+
+
 class PersistentClient:
     """Talks to a persistent stdio MCP daemon (starting it on demand); same interface as Client."""
 
     def __init__(self, name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> None:
         self.name, self.spec, self.timeout = name, spec, timeout
-        self.sock = _socket_path(name, spec)
+        self.unix = hasattr(socket, "AF_UNIX")
+        self.sock = _socket_path(name, spec) if self.unix else None
+        self.state = None if self.unix else _daemon_state_path(name, spec)
+
+    def _address(self) -> tuple[str, str]:
+        """Where the daemon is listening, and the token it expects."""
+        if self.unix:
+            return str(self.sock), ""
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        return str(state["url"]), str(state.get("token") or "")
+
+    def _ping(self, timeout: float = 2.0) -> bool:
+        try:
+            address, token = self._address()
+            _sock_call(address, {"op": "ping"}, timeout=timeout, token=token)
+            return True
+        except (OSError, ValueError, KeyError, McpError):
+            return False
 
     def _ensure(self) -> None:
-        if self.sock.exists():
-            try:
-                _sock_call(self.sock, {"op": "ping"}, timeout=2.0)
-                return
-            except (OSError, McpError, ValueError):
-                self.sock.unlink(missing_ok=True)
+        if self._ping():
+            return
+        if self.unix:
+            self.sock.unlink(missing_ok=True)          # a socket left behind by a dead daemon
+        # A loopback daemon publishes its port only after it listens, so a state file left by a dead one is harmless.
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
+        from freehand.runtime import host
+        log_path = _daemon_log_path(self.name, self.spec)
+        try:
+            if log_path.exists() and log_path.stat().st_size > 1_000_000:
+                os.replace(log_path, log_path.with_suffix(".log.1"))
+        except OSError:
+            pass
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        subprocess.Popen([*prefix, "mcp", "_daemon", self.name],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+        with open(log_path, "ab") as log:              # why it failed to start is the next command's first question
+            subprocess.Popen([*prefix, "mcp", "_daemon", self.name], stdin=subprocess.DEVNULL, stdout=log,
+                             stderr=log, **host.group_kwargs())
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:
-            if self.sock.exists():
-                try:
-                    _sock_call(self.sock, {"op": "ping"}, timeout=2.0)
-                    return
-                except (OSError, McpError, ValueError):
-                    pass
+            if self._ping():
+                return
             time.sleep(0.05)
-        raise McpError("the persistent server did not start in time")
+        raise McpError("the persistent server did not start in time" + _log_tail(log_path))
 
     def __enter__(self) -> "PersistentClient":
         self._ensure()
@@ -413,19 +559,39 @@ class PersistentClient:
         pass
 
     def tools(self) -> list[dict[str, Any]]:
-        return list(_sock_call(self.sock, {"op": "tools"}, self.timeout).get("tools") or [])
+        address, token = self._address()
+        return list(_sock_call(address, {"op": "tools"}, self.timeout, token=token).get("tools") or [])
 
     def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        return dict(_sock_call(self.sock, {"op": "call", "tool": tool, "arguments": arguments},
-                               self.timeout).get("result") or {})
+        address, token = self._address()
+        return dict(_sock_call(address, {"op": "call", "tool": tool, "arguments": arguments},
+                               self.timeout, token=token).get("result") or {})
+
+
+def stop_daemon(name: str, spec: dict[str, Any], timeout: float = 2.0) -> bool:
+    """Ask a running persistent server to exit; False when none answers."""
+    try:
+        if hasattr(socket, "AF_UNIX"):
+            path = _socket_path(name, spec)
+            if not path.exists():
+                return False
+            _sock_call(path, {"op": "stop"}, timeout=timeout)
+        else:
+            state = _read_daemon_state(name, spec)
+            if state is None:
+                return False
+            _sock_call(state["url"], {"op": "stop"}, timeout=timeout, token=str(state.get("token") or ""))
+        return True
+    except (OSError, ValueError, KeyError, McpError):
+        return False
 
 
 def open_client(name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> Any:
-    """Use PersistentClient when *spec* opts into persistent stdio mode on a POSIX host, else a fresh Client."""
+    """Use PersistentClient when *spec* opts into persistent stdio mode, else a fresh Client."""
     if "_acp_socket" in spec:
         from freehand.acp_mcp import Remote
         return Remote(name, spec, timeout)
-    if spec.get("persistent") and not spec.get("url") and hasattr(socket, "AF_UNIX"):
+    if spec.get("persistent") and not spec.get("url"):
         return PersistentClient(name, spec, timeout=timeout)
     return Client(name, spec, timeout=timeout)
 

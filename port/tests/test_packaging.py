@@ -89,16 +89,32 @@ def frozen_cli(tmp_path, monkeypatch):
 def test_the_bundled_cli_starts_a_persistent_mcp_server(frozen_cli, tmp_path, capsys):
     assert cli.main(["mcp", "add", "fake", "--persistent", "--", frozen_cli, str(tmp_path / "server.py")]) == 0
     capsys.readouterr()
-    sock = mcp._socket_path("fake", session.load_settings()["mcp_servers"]["fake"])
+    spec = session.load_settings()["mcp_servers"]["fake"]
     try:
         assert cli.main(["mcp", "call", "fake", "echo", '{"text": "hi"}', "--timeout", "10"]) == 0
         assert capsys.readouterr().out.startswith("hi | ")
     finally:
-        if sock.exists():
-            try:
-                mcp._sock_call(sock, {"op": "stop"}, timeout=2.0)
-            except Exception:
-                pass
+        mcp.stop_daemon("fake", spec)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the Windows bundled CLI is a .exe launcher here")
+def test_the_bundled_cli_starts_a_persistent_mcp_server_on_windows(tmp_path, monkeypatch, capsys):
+    entry = Path(__file__).resolve().parents[1] / "desktop" / "bundle_entry.py"
+    python = sys.executable
+    launcher = tmp_path / "freehand-bundle.cmd"
+    launcher.write_text(f'@echo off\r\n"{python}" "{entry}" %*\r\n')
+    (tmp_path / "server.py").write_text(STDIO_SERVER)
+    assert cli.main(["mcp", "add", "fake", "--persistent", "--", python, str(tmp_path / "server.py")]) == 0
+    capsys.readouterr()
+    spec = session.load_settings()["mcp_servers"]["fake"]
+    # What the desktop app's frozen CLI sees: sys.frozen, and its own executable taking Freehand's arguments.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(launcher))
+    try:
+        assert cli.main(["mcp", "call", "fake", "echo", '{"text": "hi"}', "--timeout", "15"]) == 0
+        assert capsys.readouterr().out.startswith("hi | ")
+    finally:
+        mcp.stop_daemon("fake", spec)
 
 
 def test_the_bundled_cli_runs_acp_session_mcp_servers(frozen_cli, tmp_path):

@@ -58,9 +58,11 @@ conventions to use.
 
 - **Windows Terminal, PowerShell, cmd.exe**: the full-screen interface runs normally. prompt_toolkit uses the Windows
   console API. `freehand doctor` tests ConPTY output separately for the integrated web terminal.
-- **Git Bash / mintty**: prompt_toolkit cannot draw on an MSYS pseudo terminal. Freehand detects this and re-runs itself
-  under the `winpty` that ships with Git for Windows, which gives it a real console. Set `FREEHAND_NO_WINPTY=1` to opt
-  out, or run `winpty freehand` yourself. If `winpty` is missing, run Freehand from Windows Terminal or PowerShell.
+- **Git Bash / mintty**: prompt_toolkit cannot draw on an MSYS pseudo terminal. Freehand recognizes mintty's
+  pseudo-terminal pipes and re-runs itself under the `winpty` that ships with Git for Windows, which gives it a real
+  console. (`isatty()` is not the test: it is false under mintty for a native program, and true for the NUL device.)
+  Set `FREEHAND_NO_WINPTY=1` to opt out, or run `winpty freehand` yourself. If `winpty` is missing, run Freehand from
+  Windows Terminal or PowerShell.
 
 ## Web terminal
 
@@ -86,10 +88,13 @@ button interrupts the running command. Full-screen programs such as `vim` need a
 
 ## ACP and MCP
 
-ACP (the editor integration) is supported. Windows Python has no `socket.AF_UNIX` in builds that omit it, so the
-per-session ACP MCP broker uses a loopback `tcp://127.0.0.1:PORT` socket with a random token kept in the session's
-`.state/acp-mcp.json`; clients still reach it through `freehand mcp`. Persistent MCP daemons (`--persistent`) remain a
-POSIX feature because they rely on Unix sockets; a persistent server is started afresh per call on Windows instead.
+ACP (the editor integration) is supported. Windows Python has no `socket.AF_UNIX`, so the sockets that would be Unix
+domain sockets use a loopback `tcp://127.0.0.1:PORT` address with a random token instead: the per-session ACP MCP broker
+keeps its token in the session's `.state/acp-mcp.json`, and a persistent MCP daemon (`freehand mcp add --persistent`)
+publishes its port and token in a file under `~/.freehand/mcp/`, which the account's profile ACLs protect. Both listen
+on `127.0.0.1` only, the token never appears in `config.json`, and clients still reach the servers through
+`freehand mcp`. A persistent daemon ends after five idle minutes, as on other platforms, and removes its state file
+when it exits. If a daemon cannot start, its log (next to the state file) says why.
 
 ## Desktop app
 
