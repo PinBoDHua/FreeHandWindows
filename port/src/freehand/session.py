@@ -157,8 +157,7 @@ def read_settings() -> dict[str, Any]:
     that nothing goes on as if the settings were the defaults (and nothing writes over what is in the file)."""
     path = settings_path()
     try:
-        with host.open_text(path) as handle:
-            text = handle.read()
+        text = host.read_text_retry(path)
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
@@ -637,15 +636,13 @@ def _file_version(path: Path) -> tuple[int, ...]:
 
 @lru_cache(maxsize=4096)
 def _message_summary(path: Path, _version: tuple[int, ...]) -> tuple[float, bool]:
-    with host.open_text(path) as handle:
-        records = json.load(handle)
+    records = json.loads(host.read_text_retry(path))
     return (float(records[-1]["time"]), True) if records else (0.0, False)
 
 
 def _transcript_items(path: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
-    with host.open_text(path) as handle:
-        data = json.load(handle)
+    data = json.loads(host.read_text_retry(path))
     items = data.get("items") if isinstance(data, dict) else data
     if not isinstance(items, list):
         return []

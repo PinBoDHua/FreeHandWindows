@@ -581,6 +581,19 @@ def open_text(path: Path | str, encoding: str = "utf-8", *, timeout: float = 1.0
             time.sleep(0.01)
 
 
+def read_text_retry(path: Path | str, encoding: str = "utf-8", *, timeout: float = 1.0) -> str:
+    """`Path.read_text` with the same wait as `open_text` for a file another thread is atomically replacing."""
+    path = Path(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return path.read_text(encoding=encoding)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def resolve_program(command: str) -> str:
     """A program name as the OS will start it. On Windows `code`, `npx` and an editor on PATH are often a .cmd shim,
     which CreateProcess cannot start by name: shutil.which finds the shim (and the PATH entry, as before, elsewhere)."""

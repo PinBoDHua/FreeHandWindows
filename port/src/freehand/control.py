@@ -750,8 +750,7 @@ class Controller:
 
     def messages(self) -> list[dict[str, Any]]:
         try:
-            with host.open_text(self.dir / "messages.json") as handle:
-                return json.load(handle)
+            return json.loads(host.read_text_retry(self.dir / "messages.json"))
         except (FileNotFoundError, ValueError):
             return []
 
