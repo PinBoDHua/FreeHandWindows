@@ -1,0 +1,207 @@
+"""User-operated PTYs. They do not send commands or output to the agent."""
+from __future__ import annotations
+
+import codecs
+import os
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+class Terminal:
+    def __init__(self, cwd: Path, owner: str) -> None:
+        self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
+        self.lock = threading.Lock()
+        self.output, self.offset = "", 0
+        self.started = time.time()
+        self.pty = None
+        self._pipe_mode = False
+        self._encoding = "utf-8"
+        self._pipe_lock = threading.Lock()
+        if os.name == "nt":
+            self._start_windows(cwd)
+        else:
+            self._start_posix(cwd)
+        threading.Thread(target=self._read, daemon=True, name="freehand-terminal").start()
+
+    def _start_posix(self, cwd: Path) -> None:
+        import fcntl
+        import termios
+        self.fd, slave = os.openpty()
+        try:
+            os.set_blocking(self.fd, False)
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+            shell = os.environ.get("SHELL") or "/bin/bash"
+            env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+            command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
+                       else [sys.executable, "-m", "freehand.terminal_child", shell])
+            self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
+                                            start_new_session=True, env=env)
+        except BaseException:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
+
+    def _start_windows(self, cwd: Path) -> None:
+        from freehand.runtime import host
+        env = host.shell_env({**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"})
+        if host.conpty_supported():
+            from freehand import winpty
+            if winpty.conpty_works():
+                try:
+                    self.pty = winpty.ConPty(host.interactive_shell_command(), str(cwd), env)
+                except OSError:
+                    pass                           # the selected shell or workspace may fail after the host probe
+                else:
+                    self.process = self.pty
+                    return
+        # A pseudo console can exist and still not deliver output in locked-down or remote sessions. A line-based
+        # shell is not a terminal (no full-screen programs), but it keeps commands and their output usable.
+        self._pipe_mode = True
+        kind, executable = host.shell()
+        if kind in ("bash", "sh"):
+            command = [executable, "-ls"]
+        elif kind == "powershell":
+            command = [executable, "-NoLogo", "-Command", "-"]
+            if Path(executable).stem.lower() == "powershell":
+                self._encoding = "oem"              # Windows PowerShell uses the system console code page
+        else:
+            command = [executable, "/d", "/q"]
+            self._encoding = "oem"
+        self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env,
+                                        **host.group_kwargs())
+        self.output = ("[Freehand] This Windows session does not provide a working pseudo console; "
+                       "this terminal is line-based.\r\n")
+
+    def _read(self) -> None:
+        decoder = codecs.getincrementaldecoder(self._encoding)("replace")
+        previous_cr = False
+        try:
+            while True:
+                if self._pipe_mode:
+                    assert self.process.stdout is not None
+                    data = self.process.stdout.read(16384)
+                elif self.pty is not None:
+                    data = self.pty.read(16384)
+                else:
+                    select.select([self.fd], [], [])
+                    try:
+                        data = os.read(self.fd, 16384)
+                    except BlockingIOError:
+                        continue
+                if not data:
+                    break
+                text = decoder.decode(data)
+                if self._pipe_mode and text:
+                    # Pipe output may use LF alone. The terminal renderer treats LF as a vertical move only.
+                    prefix = "\r" if previous_cr else ""
+                    previous_cr = text.endswith("\r")
+                    text = re.sub(r"(?<!\r)\n", "\r\n", prefix + text)[len(prefix):]
+                self._append_output(text)
+        except OSError:
+            pass
+        finally:
+            self._append_output(decoder.decode(b"", final=True))
+            if self._pipe_mode:
+                self.process.stdout.close()
+                self.process.wait()
+                with self._pipe_lock:
+                    self.process.stdin.close()
+            elif self.pty is None:
+                self.process.wait()
+                os.close(self.fd)
+
+    def _append_output(self, text: str) -> None:
+        with self.lock:
+            self.output += text
+            cut = max(0, len(self.output) - 1_000_000)
+            self.output = self.output[cut:]
+            self.offset += cut
+
+    def read(self, after: int = 0) -> dict[str, Any]:
+        with self.lock:
+            return {"id": self.id, "cwd": self.cwd, "owner": self.owner, "started": self.started, "name": self.name,
+                    "output": self.output[max(0, after - self.offset):], "reset": after < self.offset,
+                    "cursor": self.offset + len(self.output), "exit": self.process.poll(),
+                    "mode": "line" if self._pipe_mode else "pty"}
+
+    def write(self, text: str) -> None:
+        if self.process.poll() is not None:
+            raise ValueError("This terminal has exited. Start a new terminal.")
+        data = text.encode()
+        if len(data) > 65536:
+            raise ValueError("Terminal input is limited to 64 KB.")
+        if self._pipe_mode:
+            from freehand.runtime import host
+            if data == b"":              # a pipe has no console to deliver Ctrl-C to; stop the running child
+                host.interrupt_children(self.process.pid)
+                return
+            line = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+            try:
+                data = line.encode(self._encoding)
+            except UnicodeEncodeError:
+                raise ValueError("This shell's code page cannot read some characters in the command.") from None
+            with self._pipe_lock:
+                try:
+                    while data:
+                        data = data[self.process.stdin.write(data):]
+                except (OSError, ValueError):
+                    raise ValueError("This terminal has closed.") from None
+            return
+        if os.name == "nt":
+            self.pty.write(data)
+            return
+        deadline = time.monotonic() + 2
+        while data:
+            if time.monotonic() >= deadline:
+                raise ValueError("Terminal input is blocked; only part of the paste may have been accepted.")
+            try:
+                data = data[os.write(self.fd, data):]
+            except BlockingIOError:
+                select.select([], [self.fd], [], 0.1)
+            except OSError:
+                raise ValueError("This terminal has closed.") from None
+
+    def resize(self, rows: int, cols: int) -> None:
+        if self._pipe_mode:
+            return
+        if os.name == "nt":
+            if self.process.poll() is None:
+                self.pty.resize(rows, cols)
+            return
+        import fcntl
+        import termios
+        if self.process.poll() is None:
+            fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", max(2, min(rows, 200)), max(10, min(cols, 500)), 0, 0))
+            os.killpg(self.process.pid, signal.SIGWINCH)
+
+    def close(self) -> None:
+        if self._pipe_mode:
+            from freehand.runtime import host
+            host.terminate_tree(self.process)
+            return
+        if os.name == "nt":
+            if self.pty is not None:
+                self.pty.close()
+            return
+        if self.process.poll() is not None:
+            return
+        try:
+            os.killpg(self.process.pid, signal.SIGHUP)
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=2)
+        except ProcessLookupError:
+            pass

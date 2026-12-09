@@ -1,0 +1,605 @@
+"""Host-platform helpers shared by the CLI, the web server and the stdlib-only runtime.
+
+Standard library only, Python 3.9+, and safe to copy into a task container: the runtime imports it when it starts
+a command, and the desktop app uses the same rules. The two things that are not portable are the shell Freehand's
+one tool runs (POSIX `bash -lc` everywhere except native Windows) and process-group termination (`killpg` against
+`taskkill /T`); both are decided here rather than in a dozen call sites.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+IS_WINDOWS = os.name == "nt"
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+_WSL_BASH = re.compile(r"[\\/](?:System32|WindowsApps)[\\/]bash\.exe$", re.IGNORECASE)
+_DRIVE_PATH = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+
+
+# ---- shells -------------------------------------------------------------------------------------------------------- #
+def _git_bash_candidates() -> Iterator[Path]:
+    """Git for Windows' bash, in the places its installer, Scoop and Chocolatey put it."""
+    roots: list[Path] = []
+    for name in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(name):
+            roots.append(Path(os.environ[name]) / "Git")
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Git")
+    if os.environ.get("USERPROFILE"):
+        roots.append(Path(os.environ["USERPROFILE"]) / "scoop" / "apps" / "git" / "current")
+    if os.environ.get("ProgramData"):
+        roots.append(Path(os.environ["ProgramData"]) / "chocolatey" / "lib" / "git" / "tools" / "Git")
+    with contextlib.suppress(Exception):        # the installer's registry entry is authoritative when present
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GitForWindows") as key:
+            roots.insert(0, Path(winreg.QueryValueEx(key, "InstallPath")[0]))
+    for root in roots:
+        for relative in (Path("bin") / "bash.exe", Path("usr") / "bin" / "bash.exe"):
+            candidate = root / relative
+            if candidate.is_file():
+                yield candidate
+
+
+def bash_path() -> str | None:
+    """The POSIX bash the tool should use, or None. WSL's launcher is not one: its paths are the VM's, not these."""
+    explicit = os.environ.get("FREEHAND_BASH")
+    if explicit:
+        return explicit if Path(explicit).is_file() or shutil.which(explicit) else None
+    found = shutil.which("bash")
+    if found and not _WSL_BASH.search(found):
+        return found
+    if IS_WINDOWS:
+        for candidate in _git_bash_candidates():
+            return str(candidate)
+    # A POSIX host with no bash still has sh, whose -l and -c flags suffice for the tool.
+    if not IS_WINDOWS:
+        return shutil.which("sh") or "/bin/sh"
+    return None
+
+
+def winpty_path() -> str | None:
+    """Git for Windows' winpty, which gives a console program a real Win32 console under an MSYS pseudo terminal
+    (mintty/Git Bash), where prompt_toolkit's Windows backend cannot draw by itself."""
+    if not IS_WINDOWS:
+        return None
+    found = shutil.which("winpty")
+    if found:
+        return found
+    for bash in _git_bash_candidates():
+        candidate = Path(bash).with_name("winpty.exe")
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def needs_winpty() -> bool:
+    """A terminal session started from mintty: stdin/stdout are a tty, but not a Win32 console."""
+    if not IS_WINDOWS or os.environ.get("FREEHAND_WINPTY"):
+        return False
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return False
+    except (AttributeError, ValueError):
+        return False
+    return not has_console(sys.stdout)
+
+
+def reexec_under_winpty(argv: list[str]) -> int | None:
+    """Run this CLI under winpty once, so the interactive UI has a console. Returns its exit code, or None when the
+    process is already where it should be. `FREEHAND_NO_WINPTY=1` opts out."""
+    if not needs_winpty() or os.environ.get("FREEHAND_NO_WINPTY"):
+        return None
+    winpty = winpty_path()
+    if winpty is None:
+        print("Freehand's interactive UI needs a Windows console. Run it in Windows Terminal, PowerShell or cmd.exe, "
+              "or install Git for Windows (which provides winpty) and run it from Git Bash again.", file=sys.stderr)
+        return 2
+    executable = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    return subprocess.call([winpty, *executable, *argv], env={**os.environ, "FREEHAND_WINPTY": "1"})
+
+
+def powershell_path() -> str | None:
+    """PowerShell 7 when installed, else Windows PowerShell."""
+    for name in ("pwsh", "powershell"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if IS_WINDOWS:
+        root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        for candidate in (root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+                          root / "SysWOW64" / "WindowsPowerShell" / "v1.0" / "powershell.exe"):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def shell() -> tuple[str, str]:
+    """(kind, executable) of the shell the bash tool runs. `FREEHAND_SHELL` overrides the choice: bash, powershell,
+    pwsh or cmd. On native Windows bash means Git for Windows' POSIX shell, never WSL: the workdir and the files the
+    model edits stay the ones on this side of the VM boundary."""
+    choice = (os.environ.get("FREEHAND_SHELL") or "").strip().lower()
+    if choice in ("bash", "sh", "git-bash", "gitbash"):
+        found = bash_path()
+        if found:
+            return ("bash" if not _is_plain_sh(found) else "sh"), found
+    elif choice in ("powershell", "pwsh"):
+        found = powershell_path()
+        if found:
+            return "powershell", found
+    elif choice in ("cmd", "cmd.exe"):
+        return "cmd", os.environ.get("COMSPEC") or "cmd.exe"
+    if not IS_WINDOWS:
+        found = bash_path() or "/bin/sh"
+        return ("sh" if _is_plain_sh(found) else "bash"), found
+    found = bash_path()
+    if found:
+        return ("sh" if _is_plain_sh(found) else "bash"), found
+    found = powershell_path()
+    if found:
+        return "powershell", found
+    return "cmd", os.environ.get("COMSPEC") or "cmd.exe"
+
+
+def _is_plain_sh(path: str) -> bool:
+    return Path(path).name.lower() in ("sh", "sh.exe", "dash", "dash.exe")
+
+
+def shell_command(command: str, *, login: bool = True) -> list[str]:
+    """argv that runs *command* in the host's shell. bash gets `-lc` (the login profile supplies the user's PATH);
+    PowerShell gets its non-interactive flags and the command as one argument."""
+    kind, executable = shell()
+    if kind in ("bash", "sh"):
+        return [executable, "-lc" if login else "-c", command]
+    if kind == "powershell":
+        return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                command]
+    return [executable, "/d", "/s", "/c", command]
+
+
+def interactive_shell_command() -> list[str]:
+    """The argv of an interactive shell for the web terminal: a login bash (its profile supplies PATH and the
+    prompt), PowerShell with the user's profile, or cmd.exe."""
+    kind, executable = shell()
+    if kind in ("bash", "sh"):
+        return [executable, "-li"]
+    if kind == "powershell":
+        return [executable, "-NoLogo"]
+    return [executable]
+
+
+def shell_label() -> str:
+    """A short name for the runtime description and `freehand doctor`."""
+    kind, executable = shell()
+    if kind in ("bash", "sh"):
+        if IS_WINDOWS:
+            return "bash (Git for Windows)" if "git" in executable.lower() else "bash"
+        return "bash" if kind == "bash" else "sh"
+    if kind == "powershell":
+        return "PowerShell 7" if Path(executable).name.lower().startswith("pwsh") else "Windows PowerShell"
+    return "cmd.exe"
+
+
+def shell_invocation() -> str:
+    """How commands are run, for the line the model reads in its environment description."""
+    kind, _ = shell()
+    return {"bash": "bash -lc", "sh": "sh -lc", "powershell": "PowerShell -Command",
+            "cmd": "cmd.exe /c"}[kind]
+
+
+def shell_executable() -> str | None:
+    """The executable to give `subprocess(..., shell=True)`: bash on Windows when it is there, so a hook written as
+    a POSIX script behaves like the tool's own commands; None keeps the platform's default shell."""
+    if not IS_WINDOWS:
+        return None
+    kind, executable = shell()
+    return executable if kind in ("bash", "sh") else None
+
+
+# ---- paths and environment ----------------------------------------------------------------------------------------- #
+def to_posix_path(value: str | os.PathLike[str]) -> str:
+    r"""C:\Users\me\x -> /c/Users/me/x (and \\server\share -> //server/share) for Git Bash. Anything else is
+    returned unchanged, including paths already in POSIX form and relative paths."""
+    text = str(value)
+    match = _DRIVE_PATH.match(text)
+    if match:
+        drive, rest = match.group(1).lower(), (match.group(2) or "").replace("\\", "/")
+        return f"/{drive}/{rest}".rstrip("/") or f"/{drive}"
+    if text.startswith("\\\\"):
+        return "//" + text[2:].replace("\\", "/")
+    return text
+
+
+def shell_env(env: dict[str, str]) -> dict[str, str]:
+    """The environment handed to a bash command: Freehand's own absolute paths are translated to the form MSYS
+    understands, so `cd "$FREEHAND_SESSION"` and `cat "$FREEHAND_HOME/auth.json"` work in the model's commands."""
+    out = dict(env)
+    if IS_WINDOWS and shell()[0] in ("bash", "sh"):
+        for key in ("FREEHAND_SESSION", "FREEHAND_HOME", "HOME", "TMPDIR"):
+            value = out.get(key)
+            if value and _DRIVE_PATH.match(value):
+                out[key] = to_posix_path(value)
+    return out
+
+
+
+
+def quote_path(path: str | os.PathLike[str]) -> str:
+    """A path as one shell word, in the shell's own quoting: a Windows path becomes /c/... for Git Bash."""
+    text = str(path)
+    kind, _ = shell()
+    if IS_WINDOWS and kind in ("bash", "sh"):
+        return shlex.quote(to_posix_path(text))
+    if kind == "powershell":
+        return "'" + text.replace("'", "''") + "'"
+    if kind == "cmd":
+        return '"' + text.replace('"', '""') + '"'
+    return shlex.quote(text)
+
+
+def split_command(line: str) -> list[str]:
+    """Split a person's command line (`$EDITOR`, a terminal command) without eating Windows backslashes."""
+    if not IS_WINDOWS:
+        return shlex.split(line)
+    text = line.strip()
+    if not text:
+        return []
+    if Path(text).exists():                    # an unquoted path with spaces is one argument, not several
+        return [text]
+    # Windows quoting: a double quote groups anywhere in a word (HOME="a b"), backslashes are kept, and "" is an
+    # empty argument. shlex(posix=False) only groups a token that starts with a quote.
+    args, current, started, quoted, i = [], [], False, False, 0
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            started = True
+            if quoted and i + 1 < len(text) and text[i + 1] == '"':
+                current.append('"')
+                i += 2
+                continue
+            quoted = not quoted
+            i += 1
+            continue
+        if char in " 	" and not quoted:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+            i += 1
+            continue
+        current.append(char)
+        started = True
+        i += 1
+    if quoted:
+        raise ValueError("unterminated quote")
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def default_session_dir() -> Path:
+    """Where the runtime keeps a session when FREEHAND_SESSION is not set: the container's /freehand on POSIX, and
+    a private folder under the user's Freehand home on Windows (there is no /freehand there)."""
+    if IS_WINDOWS:
+        home = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+        return home / "session"
+    return Path("/freehand")
+
+
+def default_workdir() -> str:
+    """The runtime's default workdir in container mode; on Windows it is the folder it was started in."""
+    return str(Path.cwd()) if IS_WINDOWS else "/app"
+
+
+# ---- processes ----------------------------------------------------------------------------------------------------- #
+def group_kwargs(*, new_group: bool = True, no_window: bool = True) -> dict[str, Any]:
+    """Popen keyword arguments that give a command a group of its own (so a timeout kills everything it started)
+    and, on Windows, keep a console window from flashing when the web server or desktop app starts it."""
+    if not new_group:
+        return {"creationflags": CREATE_NO_WINDOW} if IS_WINDOWS and no_window else {}
+    if IS_WINDOWS:
+        flags = CREATE_NEW_PROCESS_GROUP | (CREATE_NO_WINDOW if no_window else 0)
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
+def _taskkill(pid: int, force: bool) -> None:
+    executable = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
+    argv = [str(executable) if executable.is_file() else "taskkill", "/PID", str(pid), "/T"]
+    if force:
+        argv.append("/F")
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=15, creationflags=CREATE_NO_WINDOW)
+
+
+def kill_pid(pid: int, *, force: bool = True) -> None:
+    """Stop a process and its descendants by PID (used for a ConPTY shell, which is not a Popen object)."""
+    if IS_WINDOWS:
+        _taskkill(pid, force)
+        return
+    import signal
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(os.getpgid(pid), signal.SIGKILL if force else signal.SIGTERM)
+
+
+def kill_tree(proc: Any, *, force: bool = True) -> None:
+    """Stop *proc* and everything it started. On Windows `taskkill /T` walks the process tree; a bare
+    `proc.kill()` would leave a command's children running."""
+    if proc is None or proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        _taskkill(proc.pid, force)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=5)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+    else:
+        import signal
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL if force else signal.SIGTERM)
+        if not force:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def terminate_tree(proc: Any) -> None:
+    """Ask a command to stop (SIGTERM / taskkill without /F), then kill it if it has not."""
+    if proc is None or proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        _taskkill(proc.pid, force=False)
+        try:
+            proc.wait(timeout=2)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        kill_tree(proc)
+        return
+    import signal
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+
+
+# ---- locks --------------------------------------------------------------------------------------------------------- #
+_HELD: dict[str, int] = {}
+_HELD_LOCK = threading.Lock()
+
+
+def _lock_key(path: Path) -> str:
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path.absolute())
+
+
+class FileLock:
+    """An advisory lock on a file that works the same on POSIX (flock) and Windows (msvcrt.locking).
+
+    Windows has no shared locks, so `shared=True` is an exclusive lock too: a reader that only wants to know whether
+    a writer holds it still learns that, which is what `is_locked()` uses it for.
+    """
+
+    def __init__(self, path: Path | str, *, blocking: bool = True, shared: bool = False) -> None:
+        self.path, self.blocking, self.shared = Path(path), blocking, shared
+        self._fd: int | None = None
+        self._locked = False
+
+    def acquire(self) -> bool:
+        if self._locked:
+            return True
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if IS_WINDOWS:
+                import msvcrt
+                if os.fstat(self._fd).st_size == 0:      # msvcrt locks bytes; there must be one
+                    os.write(self._fd, bytes(1))
+                os.lseek(self._fd, 0, os.SEEK_SET)
+                while True:
+                    try:
+                        msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if not self.blocking:
+                            raise BlockingIOError("the file is locked") from None
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                mode = fcntl.LOCK_EX if not self.shared else fcntl.LOCK_SH
+                if not self.blocking:
+                    mode |= fcntl.LOCK_NB
+                fcntl.flock(self._fd, mode)
+            self._locked = True
+            with _HELD_LOCK:
+                _HELD[_lock_key(self.path)] = _HELD.get(_lock_key(self.path), 0) + 1
+            return True
+        except BlockingIOError:
+            self.release()
+            return False
+        except BaseException:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        if self._fd is not None:
+            with contextlib.suppress(OSError):
+                if self._locked:
+                    if IS_WINDOWS:
+                        import msvcrt
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self._fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(self._fd)
+        if self._locked:
+            key = _lock_key(self.path)
+            with _HELD_LOCK:
+                _HELD[key] = max(0, _HELD.get(key, 0) - 1)
+                if not _HELD[key]:
+                    _HELD.pop(key, None)
+        self._fd = None
+        self._locked = False
+
+    def __enter__(self) -> "FileLock":
+        if not self.acquire():
+            raise BlockingIOError(f"{self.path} is locked")
+        return self
+
+    def close(self) -> None:
+        self.release()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+def is_locked(path: Path | str) -> bool:
+    """Whether a turn holds the lock at *path*, in this process or another (a missing file means nobody does)."""
+    path = Path(path)
+    with _HELD_LOCK:
+        if _HELD.get(_lock_key(path), 0):
+            return True
+    if not path.exists():
+        return False
+    lock = FileLock(path, blocking=False)
+    try:
+        if not lock.acquire():
+            return True
+    except OSError:
+        return False
+    finally:
+        lock.release()
+    return False
+
+
+# ---- Windows console ------------------------------------------------------------------------------------------------ #
+def conpty_supported() -> bool:
+    """Windows 10 1809 (build 17763) added the pseudo console the web terminal uses."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return sys.getwindowsversion().build >= 17763
+    except AttributeError:                     # pragma: no cover
+        return False
+
+
+def has_console(stream: Any) -> bool:
+    """Whether *stream* is a real Win32 console (cmd.exe, Windows Terminal, ConPTY), not a pipe, a file or an MSYS
+    pseudo terminal: prompt_toolkit's Windows backend can only draw on the former."""
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except Exception:                           # noqa: BLE001
+        return False
+
+
+def configure_stdio() -> None:
+    """Make a Windows console and redirected output UTF-8 and ANSI-capable, so the palette, box drawing and every
+    non-ASCII language the UI speaks survive a code page that is not 65001."""
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetConsoleOutputCP(65001)
+        kernel32.SetConsoleCP(65001)
+        for handle in (-11, -12):               # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(kernel32.GetStdHandle(handle), ctypes.byref(mode)):
+                kernel32.SetConsoleMode(kernel32.GetStdHandle(handle), mode.value | 0x0004)  # ENABLE_VT
+    except Exception:                           # noqa: BLE001  (no console, or an old Windows: keep going)
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if encoding in ("utf-8", "utf8"):
+            continue
+        with contextlib.suppress(Exception):
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+
+
+def session_lock_path(session_dir: Path) -> Path:
+    """Where a session's inter-process lock lives. POSIX keeps it inside .state, as older versions did. Windows uses
+    a hashed file under the system temporary directory: a locked file inside a session (or beside it) cannot be moved
+    to the trash, and a lock beside it inside a project folder would be indexed by the snapshot Git."""
+    session_dir = Path(session_dir)
+    if IS_WINDOWS:
+        import hashlib
+        import tempfile
+        digest = hashlib.sha256(str(session_dir.resolve()).encode("utf-8")).hexdigest()[:20]
+        return Path(tempfile.gettempdir()) / "freehand-locks" / f"{session_dir.name}-{digest}.lock"
+    return session_dir / ".state" / "session.lock"
+
+
+def child_pids(pid: int) -> list[int]:
+    """The direct children of *pid*, from a Toolhelp snapshot (no wmic, no PowerShell, fast)."""
+    if not IS_WINDOWS:
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    found: list[int] = []
+    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)      # TH32CS_SNAPPROCESS
+    if snapshot in (0, -1):
+        return found
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.th32ParentProcessID == pid:
+                found.append(int(entry.th32ProcessID))
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return found
+
+
+def interrupt_children(pid: int) -> None:
+    """Ctrl-C for a shell whose stdin is a pipe: stop what it is running, leave the shell itself at its prompt."""
+    for child in child_pids(pid):
+        kill_pid(child)

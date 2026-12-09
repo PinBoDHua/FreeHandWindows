@@ -1,0 +1,22 @@
+# Local upstream copies, installers and test profiles
+/.uvbin/
+/.uvtools/
+/checkout/
+/srcfiles/
+/electron-cache/
+/acphome*/
+/acpwork*/
+/freehand.tar.gz
+
+# Local porting and test output
+*.log
+/conpty_*
+/ConPtyCheck.cs
+/EchoCon.cpp
+/PseudoConsole.cs
+/grep.json
+/tree.json
+/port/collected.txt
+/port/direct.txt
+/port/invocations
+/port/desktop/electron-dist/

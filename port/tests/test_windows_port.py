@@ -1,0 +1,140 @@
+"""The Windows port: shell discovery, path translation, locks, installer and desktop packaging."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows port tests")
+
+from freehand.runtime import host
+from repl_driver import wait_until
+
+
+def test_the_shell_is_posix_bash_when_git_is_installed():
+    kind, executable = host.shell()
+    assert kind in ("bash", "sh") and Path(executable).is_file()
+    argv = host.shell_command("echo hi")
+    assert argv[-2:] == ["-lc", "echo hi"]
+    assert "bash" in host.shell_label().lower()
+
+
+def test_windows_paths_are_translated_for_bash():
+    native = str(Path.home() / "My Files")
+    posix = host.to_posix_path(native)
+    assert posix.startswith("/") and "\\" not in posix
+    assert host.to_posix_path("C:/Users/me/x") == "/c/Users/me/x"
+    assert host.quote_path(native).startswith("'")
+    assert host.quote_path(native).endswith("'")
+
+
+def test_command_lines_keep_windows_quoting_rules():
+    assert host.split_command(r'"C:\Program Files\Code\Code.exe" --wait') == [
+        r"C:\Program Files\Code\Code.exe", "--wait"]
+    assert host.split_command('HOME="a b" ARG="a=b"') == ["HOME=a b", "ARG=a=b"]
+    assert host.split_command('"one two" ""') == ["one two", ""]
+
+
+def test_a_held_session_lock_is_seen_in_this_process(tmp_path):
+    path = tmp_path / "x.lock"
+    lock = host.FileLock(path, blocking=False)
+    assert lock.acquire()
+    try:
+        assert host.is_locked(path)
+        assert not host.FileLock(path, blocking=False).acquire()
+    finally:
+        lock.release()
+    assert not host.is_locked(path)
+
+
+def test_the_session_lock_is_outside_the_session_and_stable(tmp_path):
+    first = host.session_lock_path(tmp_path / "abc")
+    second = host.session_lock_path(tmp_path / "abc")
+    assert first == second and tmp_path not in first.parents
+    assert "freehand-locks" in first.parts
+
+
+def test_conpty_is_reported_on_supported_windows():
+    assert isinstance(host.conpty_supported(), bool)
+
+
+def test_failed_conpty_spawn_closes_both_descriptors(tmp_path, monkeypatch):
+    if not host.conpty_supported():
+        pytest.skip("ConPTY APIs require Windows 10 1809")
+    from freehand import winpty
+
+    fds = []
+
+    def fail(self, cwd, env):
+        fds.extend((self._input_fd, self._output_fd))
+        raise OSError("did not start")
+
+    monkeypatch.setattr(winpty.ConPty, "_spawn", fail)
+    with pytest.raises(OSError, match="did not start"):
+        winpty.ConPty([os.environ["COMSPEC"]], str(tmp_path), dict(os.environ))
+    assert len(fds) == 2
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize(("shell", "command", "expected"), [
+    ("bash", "printf 'line-%s\\n' 中文", "line-中文"),
+    ("powershell", "[Console]::WriteLine('line-' + 'ready')", "line-ready"),
+    ("cmd", "echo line-ready", "line-ready"),
+])
+def test_line_terminal_runs_commands_terminated_by_browser_enter(tmp_path, monkeypatch, shell, command, expected):
+    from freehand.terminals import Terminal
+
+    monkeypatch.setenv("FREEHAND_SHELL", shell)
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    terminal = Terminal(tmp_path, "owner")
+    try:
+        assert terminal.read()["mode"] == "line"
+        terminal.write(command + "\r")
+        wait_until(lambda: expected + "\r\n" in terminal.read()["output"], what="line terminal output")
+        terminal.write("exit\n")
+        assert terminal.process.wait(timeout=10) == 0
+    finally:
+        terminal.close()
+
+
+def test_install_ps1_parses_and_mentions_the_windows_installer():
+    root = Path(__file__).resolve().parents[1]
+    script = root / "install.ps1"
+    assert script.is_file() and "uv tool install" in script.read_text(encoding="utf-8")
+    command = ('$e=$null; $t=$null; [System.Management.Automation.Language.Parser]::ParseFile('
+               f'"{script}", [ref]$t, [ref]$e) | Out-Null; if ($e) {{ exit 1 }}')
+    result = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True,
+                            timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_desktop_build_targets_windows():
+    root = Path(__file__).resolve().parents[1] / "desktop"
+    data = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    win = data["build"]["win"]
+    assert win["icon"].endswith("icon.ico") and (root / win["icon"]).is_file()
+    assert {t["target"] for t in win["target"]} == {"nsis", "portable"}
+    assert data["build"]["nsis"]["artifactName"] != data["build"]["portable"]["artifactName"]
+    assert data["scripts"]["bundle:cli"].startswith("node ")
+
+
+def test_doctor_reports_a_native_windows_installation(tmp_path):
+    env = {**os.environ, "FREEHAND_HOME": str(tmp_path / "home")}
+    result = subprocess.run([sys.executable, "-m", "freehand", "doctor"], capture_output=True, text=True,
+                            env=env, timeout=60)
+    assert "win32" in result.stdout
+    assert "shell" in result.stdout
+    assert "ConPTY output verified" in result.stdout or "integrated terminals use line mode" in result.stdout
+
+
+def test_windows_update_points_to_the_port_installer(tmp_path):
+    env = {**os.environ, "FREEHAND_HOME": str(tmp_path / "home")}
+    result = subprocess.run([sys.executable, "-m", "freehand", "update"], capture_output=True, text=True,
+                            env=env, timeout=15, check=True)
+    assert "install.ps1" in result.stdout
