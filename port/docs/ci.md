@@ -13,9 +13,9 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 | Check | Coverage |
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
-| Core | Non-browser tests (backend + Node contracts): Linux/macOS × Python 3.10/3.14, 3 parallel shards per runner |
+| Core | Non-browser tests (backend + Node contracts): Linux/macOS/Windows × Python 3.10/3.14, 3 parallel shards per runner |
 | Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards, on Python 3.10 |
-| Runtime / install / dependencies | Python 3.9 imports, installer smoke test, desktop dependency audit/contracts |
+| Runtime / install / dependencies | Python 3.9 imports, installer smoke test (`install.sh` and `install.ps1`), desktop dependency audit/contracts |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
 Core and browser are disjoint test sets. The default `pytest -q` still runs their union. CI does not retry failed
@@ -55,6 +55,10 @@ uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
 
 Set `FREEHAND_CHROME` to a `chrome.exe` outside the usual install locations (a Chrome for Testing download, for
 example). The browser tests skip when no Chrome is found, unless `--require-browser` is given.
+
+The core suite also runs natively on Windows (Git for Windows supplies `bash`; the Windows-specific tests live in
+`tests/test_windows_port.py`). CI checks Linux, macOS and Windows for the core suite and both installers; the browser
+suite is checked on Linux and macOS in CI and can be run locally on Windows with `FREEHAND_CHROME` set.
 
 All test functions and fixtures constructing a `CDPPage` request the shared `chrome_binary` fixture. Tests depending
 on it are classified as browser tests automatically, including imported, renamed and nested page fixtures. A regression

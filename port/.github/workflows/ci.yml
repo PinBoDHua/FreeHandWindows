@@ -65,7 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # The Windows leg is what this checkout adds to upstream: the CLI, web server and desktop app are native there.
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -152,12 +153,27 @@ jobs:
   install-script:
     needs: [scope, quality]
     if: needs.scope.outputs.full == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
-      - run: ~/.local/bin/freehand --version
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - name: Install and run the installed CLI (POSIX)
+        if: runner.os != 'Windows'
+        run: FREEHAND_INSTALL_SPEC="$PWD" sh install.sh && ~/.local/bin/freehand --version
+      - name: Install and run the installed CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # -NoGit keeps the installer non-interactive: the runner already has Git for Windows, and the
+        # installer would otherwise offer winget when it could not find bash on PATH.
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSpec "$PWD" -NoGit
+          $bin = (uv tool dir --bin | Select-Object -First 1)
+          & (Join-Path $bin "freehand.exe") --version
 
   desktop-dependencies:
     needs: [scope, quality]

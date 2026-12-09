@@ -40,7 +40,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     source = (WORKFLOWS / "ci.yml").read_text()
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
-    assert "os: [ubuntu-latest, macos-latest]" in tests
+    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in tests
     assert 'python: ["3.10", "3.14"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
@@ -52,7 +52,10 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "shard: [1, 2, 3]" in browser
     assert "--shard=${{ matrix.shard }}/3" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
-    assert 'sh install.sh' in job(source, "install-script")
+    installer = job(source, "install-script")
+    assert "os: [ubuntu-latest, windows-latest]" in installer
+    assert 'sh install.sh' in installer and 'install.ps1' in installer
+    assert "-NoGit" in installer                     # a runner without bash must not wait for an answer
     dependencies = job(source, "desktop-dependencies")
     commands = ("npm ci", "python3 ../.github/scripts/npm_audit.py", "npm run test:build-deps", "npm run test:updates")
     positions = [dependencies.index(command) for command in commands]
