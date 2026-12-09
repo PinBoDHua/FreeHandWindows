@@ -4,9 +4,11 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -421,3 +423,29 @@ def test_the_powershell_installer_refuses_to_replace_a_running_freehand():
     assert "Get-Process -Name freehand" in script
     assert "then run this installer again" in script
 
+
+
+def test_the_installer_stops_before_replacing_a_running_freehand(tmp_path):
+    """Windows cannot replace a running image; the installer says so before uv fails halfway through."""
+    tools_dir, bin_dir = tmp_path / "tools", tmp_path / "bin"
+    tools_dir.mkdir(), bin_dir.mkdir()
+    (tools_dir / "uv.cmd").write_text(
+        '@echo off\r\nif "%1 %2"=="tool dir" (\r\n  echo ' + str(bin_dir) + '\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n',
+        encoding="ascii")
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", bin_dir / "freehand.exe")
+    running = subprocess.Popen([str(bin_dir / "freehand.exe"), "-n", "30", "127.0.0.1"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.6)
+        env = {**os.environ, "PATH": str(tools_dir) + os.pathsep + os.environ["PATH"],
+               "UV_TOOL_DIR": str(tmp_path / "toolenv")}
+        result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                 str(Path(__file__).resolve().parents[1] / "install.ps1"), "-NoGit"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                env=env, timeout=120)
+        assert result.returncode == 1
+        assert "Freehand is running from" in result.stdout
+        assert "then run this installer again" in result.stdout
+    finally:
+        running.kill()
+        running.wait(10)

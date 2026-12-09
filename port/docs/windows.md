@@ -29,6 +29,10 @@ To refresh a Windows CLI installation, close running Freehand CLI and web proces
 updated checkout. This refreshes the installed files even when the upstream version number is the same. `freehand doctor`
 checks Git, the shell, credentials, ConPTY, proxy settings and disk usage.
 
+The installer refuses to run while a `freehand.exe` from the uv tool directory is still running: Windows cannot replace
+a running image, and the background service outlives the terminal or window that started it. Quit Freehand, close its
+integrated terminals and stop that service, then run the installer again.
+
 ## The `bash` tool
 
 The harness keeps one tool, named `bash`, because its commands are the shell language the model knows best. On Windows
@@ -73,6 +77,9 @@ Freehand runs) leaves the terminal empty. Some locked-down or remote sessions ca
 without delivering its output. Freehand tests this and provides a command input below the output in line mode. Edit or
 paste a command, then press Enter to run it. Shift+Enter inserts a new line, and the Ctrl-C toolbar button interrupts
 the running command. Full-screen programs such as `vim` need a working ConPTY.
+
+`Ctrl+V` (and `Ctrl+Shift+V`) pastes into the terminal on Windows; the key is left to the browser's paste event instead
+of being sent as `^V` to the shell. The page's menu Edit▸Paste does the same.
 
 ## Locks, snapshots and paths
 
@@ -129,6 +136,10 @@ The installer is `dist\Freehand-<version>-x64.exe` and the portable launcher is
 folder so background turns can continue after the portable launcher removes its temporary extraction directory.
 Code signing is not configured for the preview builds: Windows SmartScreen may show an "unrecognized app" warning, as
 with the unsigned macOS and Linux previews.
+
+Because a preview build is unsigned, an update is installed from the official NSIS download: the update dialog links
+the matching `Freehand-<version>-x64.exe` (or the release page when that asset is missing) instead of promising an
+in-place update. The portable build keeps one staged CLI runtime per build; older copies are removed after a week.
 
 ## Limitations
 
