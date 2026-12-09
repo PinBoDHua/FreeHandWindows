@@ -141,6 +141,9 @@ Because a preview build is unsigned, an update is installed from the official NS
 the matching `Freehand-<version>-x64.exe` (or the release page when that asset is missing) instead of promising an
 in-place update. The portable build keeps one staged CLI runtime per build; older copies are removed after a week.
 
+Choosing **Later** remembers that version: the startup check stays quiet until you choose Check for Updates yourself
+or a newer release appears.
+
 ## Limitations
 
 - A Windows path that a POSIX test would treat as a filename with a backslash or a quote cannot exist; the POSIX-only

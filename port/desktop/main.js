@@ -266,7 +266,7 @@ function buildMenu({ shortcuts = {}, menuLanguage } = readState()) {
     { label: menuText("Help", "帮助"), submenu: [
       { label: menuText("Service Health & Recovery", "服务状态与恢复"), click: () => tell("workbench", "health") },
       { label: menuText("Check for Updates…", "检查更新…"), click: async () => {
-        const result = await checkUpdates();
+        const result = await checkUpdates(true);
         dialog.showMessageBox(win, { type: "info", message: result.message, buttons: [menuText("OK", "确定")] });
       } },
     ] },
@@ -586,7 +586,7 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
   recovery.ack(recoveryPath(), changes);
 });
 let installedUpdates = null;
-async function checkUpdates() {
+async function checkUpdates(force = false) {
   if (DEVELOPMENT) return { message: menuText("Updates are available in installed releases, not development builds.",
     "开发版本请通过项目源码更新。") };
   if (!installedUpdates) {
@@ -608,13 +608,16 @@ async function checkUpdates() {
         if (!win || win.isDestroyed()) throw new Error("No window to save");
         await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
       },
+      // "Later" keeps this version quiet until the person asks, or a newer one appears.
+      isPostponed: (version) => readState().updatesPostponed === version,
+      postpone: (version) => remember({ updatesPostponed: version }),
     });
   }
-  return installedUpdates();
+  return installedUpdates(force);
 }
 ipcMain.handle("check-updates", (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  return checkUpdates();
+  return checkUpdates(true);          // the page's button is a person asking now
 });
 
 ipcMain.handle("set-shortcuts", (event, keys) => {

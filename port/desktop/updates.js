@@ -69,7 +69,10 @@ function prepareMacInstall(nativeUpdater, timeoutMs = 120000) {
 
 function createUpdates({ currentVersion, channel, platform, arch, packageType, macSigned,
   getUpdater, showDialog, openExternal, callService, saveDrafts, prepareInstall, recoverService,
-  releases = publishedReleases, text = (en) => en }) {
+  releases = publishedReleases, text = (en) => en, isPostponed = () => false, postpone = () => {} }) {
+
+  // "Later" means until the next version: remembering it keeps the startup check from asking on every launch.
+  const postponed = (version) => !version ? false : isPostponed(version);
   let pending = null, ready = null, autoUpdater = null, failed = false, prepared = false;
 
   function updater() {
@@ -98,7 +101,10 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       message: text(`Freehand ${version} is available`, `发现新版本 Freehand ${version}`), detail: `${reason}\n${detail}`,
       buttons: [url ? text("Open installer download", "下载安装包") : text("Open release page", "打开发布页面"),
         text("Later", "稍后")], cancelId: 1 });
-    if (answer.response !== 0) return { message: text("Update postponed.", "已推迟更新。") };
+    if (answer.response !== 0) {
+      postpone(version);
+      return { message: text("Update postponed.", "已推迟更新。") };
+    }
     await openExternal(url || `${RELEASES}/tag/${release.tag_name}`);
     return { message: text("Opened the official download. Finish tasks and close Freehand before replacing the app.",
       "已打开官方下载。更新前请等待任务完成并退出 Freehand。") };
@@ -144,11 +150,15 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
     }
   }
 
-  async function check() {
+  async function check(force = false) {
     if (ready) return install();
     const release = latestRelease(await releases(channel), currentVersion, channel);
     if (!release) return { message: text(`You're up to date on the ${channel} channel.`,
       `当前已是${channel === "preview" ? "预览" : "稳定"}渠道的最新版本。`) };
+    if (!force && postponed(release.tag_name.slice(1))) {
+      return { message: text("A newer Freehand is ready. Use Check for Updates when you are ready.",
+        "有新版本可用。准备好后请使用“检查更新”。") };
+    }
     if ((platform === "darwin" && !macSigned) || platform === "win32"
       || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
@@ -190,7 +200,10 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
         detail: text("Download the update? You will be asked again before restarting to install.",
           "要下载更新吗？重启安装前会再次确认。"),
         buttons: [text("Download", "下载"), text("Later", "稍后")], cancelId: 1 });
-      if (answer.response !== 0) return { message: text("Update postponed.", "已推迟更新。") };
+      if (answer.response !== 0) {
+        postpone(version);
+        return { message: text("Update postponed.", "已推迟更新。") };
+      }
       await engine.downloadUpdate();
       if (failed) throw new Error("Update download failed");
       ready = release;
@@ -202,8 +215,8 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
     return install();
   }
 
-  return function checkUpdates() {
-    if (!pending) pending = check().catch(() => ({
+  return function checkUpdates(force = false) {
+    if (!pending) pending = check(force).catch(() => ({
       message: text("Update check failed. Check your connection and try again; no update was installed.",
         "检查更新失败。请检查网络连接后重试。"),
     })).finally(() => { pending = null; });

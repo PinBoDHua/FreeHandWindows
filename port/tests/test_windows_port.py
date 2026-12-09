@@ -449,3 +449,33 @@ def test_the_installer_stops_before_replacing_a_running_freehand(tmp_path):
     finally:
         running.kill()
         running.wait(10)
+
+
+def test_the_installer_handles_a_chatty_uv_and_still_finds_the_installed_cli(tmp_path):
+    """`uv tool dir --bin` may print extra lines; the installer must trim and not fail on a nonzero pipeline status."""
+    tools_dir, bin_dir = tmp_path / "tools", tmp_path / "bin"
+    tools_dir.mkdir(), bin_dir.mkdir()
+    stub = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"      # exits 0 for --version, like the CLI
+    (tools_dir / "uv.cmd").write_text(
+        "@echo off\r\n"
+        'if "%1 %2"=="tool dir" (\r\n'
+        "  echo   " + str(bin_dir) + "  \r\n"
+        "  echo a chatty second line\r\n"
+        "  exit /b 0\r\n"
+        ")\r\n"
+        'if "%1 %2"=="tool install" (\r\n'
+        '  copy /y "' + str(stub) + '" "' + str(bin_dir / "freehand.exe") + '" >nul\r\n'
+        "  exit /b 0\r\n"
+        ")\r\n"
+        "exit /b 1\r\n", encoding="ascii")
+    env = {**os.environ, "PATH": str(tools_dir) + os.pathsep + os.environ["PATH"],
+           "UV_TOOL_DIR": str(tmp_path / "toolenv"), "UV_TOOL_BIN_DIR": str(bin_dir)}
+    result = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                             str(Path(__file__).resolve().parents[1] / "install.ps1"),
+                             "-NoGit", "-InstallSpec", str(tmp_path)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            env=env, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Freehand is installed" in result.stdout
+    assert (bin_dir / "freehand.exe").is_file()
+

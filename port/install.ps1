@@ -70,7 +70,8 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 
 # uv must replace freehand.exe, and Windows cannot replace a running image: say that plainly before uv fails halfway.
-$toolBin = (& uv tool dir --bin 2>$null | Select-Object -First 1)
+$toolBinLines = & uv tool dir --bin 2>$null
+$toolBin = if ($LASTEXITCODE -eq 0 -and $toolBinLines) { @($toolBinLines)[0].Trim() } else { $null }
 if ($toolBin) {
     $running = @(Get-Process -Name freehand -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($toolBin.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase) })
@@ -85,8 +86,9 @@ Write-Host "Installing Freehand (Python 3.12) from $InstallSpec ..."
 & uv tool install --upgrade --reinstall-package freehand-ai --python 3.12 $InstallSpec
 if ($LASTEXITCODE -ne 0) { throw "uv tool install failed with exit code $LASTEXITCODE" }
 
-$binDir = (& uv tool dir --bin 2>$null | Select-Object -First 1)
-if ($LASTEXITCODE -ne 0 -or -not $binDir) { throw "uv could not report the directory for installed tools." }
+$binLines = & uv tool dir --bin 2>$null
+$binDir = if ($LASTEXITCODE -eq 0 -and $binLines) { @($binLines)[0].Trim() } else { $null }
+if (-not $binDir) { throw "uv could not report the directory for installed tools." }
 $freehand = Join-Path $binDir "freehand.exe"
 if (-not (Test-Path -LiteralPath $freehand -PathType Leaf)) { throw "Freehand was not found at $freehand." }
 & $freehand --version

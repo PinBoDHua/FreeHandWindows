@@ -113,6 +113,26 @@ test("Windows opens the official installer download when the person accepts", as
   assert.equal(f.count("updater"), 0);
 });
 
+test("a postponed version is not asked again at startup until the person checks", async () => {
+  const postponed = [];
+  const f = fixture({ platform: "win32", arch: "x64",
+    isPostponed: (version) => version === "0.2.0", postpone: (version) => postponed.push(version) });
+  const quiet = await f.check();
+  assert.match(quiet.message, /Check for Updates/);
+  assert.equal(f.count("dialog"), 0, "a postponed version does not open the dialog at startup");
+  f.answers.push(1);
+  assert.match((await f.check(true)).message, /Update postponed/);
+  assert.deepEqual(postponed, ["0.2.0"], "Later remembers the version it postponed");
+  assert.equal(f.count("dialog"), 1, "the person's own check asks again");
+});
+
+test("Later in the download prompt asks the app to remember the version", async () => {
+  const postponed = [];
+  const f = fixture({ postpone: (version) => postponed.push(version) }); f.answers.push(1);
+  assert.match((await f.check()).message, /Update postponed/);
+  assert.deepEqual(postponed, ["0.2.0"]);
+});
+
 test("download Later retains the update; the next check installs without network or a second download", async () => {
   const f = fixture(); f.answers.push(0, 1, 0);
   assert.match((await f.check()).message, /Update downloaded/);
