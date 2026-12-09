@@ -143,5 +143,5 @@ def test_preview_service_starts_lazily_and_closes_with_app(client, document):
     service = client.hub.html_previews
     httpd = service.httpd
     assert httpd is not None
-    client.httpd.server_close()
+    client.close()
     assert service.httpd is None and not service.roots and httpd.socket.fileno() == -1

@@ -26,7 +26,9 @@ class Client:
         tmp_path.mkdir(exist_ok=True)
         self.httpd, self.hub = server.make_server(tmp_path)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.serving = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.serving.start()
+        self.closed = False
 
     def request(self, path, body=None, headers=None, token=True):
         send = {"Authorization": f"Bearer {self.hub.token}"} if token else {}
@@ -64,8 +66,17 @@ class Client:
         wait_until(lambda: seen and seen[0]["type"] == "hello", what="the event stream")
 
     def close(self):
+        """Stop serving before the listening socket goes away.
+
+        server_close() on its own closes the socket while serve_forever is still selecting on it, which raises
+        WinError 10038 in that thread; shutdown() ends serve_forever first, and the join proves it did.
+        """
+        if self.closed:                  # a test may stop the app itself, and the fixture closes it again
+            return
+        self.closed = True
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.serving.join(timeout=5)
 
 
 @pytest.fixture()
@@ -353,6 +364,19 @@ def test_two_servers_keep_their_tokens_separate(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+def test_closing_the_app_stops_serve_forever_before_its_socket_closes(tmp_path):
+    """Closing the socket under a selecting serve_forever raises WinError 10038, blamed on the next test."""
+    client = Client(tmp_path / "project")
+    crashes, previous = [], threading.excepthook
+    threading.excepthook = crashes.append
+    try:
+        client.close()
+        client.close()   # the fixture closes it too, so a second close must stay quiet
+    finally:
+        threading.excepthook = previous
+    assert not crashes and not client.serving.is_alive()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="console control events are not delivered reliably in this test session")

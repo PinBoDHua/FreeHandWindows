@@ -53,6 +53,9 @@ uv run pytest -q --suite=browser --require-browser --shard=2/3 --durations=20
 uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
 ```
 
+Set `FREEHAND_CHROME` to a `chrome.exe` outside the usual install locations (a Chrome for Testing download, for
+example). The browser tests skip when no Chrome is found, unless `--require-browser` is given.
+
 All test functions and fixtures constructing a `CDPPage` request the shared `chrome_binary` fixture. Tests depending
 on it are classified as browser tests automatically, including imported, renamed and nested page fixtures. A regression
 test enforces this dependency so reusing a fixture cannot silently send browser work to a job without Chrome or fonts.

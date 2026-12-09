@@ -500,7 +500,8 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
             pass
 
     local = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Models)
-    threading.Thread(target=local.serve_forever, daemon=True).start()
+    serving = threading.Thread(target=local.serve_forever, daemon=True)
+    serving.start()
     address = f"http://127.0.0.1:{local.server_address[1]}/v1"
     fetch = model_ui._fetch_models
     monkeypatch.setattr(model_ui, "_fetch_models", lambda cfg: fetch(cfg) if cfg["api_base"] == address else [])
@@ -539,6 +540,8 @@ def test_a_local_server_and_a_custom_endpoint_are_really_connected(page, monkeyp
         assert auth.Store().api_keys()[team["config"]["api_key_env"]] == "sk-fixture-only"
     finally:
         local.shutdown()
+        local.server_close()
+        serving.join(timeout=5)
 
 
 def test_a_gateway_is_not_taken_for_the_service_its_endpoint_once_named(page):
