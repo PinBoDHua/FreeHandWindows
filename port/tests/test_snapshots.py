@@ -1,9 +1,12 @@
 """Per-turn snapshots and /undo."""
 from __future__ import annotations
 
+import os
 import re
 
+import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -48,6 +51,49 @@ def test_a_diff_names_a_file_with_chinese_in_its_name_as_it_is(tmp_path):
     d = snaps.diff(snaps.entries()[-1]["commit"])
     assert [f["path"] for f in d["files"]] == ["docs/说明.md"]
     assert "b/docs/说明.md" in d["patch"] and "\\350" not in d["patch"]      # git quotes it as "\350\257…" else
+
+
+def test_the_snapshot_lock_waits_for_another_process(tmp_path):
+    work, session_dir = tmp_path / "work", tmp_path / "session"
+    work.mkdir()
+    session_dir.mkdir()
+    snaps = Snapshots(session_dir, work)
+    assert snaps.checkpoint("before")
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from freehand.snapshots import Snapshots\n"
+        "s = Snapshots(Path(sys.argv[1]), Path(sys.argv[2]))\n"
+        "with s._locked():\n"
+        "    print('held', flush=True)\n"
+        "    time.sleep(1.2)\n")
+    child = subprocess.Popen([sys.executable, "-c", code, str(session_dir), str(work)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        started = time.monotonic()
+        assert snaps.checkpoint("after")
+        waited = time.monotonic() - started
+        assert waited >= 0.6, f"the other process held the repository lock for 1.2s; this took {waited:.2f}s"
+    finally:
+        child.wait(timeout=10)
+
+
+def test_undo_removes_a_read_only_file_the_turn_added(tmp_path):
+    work, session_dir = tmp_path / "work", tmp_path / "session"
+    work.mkdir()
+    session_dir.mkdir()
+    snaps = Snapshots(session_dir, work)
+    assert snaps.checkpoint("before")
+    locked = work / "locked.txt"
+    locked.write_text("x")
+    os.chmod(locked, stat.S_IREAD)
+    try:
+        snaps.undo()
+        assert not locked.exists()
+    finally:
+        if locked.exists():
+            os.chmod(locked, stat.S_IWRITE)
 
 
 def test_a_snapshot_store_inside_the_working_directory_is_never_snapshotted(tmp_path, monkeypatch):

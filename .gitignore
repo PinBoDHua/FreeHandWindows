@@ -5,6 +5,9 @@
 /srcfiles/
 /electron-cache/
 /chrome-for-testing/
+/_audit/
+/_conpty_diag/
+/.tools/
 /acphome*/
 /acpwork*/
 /freehand.tar.gz

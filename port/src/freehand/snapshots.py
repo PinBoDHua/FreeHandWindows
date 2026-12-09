@@ -16,12 +16,15 @@ import difflib
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from freehand.runtime import host
 
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
@@ -87,12 +90,9 @@ class Snapshots:
                     self._held -= 1
                 return
             self.git_dir.mkdir(parents=True, exist_ok=True)
-            with open(self.git_dir / "freehand.lock", "a+") as f:
-                try:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
-                    pass
+            # Across processes as well: the terminal and a server may work in one folder at once, and Windows has no
+            # fcntl. FileLock is msvcrt there, so a second process waits here instead of failing on git's index.lock.
+            with host.FileLock(self.git_dir / "freehand.lock", blocking=True):
                 self._held = 1
                 try:
                     yield
@@ -187,7 +187,8 @@ class Snapshots:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
             out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, capture_output=True,
-                                 text=True, timeout=TIMEOUT_S, env=env, stdin=subprocess.DEVNULL)
+                                 text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env,
+                                 stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
@@ -537,21 +538,34 @@ class Snapshots:
         target = self.workdir / path
         try:
             if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
+                shutil.rmtree(target, onerror=self._make_writable)    # a read-only file below must not stop an undo
             else:
+                self._make_writable(None, str(target), None)
                 target.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            raise SnapshotError(f"Cannot remove {path} while undoing: {exc}") from None
         parent = target.parent
         while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
 
+    @staticmethod
+    def _make_writable(function: Any, path: str, _error: Any) -> None:
+        """rmtree's retry: Windows keeps a read-only file from being removed; clear the bit and try the step again."""
+        try:
+            os.chmod(path, stat.S_IWRITE)
+        except OSError:
+            pass
+        if function is not None:
+            function(path)
+
     def _clear_dir(self, path: str) -> None:
         import shutil
         target = self.workdir / path
         if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+            shutil.rmtree(target, onerror=self._make_writable)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:

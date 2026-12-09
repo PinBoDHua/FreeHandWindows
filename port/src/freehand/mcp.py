@@ -76,6 +76,9 @@ class Stdio:
         value = str if spec.get("_literal") else expand
         env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
+        # CreateProcess does not apply PATHEXT: a bare `npx` (a .cmd shim) is on PATH but cannot be started by name.
+        if argv:
+            argv[0] = host.resolve_program(argv[0])
         try:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=spec.get("cwd") or None)

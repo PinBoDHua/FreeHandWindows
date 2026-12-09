@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import contextlib
+import os
 import secrets
 import threading
 from urllib.parse import quote, unquote, urlsplit
@@ -19,6 +21,10 @@ TYPES = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"
 ASSET_MAX = 30_000_000
 
 
+class _PreviewServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"          # Windows: a port already taken is a failure, not a shared one
+
+
 class HTMLPreviews:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -30,7 +36,7 @@ class HTMLPreviews:
         with self.lock:
             if self.httpd is None:
                 handler = type("DocumentHandler", (PreviewHandler,), {"previews": self})
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                self.httpd = _PreviewServer(("127.0.0.1", 0), handler)
                 self.httpd.daemon_threads = True
                 threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": .1}, daemon=True).start()
             root = path.parent
@@ -104,3 +110,29 @@ class PreviewHandler(BaseHTTPRequestHandler):
             self.respond(200, body, TYPES[path.suffix.lower()], grant)
         except (OSError, ValueError, RuntimeError):
             self.respond(404, b"Preview file not found.")
+
+    def _drain(self) -> None:
+        """Consume a request body before closing, so Windows sends FIN rather than a reset that can beat the answer."""
+        try:
+            length = int((self.headers.get("Content-Length") or "0").strip())
+        except ValueError:
+            return
+        if not 0 < length <= 1_000_000:
+            return
+        previous = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(1.0)
+            self.rfile.read(length)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                self.connection.settimeout(previous)
+
+    def do_POST(self) -> None:
+        self._drain()
+        self.respond(501, b"Only GET is served here.")
+
+    do_PUT = do_POST
+    do_PATCH = do_POST
+    do_DELETE = do_POST

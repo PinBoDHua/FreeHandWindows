@@ -565,6 +565,64 @@ def replace_file(tmp: Path | str, path: Path | str, *, timeout: float = 1.0) -> 
             time.sleep(0.01)
 
 
+def resolve_program(command: str) -> str:
+    """A program name as the OS will start it. On Windows `code`, `npx` and an editor on PATH are often a .cmd shim,
+    which CreateProcess cannot start by name: shutil.which finds the shim (and the PATH entry, as before, elsewhere)."""
+    return shutil.which(command) or command
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Put text on the Windows clipboard (CF_UNICODETEXT); False when this session has no clipboard to open."""
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.restype = wintypes.BOOL
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
+    data = (text + "\x00").encode("utf-16-le")
+    # Any program may hold the clipboard for a moment; it is a machine-wide resource, so wait briefly instead of
+    # silently falling back to a terminal escape a classic Windows console ignores.
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.01)
+    else:
+        return False
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        handle = kernel32.GlobalAlloc(0x0002, len(data))          # GMEM_MOVEABLE
+        if not handle:
+            return False
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            kernel32.GlobalFree(handle)
+            return False
+        try:
+            ctypes.memmove(pointer, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(13, handle):                # CF_UNICODETEXT: the system owns the memory now
+            kernel32.GlobalFree(handle)
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
 # ---- Windows console ------------------------------------------------------------------------------------------------ #
 def conpty_supported() -> bool:
     """Windows 10 1809 (build 17763) added the pseudo console the web terminal uses."""

@@ -951,7 +951,7 @@ GIT = ("git", "-c", "core.fsmonitor=false")
 def git_root(cwd: Path) -> Path | None:
     try:
         out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
-                             timeout=5, stdin=subprocess.DEVNULL)
+                             encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None

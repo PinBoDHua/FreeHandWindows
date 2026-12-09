@@ -40,7 +40,7 @@ from typing import Any
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import plan_signs
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -213,7 +213,8 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     if action == "editor":
         apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
         # GUI installations on macOS need not install the optional shell command.
-        args = ["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin" else [editor, str(path)]
+        args = (["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin"
+                else [host.resolve_program(editor), str(path)])          # Windows: a bare `code` is a .cmd shim
     elif sys.platform == "darwin":
         args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
     elif sys.platform == "win32":
@@ -1303,10 +1304,16 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
+class _LoopbackServer(ThreadingHTTPServer):
+    # Windows' SO_REUSEADDR lets a second process bind a port that is already in use: two `freehand web --port N`
+    # would both start, and the second address would be answered by the first. Only POSIX needs the flag to rebind.
+    allow_reuse_address = os.name != "nt"
+
+
 def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd = _LoopbackServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
 

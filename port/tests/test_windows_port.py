@@ -1,6 +1,7 @@
 """The Windows port: shell discovery, path translation, locks, installer and desktop packaging."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import subprocess
@@ -286,3 +287,130 @@ def test_concurrent_saves_of_one_session_file_all_succeed(tmp_path):
     assert not errors, errors[:3]
     assert not [thread for thread in threads if thread.is_alive()]
     assert json.loads(path.read_text(encoding="utf-8"))["padding"] == "x" * 200
+
+
+def test_an_mcp_server_started_through_a_batch_shim_works(tmp_path, monkeypatch):
+    """`npx` is a .cmd shim on Windows: CreateProcess cannot start the bare name, though PATH offers it."""
+    from freehand import mcp
+    from test_mcp import STDIO_SERVER
+
+    server = tmp_path / "server.py"
+    server.write_text(STDIO_SERVER)
+    shim = tmp_path / "my-mcp.cmd"
+    shim.write_text(f'@echo off\r\n"{sys.executable}" "{server}" %*\r\n')
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + (os.environ.get("PATH") or ""))
+    with mcp.Client("shim", {"command": "my-mcp"}) as client:
+        assert [tool["name"] for tool in client.tools()] == ["echo", "fail"]
+
+
+def test_the_sign_in_callback_does_not_share_an_occupied_port():
+    """Windows SO_REUSEADDR would let a second listener take the port the browser is about to call back on."""
+    from freehand.runtime import auth
+
+    first = auth._Callback("state-a", 0)
+    try:
+        second = auth._Callback("state-b", first.port)
+        try:
+            assert second.port != first.port
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+
+def test_a_core_command_environment_keeps_what_windows_needs():
+    from freehand.runtime import shellenv
+
+    env = {"Path": r"C:\Windows", "SystemRoot": r"C:\Windows", "ComSpec": r"C:\Windows\system32\cmd.exe",
+           "PATHEXT": ".EXE;.CMD", "TEMP": r"C:\Temp", "TMP": r"C:\Temp", "USERPROFILE": r"C:\Users\me",
+           "HOMEDRIVE": "C:", "HOMEPATH": r"\Users\me", "APPDATA": r"C:\Users\me\AppData\Roaming",
+           "LOCALAPPDATA": r"C:\Users\me\AppData\Local", "SECRET_TOKEN": "x"}
+    kept = shellenv.filter_env(env, {"inherit": "core", "ignore_default_excludes": False})
+    for key in ("Path", "SystemRoot", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        assert key in kept
+    assert "SECRET_TOKEN" not in kept
+
+
+def test_a_bare_program_name_resolves_to_its_windows_batch_shim(tmp_path, monkeypatch):
+    shim = tmp_path / "myeditor.cmd"
+    shim.write_text("@echo off\r\n")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + (os.environ.get("PATH") or ""))
+    assert os.path.normcase(host.resolve_program("myeditor")) == os.path.normcase(str(shim))
+
+
+def test_git_output_is_decoded_as_utf8_on_a_python_with_a_legacy_locale(tmp_path):
+    """The installed 3.12 CLI and CI run with the ANSI code page; git writes UTF-8 paths."""
+    work = tmp_path / "项目说明"
+    work.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    code = ("import sys; from pathlib import Path; from freehand import session; "
+            "print('ok' if session.git_root(Path(sys.argv[1])) == Path(sys.argv[1]).resolve() else 'bad')")
+    result = subprocess.run([sys.executable, "-X", "utf8=0", "-c", code, str(work)], capture_output=True,
+                            text=True, encoding="utf-8", timeout=60)
+    assert "ok" in result.stdout, result.stdout + result.stderr
+
+
+
+def _read_windows_clipboard() -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+    if not user32.OpenClipboard(None):
+        pytest.skip("this session has no clipboard")
+    try:
+        handle = user32.GetClipboardData(13)
+        if not handle:
+            return ""
+        pointer = kernel32.GlobalLock(handle)
+        try:
+            return ctypes.wstring_at(pointer)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def test_the_tui_copy_uses_the_windows_clipboard():
+    from freehand import tui
+    from freehand.runtime import host
+
+    previous = _read_windows_clipboard()
+    text = "freehand clipboard 中文"
+    if not host.set_clipboard_text(text):
+        pytest.skip("this session has no clipboard")
+    try:
+        assert _read_windows_clipboard() == text
+
+        class Output:
+            def write_raw(self, _data):
+                raise AssertionError("the OSC 52 fallback was used")
+
+            def flush(self):
+                pass
+
+        tui.copy_to_clipboard("freehand-by-tui", Output())
+        assert _read_windows_clipboard() == "freehand-by-tui"
+    finally:
+        host.set_clipboard_text(previous)
+
+
+
+def test_the_editor_command_resolves_a_windows_batch_shim(tmp_path, monkeypatch):
+    from freehand import tui
+
+    shim = tmp_path / "myeditor.cmd"
+    shim.write_text("@echo off\r\n")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + (os.environ.get("PATH") or ""))
+    monkeypatch.setenv("VISUAL", "myeditor")
+    argv = tui.editor_command("notes.md", "text")
+    assert os.path.normcase(argv[0]) == os.path.normcase(str(shim))
+

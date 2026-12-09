@@ -521,10 +521,13 @@ class LogControl(UIControl):
 
 
 def copy_to_clipboard(text: str, output: Any) -> None:
-    """pbcopy, xclip or wl-copy when there is one; otherwise OSC 52, which asks the terminal itself (also over ssh)."""
+    """The system clipboard (the Windows API; pbcopy, xclip or wl-copy elsewhere); otherwise OSC 52, which asks the
+    terminal itself (also over ssh). A classic Windows console ignores OSC 52, so the API is what makes Copy work."""
     import base64
     import shutil
     import subprocess
+    if host.set_clipboard_text(text):
+        return
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
             try:
@@ -565,6 +568,8 @@ def editor_command(path: str, text: str) -> list[str]:
     found = shutil.which(argv[0])
     # by what it is: macOS's nano is pico under another name, and takes a line but no column
     name = os.path.basename(os.path.realpath(found) if found else argv[0]).split(".")[0]   # vim.basic is vim
+    if found:
+        argv[0] = found                          # Windows: `code`/`cursor`/`zed` are .cmd shims, not startable by name
     if name in ("vim", "nvim", "gvim", "mvim"):
         argv.append("+normal! G$")
     elif name in ("vi", "nvi", "pico"):

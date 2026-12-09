@@ -22,6 +22,10 @@ WSL2。
   导致仓库指数增长（`git add -A` 从毫秒变成数秒）；测试夹具的假 home 也移到被测目录之外。
 - 被拒绝的 POST 会读完请求体再关闭连接，避免 Windows 连接的 RST 抢在 403 响应之前；被停止的 `!command` 不再
   等待残留孙进程关闭输出管道（`taskkill /T` 偶尔漏掉刚启动的 `sleep`）。
+- 平台审计修复：`npx` 等 `.cmd` 包装程序可直接作为 MCP 命令与编辑器启动；`freehand web --port`、登录回调和预览
+  服务器在端口被占用时明确失败，不再让第二个进程“共用”端口；快照的跨进程锁改用 `msvcrt`，并发保存不再因
+  `index.lock` 让 undo 失效；Git 输出按 UTF-8 解码（安装版 Python 3.12 默认 ANSI 代码页）；
+  `shell_environment_policy` 的 `core` 保留 Windows 必需变量；`/undo` 能删除只读文件；TUI 复制使用系统剪贴板 API。
 - 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
 
 ## Windows 本地更新 · 2026-12-09

@@ -1413,3 +1413,13 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_a_second_server_cannot_share_a_loopback_port(tmp_path):
+    """A port already in use must fail loudly; Windows' SO_REUSEADDR would answer through the first server instead."""
+    first, _ = server.make_server(tmp_path, 0)
+    try:
+        with pytest.raises(OSError):
+            server.make_server(tmp_path, first.server_address[1])
+    finally:
+        first.server_close()               # serve_forever was never started; shutdown() would wait for it forever

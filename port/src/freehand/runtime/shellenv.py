@@ -9,7 +9,12 @@ import fnmatch
 from typing import Any
 
 CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER", "TZ",
-            "FREEHAND_HOME", "FREEHAND_SESSION"}
+            "FREEHAND_HOME", "FREEHAND_SESSION",
+            # Windows: without these a `core` command environment loses its drive, temp folder, profile and Program
+            # Files; Path.home() and tempfile then fail inside the command's shell.
+            "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+            "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)",
+            "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}
 DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
 
 
@@ -25,7 +30,7 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
     if inherit == "none":
         out: dict[str, str] = {}
     elif inherit == "core":
-        out = {k: v for k, v in env.items() if k in CORE_ENV}
+        out = {k: v for k, v in env.items() if k.upper() in CORE_ENV}      # Windows spells Path/SystemRoot as it likes
     else:
         out = dict(env)
     ignore_defaults = env_policy.get("ignore_default_excludes", True)

@@ -86,6 +86,8 @@ the running command. Full-screen programs such as `vim` need a working ConPTY.
 - A working directory that contains Freehand's own home (`FREEHAND_HOME` inside a project, or a project inside the
   default `~/.freehand`) never snapshots Freehand's files: the snapshot store lives there, so a checkpoint would copy
   the previous checkpoints into itself and grow with every save.
+- A file a turn added with the read-only attribute can still be removed by `/undo`: the attribute is cleared first,
+  as it must be on Windows.
 - Command output from native Windows programs is normalised from CRLF to LF before the model and the interfaces read it.
 - Settings and session files are replaced atomically. Windows refuses a rename while a reader has the file open
   (WinError 5/32) where other platforms replace it at once, so a save waits for the reader instead of failing; each
@@ -104,6 +106,10 @@ on `127.0.0.1` only, the token never appears in `config.json`, and clients still
 `freehand mcp`. A persistent daemon ends after five idle minutes, as on other platforms, and removes its state file
 when it exits; `freehand mcp stop NAME` ends it immediately. If a daemon cannot start, its log (next to the state
 file) says why.
+
+A stdio server command may be a `.cmd` or `.bat` shim (the documented `npx` is one): Freehand resolves the name through
+`PATH` and `PATHEXT` before starting it, because CreateProcess cannot start the bare name. The same resolution is used
+for the editors the file actions open (`code`, `cursor`, `windsurf`, `zed`).
 
 ## Desktop app
 

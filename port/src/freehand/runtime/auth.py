@@ -278,6 +278,12 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+class _CallbackServer(ThreadingHTTPServer):
+    # A loopback that another process can take over is worse than a failed start: Windows' SO_REUSEADDR would let
+    # another process bind the port the browser is about to call back on.
+    allow_reuse_address = os.name != "nt"
+
+
 class _Callback:
     """Loopback listener for the browser redirect. It is started before the browser opens."""
 
@@ -320,11 +326,11 @@ class _Callback:
                 cb.done.set()
 
         try:
-            self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            self.server = _CallbackServer(("127.0.0.1", port), Handler)
         except OSError:
             if port == 0:
                 raise
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)   # only the port may vary
+            self.server = _CallbackServer(("127.0.0.1", 0), Handler)   # only the port may vary
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

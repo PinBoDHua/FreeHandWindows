@@ -621,6 +621,7 @@ class Workbench:
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
             target = inside(cwd, data.get("path") or ".")
             line = int(data.get("line") or 1)
+            editor = host.resolve_program(editor)     # on Windows `code` and `zed` may be .cmd shims
             args = [editor, str(target)]
             if target.is_file() and editor != "zed":
                 args = [editor, "--goto", f"{target}:{max(1, line)}"]
