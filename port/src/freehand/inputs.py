@@ -1,12 +1,15 @@
 """What the person types: slash-command and @file completion, image paths in a message, and `!command`."""
 from __future__ import annotations
 
+import contextlib
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
@@ -293,35 +296,57 @@ def image_path(text: str, cwd: Path) -> Path | None:
 
 
 def run_shell(command: str, cwd: Path, max_chars: int = 40000,
-              started: Any = None, output: list[bytes] | None = None) -> tuple[int, str]:
+              started: Any = None, output: list[bytes] | None = None,
+              cancel: threading.Event | None = None) -> tuple[int, str]:
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
-    stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live."""
+    stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live.
+    *cancel* is set by a stop from another thread: the wait ends at once even when a descendant keeps the output pipe
+    open (Git Bash's `sleep` survives `taskkill /T` often enough to matter)."""
     proc = subprocess.Popen(host.shell_command(command), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, **host.group_kwargs())
     if started:
         started(proc)
     chunks = output if output is not None else []
+    inbox: queue.Queue[bytes | None] = queue.Queue()
+
+    def drain() -> None:
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                inbox.put(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            inbox.put(None)
+
+    threading.Thread(target=drain, name="freehand-shell-reader", daemon=True).start()
+    stopped = False
     try:
-        assert proc.stdout is not None
         while True:
-            chunk = proc.stdout.read1(65536)
-            if not chunk:
+            try:
+                chunk = inbox.get(timeout=0.1)
+            except queue.Empty:
+                if cancel is not None and cancel.is_set():
+                    stopped = True
+                    break
+                continue
+            if chunk is None:
                 break
             chunks.append(chunk)
-        proc.wait()
-    except (OSError, ValueError):
-        # stop_shell closed the pipe as well as killing the command. A grandchild of a stopped shell can keep the
-        # write end of that pipe open (Git Bash's `sleep` survives `taskkill /T` often enough to matter), and the read
-        # above would then wait for a command that has already been stopped.
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if stopped:
+            stop_shell(proc)
             try:
-                proc.wait(timeout=5)
+                proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                pass
+                proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
+        else:
+            proc.wait()                           # the command ended; a background child it left waits as before
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
         stop_shell(proc)
         raise
@@ -345,10 +370,3 @@ def stop_shell(proc: Any) -> None:
         host.kill_tree(proc)
     else:
         host.terminate_tree(proc)
-    # The command's descendants may outlive `taskkill /T` for a moment and keep its output pipe open; closing the read
-    # end ends a stop at once rather than when the last straggler exits.
-    try:
-        if proc.stdout:
-            proc.stdout.close()
-    except (OSError, ValueError):
-        pass
