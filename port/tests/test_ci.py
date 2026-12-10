@@ -152,6 +152,10 @@ def test_ci_runs_commands_from_port_and_resolves_action_paths_from_repo_root():
     assert source.count('path: port/test-results/') == 2
 
 
+def test_ci_uses_utf8_for_python_on_windows():
+    assert 'env:\n  PYTHONUTF8: "1"\n' in CI_WORKFLOW.read_text(encoding='utf-8')
+
+
 @pytest.mark.parametrize('value', ['0/3', '4/3', '1/0', '-1/3', 'one/3', '1', '1/2/3', ''])
 def test_invalid_shards_are_usage_errors(value):
     with pytest.raises(argparse.ArgumentTypeError, match='INDEX/COUNT'):

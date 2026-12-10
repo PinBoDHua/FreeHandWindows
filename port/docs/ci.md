@@ -2,6 +2,8 @@
 
 [CI](../../.github/workflows/ci.yml) runs for every PR and every push to `main`. It lives at the GitHub repository
 root and runs project commands in `port/`.
+CI enables Python's UTF-8 mode for source files and subprocess text. On Windows, set `$env:PYTHONUTF8 = "1"`
+in PowerShell to match CI when testing with Python 3.14 or earlier.
 
 ```text
 change scope ──┐
