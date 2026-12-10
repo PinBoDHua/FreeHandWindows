@@ -41,3 +41,14 @@ def test_reading_session_metadata_while_it_is_replaced_never_raises(tmp_path):
         thread.join(10)
     assert not errors, errors[:3]
     assert session.info(d)["title"].startswith("t")
+
+
+def test_updating_session_json_keeps_a_field_written_meanwhile(tmp_path):
+    d = tmp_path / "s"
+    (d / ".state").mkdir(parents=True)
+    (d / "session.json").write_text(json.dumps({"title": "old", "cwd": str(tmp_path)}))
+    session.update_session_json(d, title="new")
+    session.update_session_json(d, acp_mcp_names=["bound"])
+    data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+    assert data == {"title": "new", "cwd": str(tmp_path), "acp_mcp_names": ["bound"]}
+

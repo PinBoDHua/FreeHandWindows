@@ -251,9 +251,7 @@ class Broker:
             self.sock.settimeout(.1)
             removed = sorted(set(old.get("names", []) + old.get("removed", [])) - specs.keys())
             # Keep names outside transient state too: losing the socket marker must not enable global fallback.
-            info = metadata(directory)
-            info["acp_mcp_names"] = sorted(set(removed) | specs.keys())
-            session._atomic_write_json(directory / "session.json", info)
+            session.update_session_json(directory, acp_mcp_names=sorted(set(removed) | specs.keys()))
             session._atomic_write_json(directory / MARKER, {"socket": self.path, "names": list(specs),
                                                            "removed": removed, "token": self.token})
             self.thread = threading.Thread(target=self.serve, name="freehand-acp-mcp", daemon=True)

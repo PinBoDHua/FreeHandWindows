@@ -787,10 +787,23 @@ def _move_to_trash(d: Path) -> Path:
 
 
 def set_title(d: Path, title: str) -> None:
+    update_session_json(d, title=title)
+
+
+def update_session_json(d: Path, **changes: Any) -> dict[str, Any]:
+    """Change fields of session.json without losing a concurrent change: a title and the ACP binding can land at
+    the same moment from different processes, and both are read-modify-write updates."""
     path = d / "session.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["title"] = title
-    _atomic_write_json(path, data)
+    with host.FileLock(d / ".state" / "session.json.lock", blocking=True):
+        try:
+            data = json.loads(host.read_text_retry(path))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.update(changes)
+        _atomic_write_json(path, data)
+        return data
 
 
 TITLE_PROMPT = ("You name conversations. Given the start of one, reply with a title for it and nothing else: at most "
