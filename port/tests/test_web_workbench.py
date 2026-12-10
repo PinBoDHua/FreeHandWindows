@@ -176,6 +176,27 @@ def test_windows_workbench_saves_and_copies_without_following_junctions(client, 
     assert not chrome_page.exceptions
 
 
+def test_files_panel_pages_and_filters_before_loading_more(client, chrome_page):
+    sid = create(client)
+    cwd = client.hub.cwd
+    for n in range(124):
+        (cwd / f"file-{n:03}.txt").touch()
+    (cwd / "最新资料.txt").touch()
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('files')")
+    chrome_page.wait_for("document.querySelectorAll('.file-row').length === 120")
+    chrome_page.eval("[...document.querySelectorAll('#drawer button')].find(b => b.textContent === 'Show more files')"
+                     ".click()")
+    chrome_page.wait_for("document.querySelectorAll('.file-row').length === 125")
+    assert chrome_page.eval("document.activeElement.textContent === 'file-120.txt'")
+    chrome_page.eval("(() => { const box = document.querySelector('#drawer input[type=search]'); "
+                     "box.focus(); box.value = '最新'; box.dispatchEvent(new Event('input')); })()")
+    chrome_page.wait_for("document.querySelectorAll('.file-row').length === 1")
+    assert chrome_page.eval("document.querySelector('.file-row .file-name').textContent === '最新资料.txt'")
+    assert chrome_page.eval("document.activeElement.type === 'search'")
+    assert not chrome_page.exceptions
+
+
 def test_port_change_restores_text_attachments_preferences_and_session(client, chrome_page, tmp_path):
     sid = create(client, True)
     start(chrome_page, client, sid)

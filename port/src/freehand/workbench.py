@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import contextlib
+import heapq
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+from operator import itemgetter
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
@@ -90,6 +92,62 @@ def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
 
 def reparse_point(info: os.stat_result) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def directory_page(base: Path, folder: Path, data: dict, changed: set[Path] | None = None) -> dict:
+    limit = data.get("limit", "2000")
+    require(re.fullmatch(r"[1-9][0-9]{0,3}", limit) and int(limit) <= 2000, "Invalid file page size.")
+    count = int(limit)
+    order = data.get("order", "name")
+    require(order in ("name", "modified"), "Invalid file sort order.")
+    query = data.get("q", "")[:255].casefold()
+    cursor = data.get("after")
+    after = None
+    if cursor:
+        try:
+            if len(cursor) > 4096:
+                raise ValueError
+            last_file, last_modified, last_name = json.loads(cursor)
+        except (TypeError, ValueError, RecursionError):
+            raise WorkbenchError("Invalid file page cursor.") from None
+        require(type(last_file) is bool and type(last_modified) is int and isinstance(last_name, str),
+                "Invalid file page cursor.")
+        after = (last_file, last_modified, last_name.casefold(), last_name)
+
+    def candidates():
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = entry.name.casefold()
+                if name == ".git" or query not in name:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    symlink = S_ISLNK(info.st_mode)
+                    # The parent is already resolved. Only links and reparse points can lead outside it.
+                    if symlink or reparse_point(info):
+                        path = Path(entry.path)
+                        if not path.resolve(strict=True).is_relative_to(base):
+                            continue
+                        info = path.stat()
+                except (OSError, RuntimeError):
+                    continue
+                directory = S_ISDIR(info.st_mode)
+                if changed is not None and not directory and Path(entry.path) not in changed:
+                    continue
+                key = (not directory, -info.st_mtime_ns if order == "modified" else 0, name, entry.name)
+                if after is None or key > after:
+                    yield key, entry.path, info, symlink
+
+    page = heapq.nsmallest(count + 1, candidates(), key=itemgetter(0))
+    more = len(page) > count
+    rows = [{"name": key[-1], "path": Path(path).as_posix(), "directory": not key[0],
+             "bytes": info.st_size, "modified": info.st_mtime, "symlink": symlink}
+            for key, path, info, symlink in page[:count]]
+    next_page = None
+    if more:
+        last_file, last_modified, _, last_name = page[count - 1][0]
+        next_page = json.dumps((last_file, last_modified, last_name))
+    return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": more, "next": next_page}
 
 
 def ordinary_directory(path: Path) -> bool:
@@ -528,7 +586,12 @@ class Workbench:
         if action in ("usage", "tasks"):
             from freehand import ui                 # here, not at the top: ui is heavy and imports half the package
             rows = []
-            seen = json.loads(workbench_state.read().get("freehand.seen", "{}"))
+            try:
+                seen = json.loads(workbench_state.read_value("freehand.seen") or "{}")
+            except ValueError:
+                seen = {}
+            if not isinstance(seen, dict):
+                seen = {}
             for s in self.hub.listed_sessions():
                 row = self.hub.row(s)
                 meta = s.get("meta") or {}
@@ -605,25 +668,10 @@ class Workbench:
             base = c.dir.resolve() if data.get("root") == "session" else cwd
             folder = inside(base, data.get("path") or ".")
             require(folder.is_dir(), "Select a directory.")
-            with os.scandir(folder) as entries:
-                ordered = sorted(entries, key=lambda entry: (not entry.is_dir(), entry.name.lower()))
-            rows = []
-            for entry in ordered:
-                if len(rows) >= 2000:
-                    break
-                path = Path(entry.path)
-                if entry.name == ".git" or not path.resolve().is_relative_to(base):
-                    continue
-                try:
-                    info = entry.stat()  # reuse the directory entry's metadata when the filesystem provides it
-                    # DirEntry.stat can describe the junction itself on Windows; the panel shows its target.
-                    if reparse_point(info):
-                        info = path.stat()
-                    rows.append({"name": entry.name, "path": path.as_posix(), "directory": S_ISDIR(info.st_mode),
-                                 "bytes": info.st_size, "modified": info.st_mtime, "symlink": entry.is_symlink()})
-                except OSError:
-                    pass
-            return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": len(rows) == 2000}
+            changed = None
+            if data.get("mode") == "changed" and data.get("root") != "session":
+                changed = {base / f["path"] for f in c.changes()["files"]}
+            return directory_page(base, folder, data, changed)
         if action == "git":
             return git_status(cwd)
         if action == "git-commit":

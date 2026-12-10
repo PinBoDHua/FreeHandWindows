@@ -54,6 +54,8 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 
 ## Files and context boundaries
 
+- **Large folders:** Files loads 120 entries at a time. **Show more files** continues the list. Filtering and sorting
+  apply to the whole current folder, including entries beyond the first page.
 - **Preview limits:** text accepts UTF-8 or UTF-16 with a byte order mark up to 2 MB. CSV/TSV shows the first
   1,000 rows and 100 columns. PDF preview supports files up to 30 MB.
 - **No-project workspaces are persistent:** each **No project** session has its own directory under

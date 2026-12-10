@@ -34,6 +34,12 @@ def read() -> dict[str, str]:
         return dict(db.execute("SELECT key, value FROM ui"))
 
 
+def read_value(key: str) -> str | None:
+    with connect() as db:
+        row = db.execute("SELECT value FROM ui WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
 def patch(changes: dict[str, Any], client: str = "", seq: int = 0) -> dict[str, bool]:
     if not isinstance(changes, dict) or len(changes) > 100:
         raise ValueError("Invalid UI state patch.")

@@ -514,78 +514,97 @@
       search.setAttribute("aria-label", search.placeholder);
       search.autocomplete = "off";
       search.spellcheck = false;
-      let items = [];
+      search.maxLength = 255;
+      let next = null, revision = 0, filterTimer;
       const select1 = (row) => {
-        tree.querySelectorAll(".file-row.selected").forEach((r) => r.classList.remove("selected"));
+        tree.querySelector(".file-row.selected")?.classList.remove("selected");
         row.classList.add("selected");
       };
-      // a row's other actions are in its menu, under the pointer, instead of a row of buttons above the list
+      const enterFolder = (path) => {
+        folder = path;
+        search.value = "";
+        return load();
+      };
       const rowMenu = (anchor, item, f) => {
         select1(item);
         if (f.directory) {
-          popMenu(anchor, [f.name, ["Open", () => { folder = f.path; guard(load)(); }],
+          popMenu(anchor, [f.name, ["Open", guard(() => enterFolder(f.path))],
             ["Open in editor", () => editor(f.path, 1, sid)], "-", ["Copy path", () => copy(f.path, "path copied")]]);
         } else {
           const extra = [[tr("Save as…", "另存为…"), () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]];
           void fileMenu(anchor, sid, f.path, extra);
         }
       };
-      const render = () => {
-        tree.replaceChildren();
-        const found = items.filter((f) => f.name.toLowerCase().includes(search.value.toLowerCase()));
-        found.sort((a, b) => Number(b.directory) - Number(a.directory)
-          || (order === "modified" ? b.modified - a.modified : a.name.localeCompare(b.name)));
-        for (const f of found) {
-          const item = el("div", "file-row");
-          const name = button("", async () => {
-            select1(item);
-            if (f.directory) { folder = f.path; await load(); } else previewFile(sid, f.path);
-          }, f.directory ? "file-name folder" : "file-name");
-          name.replaceChildren(icon(f.directory ? "folder" : "file"), el("span", "", f.name));
-          name.title = f.path;
-          name.addEventListener("contextmenu", (event) => { event.preventDefault(); rowMenu(name, item, f); });
-          const more = el("button", "icon row-more");
-          more.type = "button";
-          more.setAttribute("aria-label", `More for ${f.name}`);
-          more.append(icon("more"));
-          more.addEventListener("click", () => rowMenu(more, item, f));
-          item.append(name, el("span", "sub", f.directory ? "" : size(f.bytes)), more);
-          tree.append(item);
-        }
-        if (!found.length) {
-          tree.append(text(search.value ? tr("Nothing here matches.", "没有匹配的文件。")
+      const fileRow = (f) => {
+        const item = el("div", "file-row");
+        const name = button("", () => {
+          select1(item);
+          return f.directory ? enterFolder(f.path) : previewFile(sid, f.path);
+        }, f.directory ? "file-name folder" : "file-name");
+        name.replaceChildren(icon(f.directory ? "folder" : "file"), el("span", "", f.name));
+        name.title = f.path;
+        name.addEventListener("contextmenu", (event) => { event.preventDefault(); rowMenu(name, item, f); });
+        const more = iconButton("more", tr(`More for ${f.name}`, `${f.name} 的更多操作`),
+          () => rowMenu(more, item, f), "row-more");
+        item.append(name, el("span", "sub", f.directory ? "" : size(f.bytes)), more);
+        return item;
+      };
+      const loadMore = button(tr("Show more files", "显示更多文件"), async () => {
+        const row = await load(next);
+        row?.firstElementChild?.focus();
+      }, "quiet-btn");
+      const load = async (after = null) => {
+        clearTimeout(filterTimer);
+        const version = ++revision;
+        const current = () => version === revision && active(body);
+        if (!after) next = null;
+        loadMore.hidden = true;
+        tree.setAttribute("aria-busy", "true");
+        try {
+          const data = await request("files", { root, path: folder, order, mode, q: search.value, limit: 120,
+            ...(after ? { after } : {}) }, sid);
+          if (!current()) return;
+          folder = data.folder;
+          next = data.next;
+          filesAt.set(sid, { folder, root, order, mode });
+          if (!after) {
+            const prefix = data.root.endsWith("/") ? data.root : `${data.root}/`;
+            const inside = folder.startsWith(prefix) ? folder.slice(prefix.length).split("/").filter(Boolean) : [];
+            const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
+            const steps = [];
+            [top, ...inside].forEach((name, i) => {
+              const target = i ? prefix + inside.slice(0, i).join("/") : data.root;
+              if (i) steps.push(el("span", "crumb-sep", "/"));
+              const step = button(name, () => enterFolder(target), "crumb");
+              step.title = target;
+              step.disabled = i === inside.length;
+              steps.push(step);
+            });
+            bread.replaceChildren(...steps);
+            bread.title = folder;
+            tree.replaceChildren();
+            tree.scrollTop = 0;
+          }
+          const rows = data.items.map(fileRow);
+          tree.append(...rows);
+          if (!tree.childElementCount) tree.append(text(search.value ? tr("Nothing here matches.", "没有匹配的文件。")
             : tr("This folder is empty.", "此文件夹为空。"), "lede empty"));
+          return rows[0];
+        } catch (err) {
+          if (current()) throw err;
+        } finally {
+          if (current()) {
+            loadMore.hidden = !next;
+            tree.removeAttribute("aria-busy");
+          }
         }
       };
-      const load = async () => {
-        const data = await request("files", { root, path: folder }, sid);
-        if (!active(body)) return;
-        folder = data.folder;
-        const prefix = data.root.endsWith("/") ? data.root : `${data.root}/`;
-        filesAt.set(sid, { folder, root, order, mode });
-        items = data.items;
-        if (mode === "changed") {
-          const changes = await api(`/api/sessions/${sid}/changes`);
-          const paths = new Set(changes.files.map((f) => prefix + f.path));
-          items = items.filter((f) => f.directory || paths.has(f.path));
-        }
-        // the folder as the steps from the top one, each a way back up
-        const steps = [];
-        const inside = folder.startsWith(prefix) ? folder.slice(prefix.length).split("/").filter(Boolean) : [];
-        const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
-        [top, ...inside].forEach((name, i) => {
-          const target = i ? prefix + inside.slice(0, i).join("/") : data.root;
-          if (i) steps.push(el("span", "crumb-sep", "/"));
-          const step = button(name, () => { folder = target; return load(); }, "crumb");
-          step.title = target;
-          step.disabled = i === inside.length;
-          steps.push(step);
-        });
-        bread.replaceChildren(...steps);
-        bread.title = folder;
-        render();
-      };
-      search.addEventListener("input", render);
+      search.addEventListener("input", () => {
+        revision += 1;
+        loadMore.hidden = true;
+        clearTimeout(filterTimer);
+        filterTimer = setTimeout(guard(load), 150);
+      });
       const promote = async () => {
         const destination = await askText("Move to project", "Choose a new absolute project folder. Files will be "
           + "copied or moved there. You will choose how to preserve the original files next.");
@@ -612,17 +631,15 @@
       tools.addEventListener("click", () => popMenu(tools, [
         tr("Show", "显示"),
         [tick(root === "work" && mode === "all", tr("All files", "全部文件")), () => {
-          root = "work"; mode = "all"; folder = "."; guard(load)(); }],
+          root = "work"; mode = "all"; guard(enterFolder)("."); }],
         [tick(root === "work" && mode === "changed", tr("Changed files", "改动的文件")), () => {
-          root = "work"; mode = "changed"; folder = "."; guard(load)(); }],
+          root = "work"; mode = "changed"; guard(enterFolder)("."); }],
         [tick(root === "session", tr("Conversation data", "会话数据")), () => {
-          root = "session"; mode = "all"; folder = "."; guard(load)(); }],
+          root = "session"; mode = "all"; guard(enterFolder)("."); }],
         "-",
         tr("Sort by", "排序"),
-        [tick(order === "name", tr("Name", "名称")), () => { order = "name"; filesAt.set(sid, { folder, root, order,
-          mode }); render(); }],
-        [tick(order === "modified", tr("Recently modified", "最近修改")), () => { order = "modified";
-          filesAt.set(sid, { folder, root, order, mode }); render(); }],
+        [tick(order === "name", tr("Name", "名称")), () => { order = "name"; guard(load)(); }],
+        [tick(order === "modified", tr("Recently modified", "最近修改")), () => { order = "modified"; guard(load)(); }],
         "-",
         [tr("Open working folder", "打开工作文件夹"), () => post("open-folder", {}, sid)],
         [tr("Open in editor", "在编辑器中打开"), () => editor(".", 1, sid)],
@@ -630,7 +647,7 @@
       ]));
       const bar = row(bread, tools);
       bar.classList.add("files-bar");
-      body.replaceChildren(bar, search, tree);
+      body.replaceChildren(bar, search, tree, loadMore);
       await load();
     },
     async git(body, sid) {

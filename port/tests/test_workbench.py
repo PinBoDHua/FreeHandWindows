@@ -126,6 +126,21 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
     assert json.loads(get(client, "state")[1]["freehand.drafts"]) == {"b": "second"}
 
 
+@pytest.mark.parametrize("seen", ['{"example": 42}', "invalid JSON", "null"])
+def test_activity_reads_seen_state_without_loading_saved_attachments(client, monkeypatch, seen):
+    saved = {"freehand.drafts": {"draft": {"files": ["attachment"]}}, "freehand.seen": seen}
+    assert post(client, "state", changes=saved)[0] == 200
+
+    def read_all():
+        pytest.fail("Activity does not need to read drafts and attachments")
+
+    monkeypatch.setattr(workbench_state, "read", read_all)
+    assert workbench_state.read_value("freehand.seen") == seen
+    assert get(client, "tasks") == (200, {"items": [],
+                                          "note": "Local session estimates, not a provider bill or remaining "
+                                                  "subscription quota."})
+
+
 @pytest.mark.parametrize("link", ["symlink", pytest.param("junction", marks=pytest.mark.skipif(
     os.name != "nt", reason="junctions are Windows directory links"))])
 def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path, link):
@@ -160,6 +175,43 @@ def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path
     assert info["kind"] == "csv" and info["rows"][1] == ["A,B", "<script>"]
     assert not (client.hub.cwd / "notes").exists()
     assert get(client, "files", sid, root="session")[1]["root"].endswith(sid)
+
+
+def test_file_pages_search_and_sort_the_whole_directory(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    (cwd / "folder").mkdir()
+    for n in range(2000):
+        path = cwd / f"file-{n:04}.txt"
+        path.touch()
+        os.utime(path, (100, 100))
+    target = cwd / "最新 Report.txt"
+    target.touch()
+    os.utime(target, (200, 200))
+
+    first = get(client, "files", sid, limit=2)[1]
+    assert [item["name"] for item in first["items"]] == ["folder", "file-0000.txt"]
+    # Removing an earlier entry does not move the boundary past the next file.
+    (cwd / "file-0000.txt").unlink()
+    second = get(client, "files", sid, limit=2, after=first["next"])[1]
+    assert [item["name"] for item in second["items"]] == ["file-0001.txt", "file-0002.txt"]
+    found = get(client, "files", sid, limit=2, q="最新 report")[1]
+    assert [item["name"] for item in found["items"]] == [target.name] and found["next"] is None
+    recent = get(client, "files", sid, limit=2, order="modified")[1]
+    assert [item["name"] for item in recent["items"]] == ["folder", target.name]
+    assert get(client, "files", sid, limit=2001)[0] == 400
+    assert get(client, "files", sid, after="invalid")[0] == 400
+
+
+def test_changed_file_filter_applies_before_paging(client, monkeypatch):
+    sid = create(client)
+    cwd = client.hub.cwd
+    for name in ("a.txt", "z.txt"):
+        (cwd / name).touch()
+    c = client.hub.controller(sid)
+    monkeypatch.setattr(c, "changes", lambda: {"files": [{"path": "z.txt"}]})
+    data = get(client, "files", sid, mode="changed", limit=1)[1]
+    assert [item["name"] for item in data["items"]] == ["z.txt"] and data["next"] is None
 
 
 def test_pdf_is_data_only_with_size_and_magic_checks(client):
