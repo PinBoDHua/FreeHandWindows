@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand.runtime import host
+from freehand.runtime.agent import write_json
 
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
@@ -104,8 +105,8 @@ class Snapshots:
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
         self._ignore_case: bool | None = None
-        home = Path.home().resolve()
-        if workdir.resolve() in (home, Path("/")):
+        resolved = workdir.resolve()
+        if resolved == resolved.parent or resolved == Path.home().resolve():
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
 
@@ -163,12 +164,12 @@ class Snapshots:
 
     def entries(self) -> list[dict[str, Any]]:
         try:
-            return json.loads(self.index.read_text(encoding="utf-8"))
+            return json.loads(host.read_text_retry(self.index))
         except (FileNotFoundError, ValueError):
             return []
 
     def _save(self, entries: list[dict[str, Any]]) -> None:
-        self.index.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
+        write_json(self.index, entries)
 
     def _commit(self, message: str) -> str:
         with self._locked():
@@ -298,7 +299,12 @@ class Snapshots:
         if self._permanent_disabled:
             return None
         try:
-            commit = self._commit(f"before: {label[:200]}")
+            with self._locked():
+                commit = self._commit(f"before: {label[:200]}")
+                entries = self.entries()
+                entries.append({"commit": commit, "label": label[:200], "time": time.time(),
+                                "owner": self.index.parent.name})
+                self._save(entries)
         except SnapshotTimeout as exc:
             self._consecutive_timeouts += 1
             if self._consecutive_timeouts >= 2:
@@ -307,17 +313,13 @@ class Snapshots:
             else:
                 self.disabled = f"undo is off until the next checkpoint succeeds: {exc}"
             return None
-        except SnapshotError as exc:
+        except (OSError, SnapshotError) as exc:
             self._consecutive_timeouts = 0
             reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
             self.disabled = f"undo is off {reason}: {exc}"
             return None
         self._consecutive_timeouts = 0
         self.disabled = None
-        entries = self.entries()
-        entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                        "owner": self.index.parent.name})
-        self._save(entries)
         return commit
 
     def finish(self, commit: str, end: str) -> None:
@@ -345,7 +347,7 @@ class Snapshots:
             if index == self.index:
                 continue
             try:
-                others = json.loads(index.read_text(encoding="utf-8"))
+                others = json.loads(host.read_text_retry(index))
                 cfg = json.loads((index.parent / "config.json").read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
@@ -466,11 +468,11 @@ class Snapshots:
     def undo(self, require_end: bool = False,
              force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
         """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
-        entries = self.entries()
-        if not entries:
-            return None
-        last = entries[-1]
         with self._locked():
+            entries = self.entries()
+            if not entries:
+                return None
+            last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "

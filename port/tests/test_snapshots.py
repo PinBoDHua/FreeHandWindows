@@ -13,12 +13,55 @@ from pathlib import Path
 import pytest
 from fakes import FakeResponses, call, developer_texts, say
 from repl_driver import Driver, wait_until
-from freehand import session
+from freehand import session, snapshots
 from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
 
 
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def test_checkpoints_are_disabled_at_a_filesystem_root(tmp_path):
+    snaps = Snapshots(tmp_path / "session", Path(tmp_path.anchor))
+    assert snaps.disabled and "working directly in" in snaps.disabled
+    assert snaps.checkpoint("stay off") is None
+    assert not snaps.git_dir.exists()
+
+
+def test_checkpoint_and_undo_hold_the_repository_lock_while_reading_entries(tmp_path, monkeypatch):
+    work, session_dir = tmp_path / "work", tmp_path / "session"
+    work.mkdir()
+    session_dir.mkdir()
+    snaps = Snapshots(session_dir, work)
+    read_entries = snaps.entries
+
+    def read_while_locked():
+        assert snapshots.host.is_locked(snaps.git_dir / "freehand.lock")
+        return read_entries()
+
+    monkeypatch.setattr(snaps, "entries", read_while_locked)
+    assert snaps.checkpoint("before")
+    assert snaps.undo()
+
+
+def test_failed_snapshot_index_replace_preserves_checkpoints(tmp_path, monkeypatch):
+    work, session_dir = tmp_path / "work", tmp_path / "session"
+    work.mkdir()
+    session_dir.mkdir()
+    snaps = Snapshots(session_dir, work)
+    before = snaps.checkpoint("first")
+    assert before
+
+    def unavailable(*args, **kwargs):
+        raise PermissionError("destination is in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(snapshots.host, "replace_file", unavailable)
+        assert snaps.checkpoint("second") is None
+    assert [entry["commit"] for entry in snaps.entries()] == [before]
+    assert not list(session_dir.glob("*.tmp"))
+    assert snaps.checkpoint("retry")
+    assert [entry["label"] for entry in snaps.entries()] == ["first", "retry"]
 
 
 def test_ignores_case_matches_the_file_system(tmp_path):
