@@ -28,7 +28,7 @@ function harness(first, platform = "darwin") {
       const result = await h.flush();
       h.events.push("flushed");
       return result;
-    } } },
+    }, async backupReady() { if (h.backupGate) await h.backupGate.promise; } } },
   });
   class FakeWindow extends EventEmitter {
     constructor(options) {
@@ -52,13 +52,21 @@ function harness(first, platform = "darwin") {
       this.webContents.emit("did-finish-load");
     }
     show() {}
-    isDestroyed() { return false; }
+    isDestroyed() { return Boolean(this.closed); }
+    isFullScreen() { return false; }
+    getNormalBounds() { return h.windowOptions; }
+    close() {
+      let prevented = false;
+      this.emit("close", { preventDefault() { prevented = true; } });
+      if (!prevented) { this.closed = true; this.emit("closed"); }
+    }
   }
   const context = vm.createContext({
     __dirname: root, URL, AbortSignal, process: { env: { FREEHAND_BIN: "/fake/freehand" }, platform },
     setTimeout() { return 1; }, clearTimeout() {},
     setInterval(fn, ms) { assert.equal(ms, 60_000); h.tick = fn; },
     async fetch(url, options) {
+      assert.equal(options.redirect, "error");
       const route = new URL(url).pathname;
       if (route === "/api/ping") {
         h.pings++;
@@ -68,6 +76,7 @@ function harness(first, platform = "darwin") {
       }
       assert.equal(route, "/api/workbench/state", "automatic replacement must use ensure, not force a shutdown");
       h.events.push("replay");
+      if (h.replayRefused) return { ok: false, json: async () => ({ error: "Draft storage unavailable" }) };
       h.saved = JSON.parse(options.body).changes;
       return { ok: true, json: async () => ({}) };
     },
@@ -92,7 +101,11 @@ function harness(first, platform = "darwin") {
       if (name === "./package.json") return { freehandDevelopment: true };
       if (name === "./notice") return { createNotices: () => ({ close() {} }) };
       if (name === "./recovery") return {
-        read: () => h.recovery, ack: () => { h.recovery = {}; },
+        read: async () => {
+          if (h.unreadableBackup) throw new Error("Damaged backup");
+          return h.recovery;
+        }, ack: async () => { h.recovery = {}; },
+        async settled() { if (h.diskGate) await h.diskGate.promise; },
       };
       if (name === "node:child_process") return { spawn(bin, args, options) {
         assert.equal(bin, "/fake/freehand");
@@ -133,6 +146,39 @@ function harness(first, platform = "darwin") {
 }
 
 async function check() {
+  for (const unreadable of [true, false]) {
+    const h = harness({ url: OLD, stale: false }, "win32");
+    h.unreadableBackup = unreadable;
+    h.replayRefused = !unreadable;
+    h.recovery = { "freehand.drafts": { s1: "unsent draft" } };
+    await h.launch();
+    assert.deepEqual(h.loads, [OLD + "#session/s1"], "a recovery error must not block the conversation");
+    assert.deepEqual(h.recovery, { "freehand.drafts": { s1: "unsent draft" } });
+    assert.match(h.notices.at(-1), /drafts are still in the desktop backup/);
+    h.unreadableBackup = h.replayRefused = false;
+    h.outputs.push({ url: NEW, stale: false });
+    await h.restart();
+    assert.deepEqual(h.saved, { "freehand.drafts": { s1: "unsent draft" } });
+    assert.deepEqual(h.recovery, {});
+    assert.deepEqual(h.loads, [OLD + "#session/s1", NEW + "#session/s1"]);
+  }
+
+  {
+    const h = harness({ url: OLD, stale: false });
+    await h.launch();
+    h.backupGate = deferred(); h.diskGate = deferred();
+    h.window.close();
+    h.window.close();
+    assert.equal(h.window.isDestroyed(), false);
+    assert.equal(h.events.filter((event) => event === "save").length, 1);
+    h.backupGate.resolve();
+    await settle();
+    assert.equal(h.window.isDestroyed(), false, "close waits for the main process to finish its disk write");
+    h.diskGate.resolve();
+    await settle();
+    assert.equal(h.window.isDestroyed(), true);
+  }
+
   {
     const h = harness({ url: NEW, stale: false }, "win32");
     h.buildMenu();

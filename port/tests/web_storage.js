@@ -46,6 +46,36 @@ function browser() {
 }
 
 const cases = {
+  async desktop_backup_close() {
+    const b = browser();
+    let finish;
+    b.context.freehandDesktop = { saveUIState: () => new Promise((resolve) => { finish = resolve; }) };
+    b.put("freehand.drafts", { s1: "draft for close" });
+    let ready = false;
+    const durable = b.context.freehandStorage.backupReady().then(() => { ready = true; });
+    await tick();
+    assert.equal(ready, false);
+    assert.equal(b.requests.length, 0, "closing can save the backup while the HTTP service is unavailable");
+    finish();
+    await durable;
+    assert.equal(ready, true);
+  },
+  async desktop_ack_failure() {
+    const b = browser();
+    let attempts = 0;
+    b.context.freehandDesktop = { saveUIState: async () => {},
+      ackUIState: async () => { if (++attempts === 1) throw new Error("backup is busy"); } };
+    b.put("freehand.drafts", { s1: "kept by the service" });
+    const done = b.flush();
+    b.ok();
+    assert.equal(await done, true);
+    assert.match(b.error(), /^Changes are saved/);
+    b.retry();
+    await tick();
+    assert.equal(b.requests.length, 1, "backup cleanup must not queue a service write again");
+    assert.equal(attempts, 2);
+    assert.equal(b.error(), "");
+  },
   async unicode() {
     for (const leaving of [false, true]) {
       const b = browser();

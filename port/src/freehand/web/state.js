@@ -6,9 +6,12 @@
   const dictionary = new Set(["freehand.drafts", "freehand.draftImages", "freehand.draftFiles", "freehand.seen"]);
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
-  let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;
+  let pending = {}, timer = 0, flight = null, sending = null, lastError = "", backupError = "", seq = 0;
+  const backupWrites = new Set();
+  let unacknowledged = null, cleanupRetry = null;
   const client = crypto.randomUUID();
-  const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: lastError }));
+  const storageError = () => lastError || backupError;
+  const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: storageError() }));
   const enqueue = (key, value, old) => {
     if (!known(key) || old === value) return;
     if (dictionary.has(key)) {
@@ -22,9 +25,12 @@
         pending[key] = delta;
       } catch { pending[key] = value; }
     } else pending[key] = value;
-    window.freehandDesktop?.saveUIState?.({ [key]: pending[key] }).catch(() => {
-      lastError = "Desktop recovery backup could not be saved. Check disk space."; report();
-    });
+    const backup = window.freehandDesktop?.saveUIState?.({ [key]: pending[key] });
+    if (backup) {
+      const tracked = backup.catch(() => { backupError = "Desktop recovery backup could not be saved."; report(); });
+      backupWrites.add(tracked);
+      void tracked.then(() => backupWrites.delete(tracked));
+    }
     clearTimeout(timer);
     timer = setTimeout(() => flush(), 150);
   };
@@ -36,6 +42,22 @@
     }
     return result;
   };
+  async function acknowledge(changes, sent) {
+    if (sent !== seq) return; // a newer pagehide save already includes the older in-flight patch
+    const batch = merge(unacknowledged || {}, changes);
+    unacknowledged = batch;
+    try {
+      await window.freehandDesktop?.ackUIState?.(batch);
+      if (unacknowledged === batch) {
+        unacknowledged = null;
+        if (sent === seq) backupError = "";
+      }
+    } catch {
+      if (sent === seq && unacknowledged === batch) {
+        backupError = "Changes are saved. The desktop recovery backup could not be cleared.";
+      }
+    }
+  }
   async function flush(leaving = false) {
     clearTimeout(timer);
     if (flight && leaving !== true) { const ok = await flight; return ok ? flush() : false; }
@@ -57,8 +79,8 @@
           // keepalive has a shared byte quota, not a JavaScript character limit (notably for Chinese drafts).
           keepalive: leaving === true && new Blob([body]).size < 50000 });
         if (!response.ok) throw new Error((await response.json()).error || "Draft storage unavailable");
-        await window.freehandDesktop?.ackUIState?.(changes);
         if (sent === seq) lastError = "";
+        await acknowledge(changes, sent);
       } catch (error) {
         // A pagehide save supersedes the older one; its late failure must not resurrect stale drafts or warnings.
         if (sent === seq) {
@@ -113,6 +135,13 @@
   addEventListener("pagehide", () => { window.saveDrafts?.(); flush(true); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
   addEventListener("online", () => flush());
-  setInterval(() => { if (lastError) flush(); }, 5000);
-  window.freehandStorage = { flush, get error() { return lastError; } };
+  setInterval(() => {
+    if (lastError) { void flush(); return; }
+    if (unacknowledged && !cleanupRetry && !flight && !Object.keys(pending).length) {
+      cleanupRetry = acknowledge(unacknowledged, seq).finally(() => { cleanupRetry = null; report(); });
+    }
+  }, 5000);
+  window.freehandStorage = {
+    flush, backupReady: () => Promise.all(backupWrites), get error() { return storageError(); },
+  };
 })();

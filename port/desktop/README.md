@@ -195,8 +195,10 @@ macOS automatic updates have shipped successfully. The offline checks do not sub
 
 The app offers startup retry, a development CLI picker, data-folder access, and **Help → Service Health & Recovery**.
 The server stores drafts/preferences independently of the HTTP port. Desktop changes also have a private local
-write-ahead backup until the service acknowledges them. Service restart preserves saved conversations and drafts,
-refuses to interrupt model turns, and closes integrated terminals. The recovery copy is in Electron's user-data
-folder; ordinary session/credential data remains under `FREEHAND_HOME` (normally `~/.freehand`).
+write-ahead backup until the service acknowledges them. Service restart preserves saved conversations and drafts.
+The service refuses a restart while a model turn or integrated terminal is active. The recovery copy is in Electron's
+user-data folder. The service stores sessions and credentials under `FREEHAND_HOME` (normally `~/.freehand`).
+Closing the desktop window waits for pending backup writes. If the local service cannot restore a draft backup at
+startup, Freehand opens the conversation and keeps the backup available for a later recovery attempt.
 
 See [the workbench guide](../docs/workbench.md) for all panels and their safety/compatibility boundaries.

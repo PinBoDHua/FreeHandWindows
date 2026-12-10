@@ -24,6 +24,7 @@ const INSTALL = process.platform === "win32"
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
+let recoveryPending = false, quittingForUpdate = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
 let chineseMenu = process.platform === "win32";
@@ -184,7 +185,8 @@ function keepServer(bin) {
       const url = new URL(address);
       try {
         const reply = await fetch(`${url.origin}/api/ping`,
-          { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, signal: AbortSignal.timeout(5000) });
+          { headers: { Authorization: `Bearer ${url.searchParams.get("token")}` }, redirect: "error",
+            signal: AbortSignal.timeout(5000) });
         misses = reply.ok ? 0 : misses + 1;
         if (reply.ok && serviceStale) replace = (await reply.json()).busy === false;
       } catch {
@@ -207,6 +209,14 @@ function showServiceUpdate() {
   win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
     "'应用已更新，本地服务将在当前任务结束后自动切换到新版。' : " +
     "'The app was updated. The local service will switch to the new version when running tasks finish.');")
+    .catch(() => {});
+}
+
+function showRecoveryNotice() {
+  if (!win || !recoveryPending) return;
+  win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
+    "'部分草稿仍保存在桌面备份中。可在服务状态与恢复中重启本地服务以重试。' : " +
+    "'Some drafts are still in the desktop backup. Restart the local service in Service Health & Recovery to retry.');")
     .catch(() => {});
 }
 
@@ -309,7 +319,22 @@ function createWindow(url) {
     require("./development").install(win.webContents.session,
       path.join(__dirname, "..", "src", "freehand", "web"), () => allowedOrigin);
   }
-  win.on("close", () => { if (!SMOKE && !win.isFullScreen()) remember({ bounds: win.getNormalBounds() }); });
+  const window = win;
+  let savingOnClose = false, readyToClose = false;
+  window.on("close", (event) => {
+    if (SMOKE) return;
+    if (readyToClose || quittingForUpdate) {
+      if (!window.isFullScreen()) remember({ bounds: window.getNormalBounds() });
+      return;
+    }
+    event.preventDefault();
+    if (savingOnClose) return;
+    savingOnClose = true;
+    void saveBeforeClose(window).finally(() => {
+      readyToClose = true;
+      if (!window.isDestroyed()) window.close();
+    });
+  });
   win.on("focus", () => {
     notices.clear();
     unseenTurns = 0;
@@ -382,6 +407,7 @@ function createWindow(url) {
     win.webContents.once("did-fail-load", reveal);
   }
   win.webContents.on("did-finish-load", showServiceUpdate);
+  win.webContents.on("did-finish-load", showRecoveryNotice);
   win.loadURL(url);
   win.webContents.on("did-navigate-in-page", (_event, target, isMainFrame) => {
     if (isMainFrame) {
@@ -466,6 +492,18 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 const recoveryPath = () => path.join(app.getPath("userData"), "draft-recovery.json");
+async function saveBeforeClose(window) {
+  let timer;
+  try {
+    await Promise.race([
+      window.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.backupReady?.()"),
+      new Promise((resolve) => { timer = setTimeout(resolve, 3000); }),
+    ]);
+  } catch { /* a crashed renderer can still have pending saves already delivered to the main process */ }
+  finally { clearTimeout(timer); }
+  await recovery.settled(recoveryPath());
+}
+
 function trusted(event) {
   const source = event?.senderFrame?.url || "";
   try { return event.sender === win?.webContents && new URL(source).origin === allowedOrigin; } catch { return false; }
@@ -477,16 +515,22 @@ async function callService(route, body, url = address) {
   const base = new URL(url);
   const result = await fetch(base.origin + route, { method: body === undefined ? "GET" : "POST",
     headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }), redirect: "error",
+    signal: AbortSignal.timeout(10000) });
   const data = await result.json();
   if (!result.ok) throw new Error(data.error || "The local service refused this operation.");
   return data;
 }
 async function replayRecovery() {
-  const changes = recovery.read(recoveryPath());
-  if (Object.keys(changes).length) {
-    await callService("/api/workbench/state", { changes });
-    recovery.ack(recoveryPath(), changes);
+  try {
+    const changes = await recovery.read(recoveryPath());
+    if (Object.keys(changes).length) {
+      await callService("/api/workbench/state", { changes });
+      await recovery.ack(recoveryPath(), changes);
+    }
+    recoveryPending = false;
+  } catch {
+    recoveryPending = true;
   }
 }
 async function restartService(stop = true, bin = serviceBin) {
@@ -579,17 +623,18 @@ ipcMain.handle("restart-service", async (event) => {
 });
 ipcMain.handle("save-ui-state", (event, changes) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  recovery.save(recoveryPath(), changes);
+  return recovery.save(recoveryPath(), changes);
 });
 ipcMain.handle("ack-ui-state", (event, changes) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  recovery.ack(recoveryPath(), changes);
+  return recovery.ack(recoveryPath(), changes);
 });
 let installedUpdates = null;
 async function checkUpdates(force = false) {
   if (DEVELOPMENT) return { message: menuText("Updates are available in installed releases, not development builds.",
     "开发版本请通过项目源码更新。") };
   if (!installedUpdates) {
+    require("electron").autoUpdater?.on("before-quit-for-update", () => { quittingForUpdate = true; });
     const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
     if (process.platform === "linux" && !packageType) {
@@ -606,7 +651,9 @@ async function checkUpdates(force = false) {
       callService, prepareInstall: () => prepareMacInstall(require("electron").autoUpdater),
       recoverService: () => restartService(false), saveDrafts: async () => {
         if (!win || win.isDestroyed()) throw new Error("No window to save");
-        await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); window.freehandStorage?.flush()");
+        await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); " +
+          "Promise.all([window.freehandStorage?.flush(), window.freehandStorage?.backupReady?.()])");
+        await recovery.settled(recoveryPath());
       },
       // "Later" keeps this version quiet until the person asks, or a newer one appears.
       isPostponed: (version) => readState().updatesPostponed === version,
