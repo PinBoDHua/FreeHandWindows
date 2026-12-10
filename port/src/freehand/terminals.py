@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -18,13 +19,37 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime import host
+
 OUTPUT_LIMIT = 1_000_000
 INPUT_LIMIT = 65_536
 
 
+def windows_terminal_profiles() -> dict[str, tuple[str, str]]:
+    if os.name != "nt":
+        return {}
+    candidates = (
+        ("bash", "bash", host.bash_path()),
+        ("pwsh", "powershell", shutil.which("pwsh")),
+        ("powershell", "powershell", host.powershell_path(windows_only=True)),
+        ("cmd", "cmd", shutil.which(os.environ.get("COMSPEC") or "cmd.exe")),
+    )
+    return {profile: (kind, executable) for profile, kind, executable in candidates if executable}
+
+
+def windows_terminal_env(kind: str) -> dict[str, str]:
+    env = host.shell_env(dict(os.environ), kind=kind)
+    if kind in ("bash", "sh"):
+        # Git for Windows' login profile otherwise starts in HOME instead of the workspace.
+        env["CHERE_INVOKING"] = "1"
+    return env
+
+
 class Terminal:
-    def __init__(self, cwd: Path, owner: str) -> None:
+    def __init__(self, cwd: Path, owner: str, windows_shell: tuple[str, str] | None = None) -> None:
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
+        self.windows_shell = windows_shell
+        self.profile = ""
         self.lock = threading.Lock()
         self._chunks: deque[str] = deque()
         self._length = self._cursor = 0
@@ -63,9 +88,12 @@ class Terminal:
             os.close(slave)
 
     def _start_windows(self, cwd: Path) -> None:
-        from freehand.runtime import host
-        command = host.interactive_shell_command()
-        env = host.shell_env({**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"})
+        self.windows_shell = self.windows_shell or host.shell()
+        kind, executable = self.windows_shell
+        power_shell_7 = kind == "powershell" and Path(executable).stem.lower() == "pwsh"
+        self.profile = "pwsh" if power_shell_7 else "bash" if kind == "sh" else kind
+        command = host.interactive_shell_command(self.windows_shell)
+        env = {**windows_terminal_env(kind), "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         if host.conpty_supported():
             from freehand import winpty
             if winpty.conpty_works():
@@ -79,12 +107,11 @@ class Terminal:
         # A pseudo console can exist and still not deliver output in locked-down or remote sessions. A line-based
         # shell is not a terminal (no full-screen programs), but it keeps commands and their output usable.
         self._pipe_mode = True
-        kind, executable = host.shell()
         if kind in ("bash", "sh"):
             command = [executable, "-ls"]
         elif kind == "powershell":
             command = [executable, "-NoLogo", "-Command", "-"]
-            if Path(executable).stem.lower() == "powershell":
+            if not power_shell_7:
                 self._encoding = "oem"              # Windows PowerShell uses the system console code page
         else:
             command = [executable, "/d", "/q"]
@@ -194,7 +221,7 @@ class Terminal:
             return {"id": self.id, "cwd": self.cwd, "owner": self.owner, "started": self.started, "name": self.name,
                     "output": "".join(reversed(chunks)), "reset": after < self._cursor - self._length,
                     "cursor": self._cursor, "exit": self.process.poll(),
-                    "mode": "line" if self._pipe_mode else "pty"}
+                    "mode": "line" if self._pipe_mode else "pty", "profile": self.profile}
 
     def write(self, text: str) -> None:
         if self._closing.is_set() or self.process.poll() is not None:
@@ -203,7 +230,6 @@ class Terminal:
         if len(data) > INPUT_LIMIT:
             raise ValueError("Terminal input is limited to 64 KB.")
         if self._pipe_mode:
-            from freehand.runtime import host
             if data == b"\x03":                # a pipe has no console to deliver Ctrl-C to; stop the running child
                 with self._close_lock:
                     if self._closing.is_set():
@@ -276,7 +302,6 @@ class Terminal:
 
     def _close(self) -> None:
         if self._pipe_mode:
-            from freehand.runtime import host
             with self._line_lock:
                 self._line_stopped.set()
                 # Keep scrollback in closed tabs without retaining any pending input.

@@ -194,9 +194,9 @@ def reexec_under_winpty(argv: list[str]) -> int | None:
     return subprocess.call([winpty, *executable, *argv], env={**os.environ, "FREEHAND_WINPTY": "1"})
 
 
-def powershell_path() -> str | None:
+def powershell_path(*, windows_only: bool = False) -> str | None:
     """PowerShell 7 when installed, else Windows PowerShell."""
-    for name in ("pwsh", "powershell"):
+    for name in (("powershell",) if windows_only else ("pwsh", "powershell")):
         found = shutil.which(name)
         if found:
             return found
@@ -253,10 +253,10 @@ def shell_command(command: str, *, login: bool = True) -> list[str]:
     return [executable, "/d", "/s", "/c", command]
 
 
-def interactive_shell_command() -> list[str]:
+def interactive_shell_command(selected: tuple[str, str] | None = None) -> list[str]:
     """The argv of an interactive shell for the web terminal: a login bash (its profile supplies PATH and the
     prompt), PowerShell with the user's profile, or cmd.exe."""
-    kind, executable = _required_shell()
+    kind, executable = _required_shell(selected)
     if kind in ("bash", "sh"):
         return [executable, "-li"]
     if kind == "powershell":
@@ -264,8 +264,8 @@ def interactive_shell_command() -> list[str]:
     return [executable]
 
 
-def _required_shell() -> tuple[str, str]:
-    kind, executable = shell()
+def _required_shell(selected: tuple[str, str] | None = None) -> tuple[str, str]:
+    kind, executable = selected or shell()
     if not executable:
         raise FileNotFoundError("Bash was selected but could not be found. Set FREEHAND_BASH to Git Bash's bash.exe.")
     return kind, executable
@@ -325,11 +325,11 @@ def to_posix_path(value: str | os.PathLike[str]) -> str:
     return text
 
 
-def shell_env(env: dict[str, str]) -> dict[str, str]:
+def shell_env(env: dict[str, str], *, kind: str | None = None) -> dict[str, str]:
     """The environment handed to a bash command: Freehand's own absolute paths are translated to the form MSYS
     understands, so `cd "$FREEHAND_SESSION"` and `cat "$FREEHAND_HOME/auth.json"` work in the model's commands."""
     out = dict(env)
-    if IS_WINDOWS and shell()[0] in ("bash", "sh"):
+    if IS_WINDOWS and (kind or shell()[0]) in ("bash", "sh"):
         for key in ("FREEHAND_SESSION", "FREEHAND_HOME", "HOME", "TMPDIR"):
             value = out.get(key)
             if value and (_DRIVE_PATH.match(value) or value.startswith("\\\\")):

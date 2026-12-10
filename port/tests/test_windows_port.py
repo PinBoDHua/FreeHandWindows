@@ -198,6 +198,22 @@ def test_line_terminal_runs_commands_terminated_by_browser_enter(tmp_path, monke
         terminal.close()
 
 
+def test_selected_git_bash_starts_in_the_workspace_with_its_own_environment(tmp_path, monkeypatch):
+    from freehand.terminals import Terminal, windows_terminal_profiles
+
+    cwd = tmp_path / "工作 文件夹"
+    cwd.mkdir()
+    monkeypatch.setenv("FREEHAND_SHELL", "cmd")
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    terminal = Terminal(cwd, "owner", windows_terminal_profiles()["bash"])
+    try:
+        terminal.write("printf 'from=%s home=%s\n' \"$PWD\" \"$FREEHAND_HOME\"\r")
+        expected = f"from={host.to_posix_path(str(cwd))} home={host.to_posix_path(os.environ['FREEHAND_HOME'])}"
+        wait_until(lambda: expected in terminal.read()["output"], what="the workspace and translated home")
+    finally:
+        terminal.close()
+
+
 def test_install_ps1_parses_and_mentions_the_windows_installer():
     root = Path(__file__).resolve().parents[1]
     script = root / "install.ps1"

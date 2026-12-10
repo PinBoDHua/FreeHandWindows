@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from freehand import __version__, limits, session, workbench_state
 from freehand.file_response import open_regular_file
 from freehand.runtime import auth, host
-from freehand.terminals import Terminal
+from freehand.terminals import Terminal, windows_terminal_env, windows_terminal_profiles
 
 TEXT_PREVIEW_MAX = 2_000_000
 DIFF_PREVIEW_MAX = 400_000
@@ -588,6 +588,8 @@ class Workbench:
                 return {"items": scripts(project), "project": project}
             from freehand import gitflow
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
+        if action == "terminal-profiles":
+            return {"items": list(windows_terminal_profiles())}
         if action == "terminals":
             c = self.conversation(data)
             tid = data.get("id")
@@ -676,11 +678,15 @@ class Workbench:
         with self.lock:
             return self._post(action, data)
 
+    def session_terminal(self, owner: str, tid: Any) -> Terminal:
+        term = self.terminals.get(tid) if isinstance(tid, str) else None
+        require(term and term.owner == owner, "No such terminal in this session.", 404)
+        return term
+
     def terminal_control(self, data: dict) -> dict:
         c = self.conversation(data)
-        tid, operation = data.get("id"), data.get("action")
-        term = self.terminals.get(tid) if isinstance(tid, str) else None
-        require(term and term.owner == c.dir.name, "No such terminal in this session.", 404)
+        term = self.session_terminal(c.dir.name, data.get("id"))
+        operation = data.get("action")
         # Console writes, resizing and shutdown never hold the workbench's shared mutation lock.
         if operation == "input":
             require(isinstance(data.get("text"), str), "Terminal input must be text.")
@@ -798,7 +804,12 @@ class Workbench:
             command, name = data.get("command"), data.get("name")
             require(command is None or (isinstance(command, str) and len(command) <= 4000),
                     "A script is one command line of up to 4000 characters.")
-            term = Terminal(cwd, c.dir.name)
+            selected = None
+            if (profile := data.get("profile")) is not None:
+                require(isinstance(profile, str), "Choose an available terminal profile.")
+                selected = windows_terminal_profiles().get(profile)
+                require(selected, "Choose an available terminal profile.")
+            term = Terminal(cwd, c.dir.name, selected)
             term.name = name[:60] if isinstance(name, str) else ""
             try:
                 if command:
@@ -819,8 +830,11 @@ class Workbench:
         if action == "terminal-external":
             require(sys.platform == "win32", "This action is available on Windows.", 409)
             require(not self.closing, "The local service is closing.", 409)
-            subprocess.Popen(host.interactive_shell_command(), cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE,
-                             env=host.shell_env(dict(os.environ)), close_fds=True)
+            selected = (self.session_terminal(c.dir.name, data["id"]).windows_shell if "id" in data else None)
+            selected = selected or host.shell()
+            subprocess.Popen(host.interactive_shell_command(selected), cwd=cwd,
+                             creationflags=subprocess.CREATE_NEW_CONSOLE, env=windows_terminal_env(selected[0]),
+                             close_fds=True)
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"

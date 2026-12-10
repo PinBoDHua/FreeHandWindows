@@ -491,13 +491,19 @@
   const grip = el("div", "term-grip");
   const bar = el("div", "term-bar"), termTabs = el("div", "term-tabs");
   const add = button("icon", tr("New terminal", "新建终端"), icon("plus"));
+  const profiles = button("icon", tr("Choose terminal shell", "选择终端 shell"), icon("down"));
+  profiles.setAttribute("aria-haspopup", "menu");
+  profiles.hidden = !isWindows;
+  profiles.disabled = true;
+  const profileLabel = (profile) => ({ bash: "Git Bash", pwsh: "PowerShell 7", powershell: "Windows PowerShell",
+    cmd: tr("Command Prompt", "命令提示符") })[profile];
   const interrupt = button("quiet", tr("Send Ctrl-C", "发送 Ctrl-C"), "^C");
   const external = button("quiet", tr("Open a separate Windows console", "打开独立 Windows 控制台"),
     tr("Open console", "打开控制台"));
   external.hidden = true;
   const clear = button("quiet", tr("Clear the screen", "清屏"), tr("Clear", "清屏"));
   const hide = button("icon", tr("Hide the terminal", "隐藏终端"), icon("down"));
-  bar.append(termTabs, add, el("span", "grow"), external, interrupt, clear, hide);
+  bar.append(termTabs, add, profiles, el("span", "grow"), external, interrupt, clear, hide);
   const screenNode = el("div", "terminal-screen");
   screenNode.setAttribute("role", "log");
   screenNode.setAttribute("aria-live", "off");
@@ -518,7 +524,9 @@
     const sending = new Map();
     const live = (version, sid) => version === revision && sid === view.session && !dock.hidden;
     external.addEventListener("click", guard(async () => {
-      if (current?.mode === "line" && owner === view.session) await post("terminal-external", { session: owner });
+      if (current?.mode === "line" && owner === view.session) {
+        await post("terminal-external", { session: owner, id: current.id });
+      }
     }));
     const screen = new T.Screen(24, 80, (reply) => { if (current?.mode !== "line") send(reply); });
     function send(text) {
@@ -539,12 +547,14 @@
       void pending.then(() => { if (sending.get(id) === pending) sending.delete(id); });
       return pending;
     }
-    const name = (t, i) => t.name || `${tr("Terminal", "终端")} ${i + 1}`;
+    const name = (t, i) => t.name || `${profileLabel(t.profile) || tr("Terminal", "终端")} ${i + 1}`;
     function drawTermTabs() {
+      profiles.disabled = !view.session;
       external.hidden = current?.mode !== "line";
       termTabs.replaceChildren(...list.map((t, i) => {
         const tab = el("span", `term-tab${t.id === current?.id ? " on" : ""}`);
         const pick = button("", "", name(t, i));
+        pick.setAttribute("aria-pressed", String(t.id === current?.id));
         pick.addEventListener("click", () => choose(t));
         const close = button("icon", tr("Close this terminal", "关闭此终端"), icon("close"));
         close.addEventListener("click", () => guard(closeTerminal)(t));
@@ -634,15 +644,16 @@
       if (!current || !list.some((t) => t.id === current.id)) choose(list[0]);
       else { drawTermTabs(); poll(); }
     }
-    async function start(command, label, version = revision) {
+    async function start(command, label, version = revision, profile) {
       if (!view.session) { return show(); }
       const sid = view.session;
       if (dock.hidden) { dock.hidden = false; layout(); }
-      let pending = command ? null : starting.get(sid);
+      const openDefault = !command && !profile;
+      let pending = openDefault ? starting.get(sid) : null;
       if (!pending) {
-        pending = post("terminal", { action: "start", session: sid,
+        pending = post("terminal", { action: "start", session: sid, profile,
           ...(command ? { command, name: label || "" } : {}) });
-        if (!command) {
+        if (openDefault) {
           starting.set(sid, pending);
           const clear = () => { if (starting.get(sid) === pending) starting.delete(sid); };
           pending.then(clear, clear);
@@ -736,6 +747,15 @@
     interrupt.addEventListener("click", () => { send("\x03"); keys.focus(); });
     clear.addEventListener("click",
       () => { screen.write("\x1b[H\x1b[2J\x1b[3J"); draw(); send("\x0c"); keys.focus(); });
+    profiles.addEventListener("click", guard(async () => {
+      if (toggleMenuClosed(profiles)) return;
+      const version = revision, sid = view.session;
+      const { items } = await api("/api/workbench/terminal-profiles");
+      if (!live(version, sid)) return;
+      popMenu(profiles, [[tr("Default shell", "默认 shell"), guard(() => start())], ...items
+        .filter((profile) => profileLabel(profile))
+        .map((profile) => [profileLabel(profile), guard(() => start(null, null, version, profile))])]);
+    }));
     hide.addEventListener("click", hideDock);
     // the drawer's height, dragged at its top edge and kept
     const height = recall("freehand.termHeight", 260);

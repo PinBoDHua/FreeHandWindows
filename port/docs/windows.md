@@ -102,6 +102,10 @@ without delivering its output. Freehand tests this and provides a command input 
 paste a command, then press Enter to run it. Shift+Enter inserts a new line, and the Ctrl-C toolbar button interrupts
 the running command. Full-screen programs such as `vim` need a working ConPTY.
 
+Use the arrow next to **New terminal** to start a tab with Git Bash, PowerShell 7, Windows PowerShell, or Command
+Prompt. The menu lists the shells installed on this machine. Each tab starts in the conversation’s working folder.
+In line mode, **Open console** starts a separate Windows console using the current tab’s shell.
+
 `Ctrl+V` (and `Ctrl+Shift+V`) pastes into the terminal on Windows; the key is left to the browser's paste event instead
 of being sent as `^V` to the shell. The page's menu Edit▸Paste does the same.
 

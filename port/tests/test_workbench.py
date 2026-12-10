@@ -53,7 +53,7 @@ def test_the_external_console_starts_in_its_own_sessions_workspace(client, monke
 
     sid = create(client)
     calls = []
-    monkeypatch.setattr(host, "interactive_shell_command", lambda: ["cmd.exe"])
+    monkeypatch.setattr(host, "shell", lambda: ("cmd", "cmd.exe"))
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **options: calls.append((argv, options)))
     status, body = post(client, "terminal-external", sid)
     assert status == 200 and body["ok"]
@@ -61,6 +61,35 @@ def test_the_external_console_starts_in_its_own_sessions_workspace(client, monke
     argv, options = calls[0]
     assert argv == ["cmd.exe"] and options["cwd"] == client.hub.cwd
     assert options["creationflags"] == subprocess.CREATE_NEW_CONSOLE
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows terminal profiles")
+def test_terminal_profile_is_validated_and_external_console_uses_the_tabs_shell(client, monkeypatch):
+    from freehand.runtime import host
+
+    sid = create(client)
+    other_sid = create(client, True)
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    profiles = get(client, "terminal-profiles")[1]["items"]
+    assert "cmd" in profiles and "bash" in profiles
+    assert post(client, "terminal", sid, action="start", profile="missing")[0] == 400
+    assert post(client, "terminal", sid, action="start", profile={})[0] == 400
+    status, started = post(client, "terminal", sid, action="start", profile="cmd")
+    assert status == 200 and started["profile"] == "cmd" and started["mode"] == "line"
+    tid = started["id"]
+    assert get(client, "terminals", sid, summary=1)[1]["items"][0]["profile"] == "cmd"
+    calls = []
+    with monkeypatch.context() as mock:
+        mock.setattr(subprocess, "Popen", lambda command, **options: calls.append((command, options)))
+        assert post(client, "terminal-external", other_sid, id=tid)[0] == 404
+        assert post(client, "terminal-external", sid, id=tid)[0] == 200
+    assert len(calls) == 1
+    command, options = calls[0]
+    assert Path(command[0]).name.lower() == "cmd.exe"
+    assert options["cwd"] == client.hub.cwd
+    assert options["creationflags"] == subprocess.CREATE_NEW_CONSOLE
+    assert host.shell()[0] == "bash"
 
 
 def git(cwd, *args):

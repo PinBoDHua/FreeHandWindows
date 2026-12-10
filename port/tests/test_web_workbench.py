@@ -277,6 +277,30 @@ def test_line_terminal_keeps_each_unsent_command_when_switching_tabs(client, chr
     assert not chrome_page.exceptions
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows terminal profiles")
+def test_terminal_shell_menu_starts_a_cmd_tab_alongside_git_bash(client, chrome_page, monkeypatch):
+    from freehand.runtime import host
+
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    sid = create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('terminal')")
+    chrome_page.wait_for("document.querySelector('.term-tab')?.textContent.includes('Git Bash')")
+    chrome_page.eval('document.querySelector(\'[aria-label="Choose terminal shell"]\').click()')
+    cmd = "[...document.querySelectorAll('.pop [role=menuitem]')].find(b => b.textContent === 'Command Prompt')"
+    chrome_page.wait_for(f"Boolean({cmd})")
+    chrome_page.eval(f"({cmd}).click()")
+    chrome_page.wait_for("document.querySelector('.term-tab.on')?.textContent.includes('Command Prompt')")
+    chrome_page.eval("(() => { const input = document.querySelector('.term-input.line'); "
+                     "input.value = 'echo ready-%COMSPEC%'; "
+                     "input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); })()")
+    chrome_page.wait_for(r"/ready-.*cmd\.exe/i.test(document.querySelector('.terminal-screen').textContent)")
+    assert chrome_page.eval("document.querySelectorAll('.term-tab').length") == 2
+    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert not chrome_page.exceptions
+
+
 def test_terminal_input_order_and_quiet_polling_in_the_browser(client, chrome_page):
     start(chrome_page, client, create(client))
     chrome_page.eval("""(() => {

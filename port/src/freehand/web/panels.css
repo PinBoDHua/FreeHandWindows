@@ -40,6 +40,7 @@
             font-size: 12px; flex: none; }
 .term-bar .grow { flex: 1; }
 .term-bar button { color: #a1a1aa; }
+.term-bar > button[hidden] { display: none; }
 .term-bar button:hover { color: #fff; background: rgba(255, 255, 255, .08); }
 .term-bar .quiet { border: 0; background: none; padding: 4px 8px; border-radius: 6px; font-size: 12px;
   cursor: pointer; }
