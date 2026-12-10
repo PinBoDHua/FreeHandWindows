@@ -58,6 +58,44 @@ def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
     assert not chrome_page.exceptions
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows workspace copy with junctions")
+def test_windows_workbench_saves_and_copies_without_following_junctions(client, chrome_page, tmp_path):
+    sid = create(client, True)
+    cwd = client.hub.controller(sid).cwd
+    (cwd / "note.txt").write_bytes(b"workspace contents")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    wb.directory_link(cwd / "linked", outside)
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('files')")
+    chrome_page.wait_for("Boolean(document.querySelector('[aria-label=\"More for note.txt\"]'))")
+    chrome_page.eval("document.querySelector('[aria-label=\"More for note.txt\"]').click()")
+    save_action = "[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Save as…')"
+    chrome_page.wait_for(f"Boolean({save_action})")
+    chrome_page.eval(f"({save_action}).click()")
+    chrome_page.wait_for("document.querySelector('#dialog[open] form input') !== null")
+    saved = tmp_path / "保存副本.txt"
+    chrome_page.eval(f"document.querySelector('#dialog input').value = {json.dumps(str(saved))}; "
+                     "document.querySelector('#dialog form').requestSubmit()")
+    chrome_page.wait_for("document.querySelector('#toasts').textContent.includes('Copy saved')")
+    assert saved.read_bytes() == b"workspace contents"
+
+    chrome_page.eval("document.querySelector('[aria-label=\"Folder actions\"]').click()")
+    chrome_page.eval("[...document.querySelectorAll('.pop button')]"
+                     ".find(b => b.textContent === 'Move to project…').click()")
+    chrome_page.wait_for("document.querySelector('#dialog[open] form input') !== null")
+    project = tmp_path / "项目副本"
+    chrome_page.eval(f"document.querySelector('#dialog input').value = {json.dumps(str(project))}; "
+                     "document.querySelector('#dialog form').requestSubmit()")
+    chrome_page.wait_for("document.querySelector('#dialog[open]')?.textContent.includes('Copy (keep original)')")
+    chrome_page.eval("[...document.querySelectorAll('#dialog button')]"
+                     ".find(b => b.textContent === 'Copy (keep original)').click()")
+    chrome_page.wait_for("document.querySelector('#toasts').textContent.includes('Skipped Windows junctions (1)')")
+    assert (project / "note.txt").read_bytes() == b"workspace contents"
+    assert not (project / "linked").exists() and (cwd / "linked").is_dir()
+    assert not chrome_page.exceptions
+
+
 def test_port_change_restores_text_attachments_preferences_and_session(client, chrome_page, tmp_path):
     sid = create(client, True)
     start(chrome_page, client, sid)

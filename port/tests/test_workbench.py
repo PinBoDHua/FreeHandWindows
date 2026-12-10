@@ -49,6 +49,14 @@ def git(cwd, *args):
                           text=True, check=True).stdout
 
 
+def directory_link(alias, target):
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
+                       check=True, capture_output=True)
+    else:
+        alias.symlink_to(target, target_is_directory=True)
+
+
 def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path):
     assert post(client, "state", changes={"freehand.drafts": {"a": "first"}, "freehand.sideWidth": "333"})[0] == 200
     assert post(client, "state", changes={"freehand.drafts": {"b": "second"}})[0] == 200
@@ -164,6 +172,121 @@ def test_export_and_project_promotion_preserve_old_context(client, tmp_path):
     assert session.trust(project) is None
 
 
+def test_failed_save_as_preserves_the_original_destination(client, tmp_path, monkeypatch):
+    sid = create(client)
+    source = client.hub.cwd / "原件.txt"
+    target = tmp_path / "测试副本.txt"
+    source.write_bytes(b"a complete replacement")
+    target.write_bytes(b"original document")
+
+    def fail_during_copy(reader, writer):
+        writer.write(reader.read(4))
+        raise OSError("simulated volume write failure")
+
+    monkeypatch.setattr(workbench.shutil, "copyfileobj", fail_during_copy)
+    assert post(client, "save-as", sid, path=source.name, destination=str(target), replace=True)[0] == 409
+    assert target.read_bytes() == b"original document"
+    absent = tmp_path / "新副本.txt"
+    assert post(client, "save-as", sid, path=source.name, destination=str(absent))[0] == 409
+    assert not absent.exists() and not list(tmp_path.glob(".freehand-copy-*"))
+
+
+def test_save_as_replaces_the_hardlink_entry_without_modifying_the_linked_file(client, tmp_path):
+    sid = create(client)
+    source = client.hub.cwd / "note.txt"
+    source.write_bytes(b"new content")
+    existing = tmp_path / "existing.txt"
+    existing.write_bytes(b"existing content")
+    target = tmp_path / "destination.txt"
+    try:
+        os.link(existing, target)
+    except OSError:
+        pytest.skip("the test volume does not support hard links")
+    assert post(client, "save-as", sid, path=source.name, destination=str(target), replace=True)[0] == 200
+    assert target.read_bytes() == b"new content" and existing.read_bytes() == b"existing content"
+
+
+def test_save_as_refuses_to_replace_a_linked_destination(client, tmp_path):
+    sid = create(client)
+    source = client.hub.cwd / "note.txt"
+    source.write_bytes(b"new content")
+    external = tmp_path / "external"
+    external.mkdir()
+    alias = tmp_path / "shortcut"
+    directory_link(alias, external)
+    assert post(client, "save-as", sid, path=source.name, destination=str(alias), replace=True)[0] == 409
+    assert not list(external.iterdir()) and alias.resolve() == external.resolve()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+def test_windows_workspace_copy_skips_junctions_and_publishes_a_complete_tree(client, tmp_path):
+    sid = create(client, True)
+    cwd = client.hub.controller(sid).cwd
+    nested = cwd / "项目资料"
+    nested.mkdir()
+    (nested / "notes.txt").write_bytes(b"workspace file")
+    (cwd / ".GIT").mkdir()
+    external = tmp_path / "outside"
+    external.mkdir()
+    (external / "private.txt").write_bytes(b"external file")
+    directory_link(nested / "外部", external)
+    target = tmp_path / "项目副本"
+    status, data = post(client, "promote", sid, destination=str(target))
+    assert status == 200 and data["original_kept"] and data["skipped_links"] == 1
+    assert (target / "项目资料" / "notes.txt").read_bytes() == b"workspace file"
+    assert not (target / "项目资料" / "外部").exists() and not (target / ".GIT").exists()
+    assert (nested / "外部").resolve() == external.resolve()
+    assert not list(tmp_path.glob(".freehand-copy-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows staged directory copies")
+def test_windows_failed_workspace_copy_discards_the_partial_tree(client, tmp_path, monkeypatch):
+    sid = create(client, True)
+    cwd = client.hub.controller(sid).cwd
+    for name in ("first.txt", "second.txt"):
+        (cwd / name).write_text("workspace file", encoding="utf-8")
+    target = tmp_path / "copy"
+    copy = workbench.copy_regular_file
+    copied = []
+
+    def fail_after_first(source, destination):
+        if copied:
+            raise OSError("simulated volume write failure")
+        copy(source, destination)
+        copied.append(source)
+
+    monkeypatch.setattr(workbench, "copy_regular_file", fail_after_first)
+    assert post(client, "promote", sid, destination=str(target))[0] == 409
+    assert copied and not target.exists() and not list(tmp_path.glob(".freehand-copy-*"))
+    assert sorted(path.name for path in cwd.iterdir()) == ["first.txt", "second.txt"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows destination rename semantics")
+def test_windows_new_copy_preserves_a_destination_created_during_publish(client, tmp_path, monkeypatch):
+    sid = create(client)
+    (client.hub.cwd / "note.txt").write_bytes(b"new content")
+    target = tmp_path / "copy.txt"
+    rename = Path.rename
+
+    def race(staged, destination):
+        if destination == target:
+            target.write_bytes(b"another program's data")
+        return rename(staged, destination)
+
+    monkeypatch.setattr(Path, "rename", race)
+    assert post(client, "save-as", sid, path="note.txt", destination=str(target))[0] == 409
+    assert target.read_bytes() == b"another program's data" and not list(tmp_path.glob(".freehand-copy-*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows alternate data streams")
+def test_windows_save_as_rejects_stream_paths(client, tmp_path):
+    sid = create(client)
+    (client.hub.cwd / "note.txt").write_bytes(b"source data")
+    assert post(client, "save-as", sid, path="note.txt:alternate", destination=str(tmp_path / "copy.txt"))[0] == 400
+    target = tmp_path / "copy.txt:alternate"
+    assert post(client, "save-as", sid, path="note.txt", destination=str(target))[0] == 400
+
+
 def test_empty_and_trashed_sessions_keep_workspace_ownership(client):
     sid = create(client, True)
     cwd = client.hub.controller(sid).cwd
@@ -185,22 +308,15 @@ def test_empty_and_trashed_sessions_keep_workspace_ownership(client):
 
 
 def test_workspace_inventory_and_management_skip_directory_links(client):
-    def link(alias, target):
-        if os.name == "nt":
-            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
-                           check=True, capture_output=True)
-        else:
-            alias.symlink_to(target, target_is_directory=True)
-
     workspaces, trash = auth.home() / "workspaces", auth.home() / "trash"
     workspace, trashed = workspaces / "saved", trash / "saved"
     workspace.mkdir(parents=True)
     trashed.mkdir(parents=True)
     (workspace / "note.txt").write_bytes(b"hello")
     (trashed / "session.json").write_text("{}", encoding="utf-8")
-    link(workspaces / "linked", workspace)
-    link(workspace / "nested-link", trashed)
-    link(trash / "linked", trashed)
+    directory_link(workspaces / "linked", workspace)
+    directory_link(workspace / "nested-link", trashed)
+    directory_link(trash / "linked", trashed)
 
     assert [(r["id"], r["files"], r["bytes"]) for r in get(client, "workspaces")[1]["items"]] == [("saved", 1, 5)]
     assert [r["id"] for r in get(client, "trash")[1]["items"]] == ["saved"]

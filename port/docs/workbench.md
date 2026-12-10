@@ -67,7 +67,9 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
   external diff drivers and `textconv` filters, and pass paths literally. Remote operations run only when explicitly
   triggered. A timeout does not guarantee an operation did not finish—check Git status before retrying.
 - **Symlink boundaries:** the file tree does not traverse symlinks outside the workspace, directory exports do not
-  follow symlinks to external files, and exports never overwrite existing destinations.
+  follow symlinks to external files, and directory exports require a new destination.
+- **Windows copies:** Save As and workspace copies prepare files on the destination drive before publishing them.
+  Replacing a file requires confirmation. Directory copies skip Windows junctions and report the number skipped.
 
 ## Undo and rewind safety
 

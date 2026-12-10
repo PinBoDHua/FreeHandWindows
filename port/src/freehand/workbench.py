@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import contextlib
 import io
 import json
 import os
@@ -9,15 +10,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from pathlib import Path
-from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
+from freehand.file_response import open_regular_file
 from freehand.runtime import auth, host
 from freehand.terminals import Terminal
 
@@ -55,6 +58,7 @@ def decode_preview_text(data: bytes) -> str:
 
 def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
     require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
+    require(os.name != "nt" or ":" not in os.path.splitdrive(raw)[1], "Invalid path.")
     root = root.resolve()
     path = (root / raw).resolve()
     require(path == root or root in path.parents, "That path is outside this working folder.", 403)
@@ -81,6 +85,77 @@ def managed_directory(root: Path, name: Any) -> Path:
     # Check the entry itself before passing it to a filesystem operation.
     require(ordinary_directory(root) and ordinary_directory(path), "That entry is unavailable.", 404)
     return path
+
+
+def check_destination(target: Path, replace: bool) -> None:
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return
+    require(not S_ISLNK(info.st_mode) and not reparse_point(info), "Choose a destination without a file link.", 409)
+    require(replace and S_ISREG(info.st_mode), "The destination already exists. Choose a new name.", 409)
+
+
+def copy_regular_file(source: str | Path, target: str | Path) -> None:
+    source, target = Path(source), Path(target)
+    created = None
+    with open_regular_file(source) as (reader, _):
+        try:
+            with target.open("xb") as writer:
+                created = os.fstat(writer.fileno())
+                shutil.copyfileobj(reader, writer)
+            shutil.copystat(source, target, follow_symlinks=False)
+        except OSError:
+            # A direct copy into a newly created file can fail after writing only some of its contents.
+            with contextlib.suppress(OSError):
+                if created is not None and os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            raise
+
+
+def copy_artifact(source: Path, target: Path, replace: bool) -> int:
+    directory = source.is_dir()
+    replace = replace and not directory
+    check_destination(target, replace)
+    skipped_links = 0
+
+    def ignore(folder: str, names: list[str]) -> set[str]:
+        nonlocal skipped_links
+        path = Path(folder)
+        if path.resolve(strict=True) != path:
+            raise OSError("The source folder changed during the copy.")
+        ignored = {name for name in names if os.path.normcase(name) == ".git"}
+        if os.name == "nt":
+            # copytree follows Windows junctions even when symlinks=True.
+            included = set(names) - ignored
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name in included:
+                        info = entry.stat(follow_symlinks=False)
+                        if info.st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT:
+                            ignored.add(entry.name)
+                            skipped_links += 1
+        return ignored
+
+    def copy_to(destination: Path) -> None:
+        if directory:
+            shutil.copytree(source, destination, symlinks=True, ignore=ignore, copy_function=copy_regular_file)
+        else:
+            copy_regular_file(source, destination)
+
+    if os.name == "nt" or replace:
+        # Place the copy on the destination volume and publish only after it has been written completely.
+        with tempfile.TemporaryDirectory(prefix=".freehand-copy-", dir=target.parent) as stage:
+            staged = Path(stage) / "copy"
+            copy_to(staged)
+            check_destination(target, replace)
+            if replace:
+                host.replace_file(staged, target)
+            else:
+                staged.rename(target)  # Windows refuses to rename over an existing destination.
+    else:
+        copy_to(target)
+    return skipped_links
 
 
 def inventory(root: Path) -> tuple[int, int, bool]:
@@ -378,15 +453,16 @@ class Workbench:
         return None, folder, str(folder)
 
     def idle_folder(self, cwd: Path, terminals: bool = False) -> None:
+        cwd = cwd.resolve()
         if terminals:
-            require(not any(Path(t.cwd) == cwd.resolve() and t.process.poll() is None
+            require(not any(Path(t.cwd) == cwd and t.process.poll() is None
                             for t in list(self.terminals.values())),
                     "Close terminals in this working folder before moving or removing it.", 409)
         for c in list(self.hub.controllers.values()):
-            if Path(c.agent.cfg.get("workdir") or c.cwd).resolve() == cwd.resolve():
+            if Path(c.agent.cfg.get("workdir") or c.cwd).resolve() == cwd:
                 c.idle()
         for record in all_records():
-            if Path(record.get("cwd") or "/").resolve() == cwd.resolve():
+            if Path(record.get("cwd") or "/").resolve() == cwd:
                 require(not locked(record["path"]), "A session is working in this folder.", 409)
 
     def get(self, action: str, data: dict) -> dict:
@@ -405,17 +481,21 @@ class Workbench:
             return {"items": [{"id": s["id"], "title": s.get("title"), "cwd": s.get("cwd"),
                                "updated": s.get("updated")} for s in all_records(True)]}
         if action == "workspaces":
-            records = all_records() + all_records(True)
-            rows = []
             root = auth.home() / "workspaces"
-            for path in sorted(root.iterdir()) if ordinary_directory(root) else ():
-                if not ordinary_directory(path):
-                    continue
+            existing = sorted(root.iterdir()) if ordinary_directory(root) else []
+            paths = [(p, p.resolve()) for p in existing if ordinary_directory(p)]
+            owners: dict[Path, list[dict]] = {resolved: [] for _, resolved in paths}
+            if owners:
+                for record in all_records() + all_records(True):
+                    folder = Path(record.get("cwd") or "/").resolve()
+                    if folder in owners:
+                        owners[folder].append({"id": record["id"], "title": record.get("title"),
+                                               "trash": record["trash"]})
+            rows = []
+            for path, resolved in paths:
                 size, count, cut = inventory(path)
-                owners = [{"id": s["id"], "title": s.get("title"), "trash": s["trash"]} for s in records
-                          if Path(s.get("cwd") or "/").resolve() == path.resolve()]
                 rows.append({"id": path.name, "path": str(path), "bytes": size, "files": count,
-                             "partial": cut, "owners": owners})
+                             "partial": cut, "owners": owners[resolved]})
             return {"items": rows, "free": shutil.disk_usage(auth.home()).free}
         if action in ("usage", "tasks"):
             from freehand import ui                 # here, not at the top: ui is heavy and imports half the package
@@ -708,14 +788,18 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            candidate = Path(raw).expanduser() if isinstance(raw, str) and raw.strip() else None
+            require(isinstance(raw, str) and raw.strip() and not any(ord(c) < 32 for c in raw),
+                    "Choose an absolute destination path.")
+            candidate = Path(raw).expanduser()
             # Windows absolute paths start with a drive letter (C:\...), not only with "/" or "~".
-            require(candidate is not None and candidate.is_absolute(), "Choose an absolute destination path.")
-            target = candidate.resolve()
+            require(candidate.is_absolute() and candidate.name not in ("", ".."),
+                    "Choose an absolute destination path.")
+            if os.name == "nt":
+                require(":" not in os.path.splitdrive(str(candidate))[1] and not candidate.name.endswith((".", " ")),
+                        "Choose an ordinary Windows destination path.")
+            target = candidate.parent.resolve() / candidate.name
             # A native save dialog already asked about replacing an existing file; the browser's prompt cannot.
             replace = action == "save-as" and data.get("replace") is True
-            require(not target.exists() or replace,
-              "The destination already exists. Choose a new name; nothing was overwritten.", 409)
             require(target.parent.is_dir(), "The destination's parent folder does not exist.")
             require(target != source and source not in target.parents, "Choose a destination outside the source.")
             if action == "promote":
@@ -723,6 +807,7 @@ class Workbench:
                   "Only No project workspaces can be moved here.")
                 require(source == cwd, "Move the whole workspace, not a subdirectory.")
             if action == "promote" and data.get("move"):
+                check_destination(target, replace=False)
                 self.idle_folder(cwd, terminals=True)
                 require(data.get("confirm") is True, "Confirm moving the files; the old conversation stays in place.")
                 refs = [s for s in all_records() + all_records(True)
@@ -734,16 +819,18 @@ class Workbench:
                 cwd.mkdir(parents=True, exist_ok=True)
                 self.hub.list_project(str(target), True)
                 return {"path": str(target), "needs_trust": True, "original_kept": False}
-            # Never follow links out of the selected tree while exporting an artifact.
-            if source.is_dir():
-                shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git"))
-            else:
-                shutil.copy2(source, target)
+            try:
+                skipped = copy_artifact(source, target, replace)
+            except FileExistsError:
+                raise WorkbenchError("The destination already exists. Choose a new name.", 409) from None
+            except (OSError, RuntimeError):
+                raise WorkbenchError("The copy could not be completed. Check the files and destination.", 409) from None
+            copied = {"path": str(target), "skipped_links": skipped}
             if action == "promote":
                 # Preserve the old working directory/context. The new project gets a fresh conversation.
                 self.hub.list_project(str(target), True)
-                return {"path": str(target), "needs_trust": True, "original_kept": True}
-            return {"path": str(target)}
+                return {**copied, "needs_trust": True, "original_kept": True}
+            return copied
         if action == "git":
             self.idle_folder(cwd)
             root = git_root(cwd)

@@ -215,15 +215,19 @@
   async function editor(path = ".", line = 1, sid = view.session) {
     await post("editor", { path, line, editor: recall("freehand.editor", "code") }, sid);
   }
+  function copyNotice(message, skipped = 0) {
+    const omitted = skipped ? tr(`Skipped Windows junctions (${skipped}).`, `已跳过 ${skipped} 个 Windows 目录联接。`) : "";
+    toast([message, omitted].filter(Boolean).join(" "));
+  }
   async function saveAs(path, sid) {
-    const name = path.split("/").pop();
-    const chosen = desktop?.saveAs ? await desktop.saveAs(name) : await askText("Save a copy",
-      "Absolute destination path, including the new name. Existing files are never overwritten.");
+    const name = baseName(path);
+    const chosen = desktop?.saveAs ? await desktop.saveAs(name) : await askText(tr("Save a copy", "保存副本"), tr(
+      "Enter a new absolute path, including the file name.", "请输入包含文件名的新绝对路径。"));
     const destination = typeof chosen === "string" ? chosen : chosen?.path;
     if (!destination) return;
     // The desktop's save dialog has already asked about replacing a file; the browser prompt cannot.
-    await post("save-as", { path, destination, replace: Boolean(chosen?.existed) }, sid);
-    toast("Copy saved");
+    const result = await post("save-as", { path, destination, replace: Boolean(chosen?.existed) }, sid);
+    copyNotice(tr("Copy saved.", "副本已保存。"), result.skipped_links);
   }
   // where Models is: a connection open, adding one, or one's advanced settings; forgotten when Settings opens
   const modelsView = {};
@@ -522,7 +526,7 @@
           popMenu(anchor, [f.name, ["Open", () => { folder = f.path; guard(load)(); }],
             ["Open in editor", () => editor(f.path, 1, sid)], "-", ["Copy path", () => copy(f.path, "path copied")]]);
         } else {
-          const extra = [["Save as…", () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]];
+          const extra = [[tr("Save as…", "另存为…"), () => saveAs(f.path, sid)], ["Feedback", () => feedback(f.path)]];
           void fileMenu(anchor, sid, f.path, extra);
         }
       };
@@ -595,7 +599,8 @@
         if (!mode) return;
         const done = await post("promote", { destination, move: mode === "move", confirm: true }, sid);
         await addProject(done.path);
-        toast("Project ready. Start a new conversation there; the original conversation history is preserved.");
+        copyNotice(tr("Project ready. The original conversation is in history.", "项目已就绪。原会话保存在历史记录中。"),
+          done.skipped_links);
       };
       const tools = el("button", "icon");
       tools.type = "button";
