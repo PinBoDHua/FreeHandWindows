@@ -3,6 +3,7 @@ for the model to go idle between steps."""
 from __future__ import annotations
 
 import io
+import contextlib
 import threading
 import time
 
@@ -22,6 +23,23 @@ def wait_until(cond, timeout=20.0, what="condition"):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+_open: list = []
+
+
+def quit_open() -> None:
+    """Close every driver a test left running, so a failed assertion in a UI test cannot keep pytest alive at exit."""
+    while _open:
+        driver = _open.pop()
+        try:
+            if driver.thread.is_alive():
+                driver.send("\x04")
+                driver.thread.join(10)
+        except Exception:  # noqa: BLE001 - best effort while the test is already failing
+            pass
+        with contextlib.suppress(Exception):
+            driver._pipe.__exit__(None, None, None)
+
+
 class Driver:
     def __init__(self, session_dir, cwd, width=120):
         self._pipe = create_pipe_input()
@@ -33,6 +51,7 @@ class Driver:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
         wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
+        _open.append(self)
 
     def _run(self):
         self.rc = self.app.run()
@@ -56,6 +75,8 @@ class Driver:
         wait_until(lambda: self.app.prompt.app.is_running, timeout, "the prompt to return")
 
     def quit(self):
+        if self in _open:
+            _open.remove(self)
         self.send("\x04")
         self.thread.join(20)
         self._pipe.__exit__(None, None, None)

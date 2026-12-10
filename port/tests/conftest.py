@@ -96,3 +96,11 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setattr("freehand.ui.WARM", False)
     monkeypatch.setattr("freehand.ui._models_seen", {})
     return home
+
+
+@pytest.fixture(autouse=True)
+def _close_open_drivers():
+    """Close interactive drivers a failed test left running: prompt_toolkit's executor threads keep pytest alive."""
+    yield
+    import repl_driver
+    repl_driver.quit_open()
