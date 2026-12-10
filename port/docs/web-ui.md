@@ -26,8 +26,9 @@ add model tools, change messages, or introduce automatic agent workflows.
   **Source** and **Rendered**; PNG, JPEG, GIF and WebP use the existing image endpoint. HTML and SVG never run.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads
   a file after it changes; closing a tab does not delete the file. At most twelve previews are kept in page memory.
-- Text previews accept UTF-8 up to 2 MB; supported images are limited to 4 MB. Unsupported documents, binary data,
-  unreadable files and oversized files show an explanation. Use the existing native-open/download actions instead.
+- Text previews accept UTF-8 or UTF-16 with a byte order mark up to 2 MB. Supported images are limited to 4 MB.
+  Unsupported documents, binary data, unreadable files and oversized files show an explanation.
+  Use the existing native-open/download actions instead.
   The API retains the session working-directory, session-directory and temporary-directory boundaries.
 - Each fenced code block has independent wrap and copy controls. Wrapping does not alter what is copied or sent.
   Copy feedback appears on the clicked control, including message copy buttons.

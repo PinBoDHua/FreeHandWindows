@@ -37,7 +37,7 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 | Diff review | Add file references, selected lines and review comments from Git or turn diffs into the composer draft; nothing is sent until you send it. |
 | External editors | Open a file (at line) or folder with VS Code, Cursor, Windsurf or Zed CLIs when the chosen editor's CLI is installed. |
 | Files and artifacts | Full project file tree and session data directory, modified filter, recent-modified sort, copy path, download, reveal/open in system app and Save As. |
-| Inline preview | Images, Markdown (source or rendered), UTF-8 text, PDF (up to 30 MB) and CSV/TSV (up to 2 MB, first 1,000 rows × 100 columns). HTML and SVG are shown as source text and never executed. |
+| Inline preview | Images, text, PDF, CSV/TSV, Markdown (source or rendered), and HTML and SVG source. |
 | Web preview | Connects to a local port you started in a terminal, with desktop/mobile widths and an open-in-browser link. Does not start servers automatically. |
 | Project migration | Copy or move files from a **No project** workspace into a project folder. The original conversation and context remain unchanged; the target project starts a fresh conversation. |
 | Storage and cleanup | Shows size, file count and owners (including empty chats, forks and Trash) for each workspace; only unreferenced directories can be removed. |
@@ -54,6 +54,8 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 
 ## Files and context boundaries
 
+- **Preview limits:** text accepts UTF-8 or UTF-16 with a byte order mark up to 2 MB. CSV/TSV shows the first
+  1,000 rows and 100 columns. PDF preview supports files up to 30 MB.
 - **No-project workspaces are persistent:** each **No project** session has its own directory under
   `~/.freehand/workspaces/`. Deleting a conversation does not delete files in its workspace.
 - **Copying vs. moving files:** **Copy to project** leaves the original files intact. **Move files** keeps the

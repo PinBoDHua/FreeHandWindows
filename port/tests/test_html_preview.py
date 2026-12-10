@@ -1,6 +1,7 @@
 """HTML resources never share the application origin or gain the application's authority."""
 from __future__ import annotations
 
+import os
 import subprocess
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -90,6 +91,22 @@ def test_assets_are_relative_bounded_and_do_not_serve_other_files(client, docume
     assert fetch('/'.join(port_root) + '/api/state')[0] == 404
     monkeypatch.setattr(html_preview, 'ASSET_MAX', 2)
     assert fetch(base + 'assets/main.js')[0] == 413
+
+
+def test_asset_links_respect_visible_paths_after_resolution(document):
+    _, folder, data = document
+    base = data['preview_url'].rsplit('/', 1)[0] + '/'
+    for name in ('visible', '.hidden'):
+        target, alias = folder / name, folder / (name.lstrip('.') + '-alias')
+        target.mkdir()
+        (target / 'style.css').write_text('body {}', encoding='utf-8')
+        if os.name == 'nt':
+            subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(alias), str(target)],
+                           check=True, capture_output=True)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
+    assert fetch(base + 'visible-alias/style.css')[0] == 200
+    assert fetch(base + 'hidden-alias/style.css')[0] == 404
 
 
 def test_native_browser_and_editor_actions_are_explicit_and_type_checked(client, document, launches, monkeypatch):

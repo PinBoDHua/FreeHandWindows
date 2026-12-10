@@ -12,7 +12,9 @@ from typing import Any
 from urllib.parse import quote
 
 from freehand.runtime import auth
-from freehand.workbench import WorkbenchError, git, git_root, require, run
+from freehand.workbench import (
+    WorkbenchError, git, git_porcelain_status, git_root, git_worktrees, require, run, status_tracking,
+)
 
 _PRS: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
 _PRS_LOCK = threading.Lock()
@@ -70,28 +72,11 @@ def forget_pull_request(root: Path, branch: str) -> None:
 
 
 def main_worktree(root: Path) -> Path:
-    first = _try(root, "worktree", "list", "--porcelain").split("\n", 1)[0]
-    return Path(first[len("worktree "):]).resolve() if first.startswith("worktree ") else root
-
-
-def _status(root: Path) -> tuple[dict[str, str], list[str]]:
-    raw = git(root, "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=normal")
-    headers, paths = {}, []
-    # NUL framing preserves names containing whitespace and distinguishes the source of a rename from the next row.
-    # Drop the last piece: run() can cap a very large result in the middle of a record.
-    fields = iter(raw.split("\0")[:-1])
-    for record in fields:
-        kind, _, value = record.partition(" ")
-        if kind == "#":
-            key, _, text = value.partition(" ")
-            headers[key] = text
-        elif kind == "?":
-            paths.append(value)
-        elif kind in ("1", "2", "u"):
-            paths.append(value.split(" ", {"1": 7, "2": 8, "u": 9}[kind])[-1])
-            if kind == "2":
-                next(fields, None)
-    return headers, paths
+    try:
+        worktrees = git_worktrees(root)
+    except WorkbenchError:
+        return root
+    return Path(worktrees[0]["worktree"]).resolve() if worktrees else root
 
 
 def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
@@ -100,18 +85,9 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
         root = git_root(cwd)
     except WorkbenchError:
         return {"repo": False}
-    headers, files = _status(root)
-    branch = headers.get("branch.head", "")
-    if branch == "(detached)":  # also a valid ref name, so confirm the ambiguous spelling with Git
-        branch = _try(root, "branch", "--show-current")
-    counts = headers.get("branch.ab", "").split()
-    upstream = headers.get("branch.upstream", "")
-    if upstream and not counts:  # the upstream may be gone, or HEAD may have no commits to compare yet
-        upstream = _try(root, "rev-parse", "--abbrev-ref", "@{upstream}")
-    ahead = behind = 0
+    headers, changes = git_porcelain_status(root)
+    branch, upstream, ahead, behind = status_tracking(root, headers)
     if upstream:
-        if counts:
-            ahead, behind = (int(count[1:]) for count in counts)
         remote = upstream.split("/", 1)[0]
     else:
         if branch and headers.get("branch.oid") != "(initial)":
@@ -122,8 +98,8 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
                     "refs/heads").splitlines()
     base = default_branch(root, remote, branches)
     main = main_worktree(root)
-    out = {"repo": True, "root": str(root), "branch": branch, "changes": len(files), "upstream": upstream,
-           "changed": files[:20],
+    out = {"repo": True, "root": str(root), "branch": branch, "changes": len(changes), "upstream": upstream,
+           "changed": [path for _, path, _ in changes[:20]],
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
            "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),

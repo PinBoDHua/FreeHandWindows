@@ -93,11 +93,13 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 root = self.previews.roots.get(grant)
             # Hidden folders may hold credentials, not page assets. Recheck symlinks after files change on disk.
             if (root is None or not relative or any(not p or p.startswith(".") or "\\" in p
+                                                    or (os.name == "nt" and ":" in p)
                                                     or any(ord(c) < 32 for c in p) for p in relative)):
                 self.respond(404, b"Preview file not found.")
                 return
             path = root.joinpath(*relative).resolve()
-            if root not in path.parents or path.suffix.lower() not in TYPES or not path.is_file():
+            if (root not in path.parents or any(p.startswith(".") for p in path.relative_to(root).parts)
+                    or path.suffix.lower() not in TYPES or not path.is_file()):
                 self.respond(404, b"Preview file not found.")
                 return
             with path.open("rb") as stream:

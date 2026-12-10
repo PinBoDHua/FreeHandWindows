@@ -132,14 +132,15 @@ def test_work_summary_distinguishes_failed_from_stopped(page):
 def test_preview_tabs_markdown_source_html_and_stale_requests(client, chrome_page):
     page = chrome_page
     sid = client.request("/api/sessions", {})[1]["id"]
-    (client.hub.cwd / "readme.md").write_text("# Hello\n\n[file](source.html)")
+    (client.hub.cwd / "readme.md").write_text("# Windows 预览\n\n[file](source.html)", encoding="utf-16")
     (client.hub.cwd / "source.html").write_text('<script>window.pwned=true</script>')
     page.navigate(server.address(client.httpd, client.hub))
     page.eval(f"openSession({json.dumps(sid)})")
     page.eval(f"previewFile({json.dumps(sid)}, 'readme.md')")
-    page.wait_for("document.querySelector('.preview-markdown h1')?.textContent === 'Hello'")
+    page.wait_for("document.querySelector('.preview-markdown h1')?.textContent === 'Windows 预览'")
     page.eval("document.querySelector('[aria-label=\"Show Markdown source\"]').click()")
-    assert "# Hello" in page.eval("document.querySelector('.file-preview:not([hidden]) .preview-source code').textContent")
+    source = "document.querySelector('.file-preview:not([hidden]) .preview-source code').textContent"
+    assert "# Windows 预览" in page.eval(source)
     page.eval(f"previewFile({json.dumps(sid)}, 'source.html')")
     page.wait_for("Boolean(document.querySelector('.preview-html'))")
     page.eval("document.querySelector('[aria-label=\"Show HTML source\"]').click()")
@@ -148,7 +149,7 @@ def test_preview_tabs_markdown_source_html_and_stale_requests(client, chrome_pag
     assert page.eval("document.querySelectorAll('.file-tabs [role=tab]').length") == 2
     assert page.eval("document.querySelector('.preview-tools').textContent.includes('Open in app')") is False
     page.eval("document.querySelector('.file-tabs [role=tab]').click()")
-    assert "# Hello" in page.eval("document.querySelector('.file-preview:not([hidden]) .preview-source code').textContent")
+    assert "# Windows 预览" in page.eval(source)
     # Closing or switching while an asynchronous read is in flight must not reopen an old file.
     page.eval("window.realApi = api; api = (path, body) => path.includes('file-preview') ? "
               "new Promise(resolve => window.finishPreview = resolve) : realApi(path, body)")

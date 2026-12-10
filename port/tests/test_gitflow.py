@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from freehand import gitflow, session
+from freehand import gitflow, session, workbench
 from repl_driver import wait_until
 from test_server import Client
 from test_workbench import create, get, git, post
@@ -60,8 +60,9 @@ def test_summary_counts_tracking_history_and_reads_rename_destinations(client, t
     repo(cwd, tmp_path / "remote.git")
     git(cwd, "config", "status.aheadBehind", "false")
     git(cwd, "commit", "--allow-empty", "-m", "local change")
-    renamed = "renamed file with spaces.txt"
+    renamed = "renamed file 中文.txt"
     git(cwd, "mv", "a.txt", renamed)
+    (cwd / renamed).write_text("changed after staging the rename\n")
     (cwd / "new file.txt").write_text("untracked\n")
 
     status, summary = get(client, "git-summary", folder=str(cwd), pr="0")
@@ -69,6 +70,51 @@ def test_summary_counts_tracking_history_and_reads_rename_destinations(client, t
     assert [summary[k] for k in ("branch", "upstream", "ahead", "behind")] == ["main", "origin/main", 1, 0]
     assert summary["changes"] == 2
     assert summary["changed"] == [renamed, "new file.txt"]
+
+    status, panel = get(client, "git", create(client))
+    assert status == 200, panel
+    keys = ("branch", "upstream", "ahead", "behind")
+    assert [panel[k] for k in keys] == [summary[k] for k in keys]
+    assert panel["files"] == [
+        {"index": "R", "worktree": "M", "path": renamed, "from": "a.txt"},
+        {"index": "?", "worktree": "?", "path": "new file.txt", "from": None},
+    ]
+
+
+def test_git_panel_history_follows_head_even_without_a_branch(client):
+    cwd = client.hub.cwd
+    repo(cwd)
+    sid = create(client)
+    git(cwd, "switch", "--orphan", "empty")
+    status, panel = get(client, "git", sid)
+    assert status == 200 and panel["branch"] == "empty" and not panel["log"]
+
+    git(cwd, "switch", "--detach", "main")
+    git(cwd, "branch", "-D", "main")
+    status, panel = get(client, "git", sid)
+    assert status == 200 and not panel["branch"] and not panel["branches"]
+    assert panel["log"].endswith("\tinitial\n")
+
+
+def test_git_panel_worktree_paths_keep_spaces_and_unicode(client, tmp_path):
+    cwd = client.hub.cwd
+    repo(cwd)
+    linked = tmp_path / "分支 worktree"
+    git(cwd, "-c", "core.quotePath=true", "worktree", "add", "-b", "linked", str(linked))
+    sid = create(client)
+    status, panel = get(client, "git", sid)
+    assert status == 200
+    assert [Path(row["worktree"]) for row in panel["worktrees"]] == [cwd, linked]
+    assert post(client, "git", sid, action="worktree-remove", path=str(linked), confirm=True)[0] == 200
+
+
+def test_git_status_drops_incomplete_rename_without_losing_prior_rows(client, monkeypatch):
+    raw = ("# branch.head main\0? first.txt\0"
+           "2 R. N... 100644 100644 100644 oid oid R100 new file.txt\0truncated")
+    monkeypatch.setattr(workbench, "git", lambda *args, **kwargs: raw)
+    headers, rows = workbench.git_porcelain_status(client.hub.cwd)
+    assert headers == {"branch.head": "main"}
+    assert rows == [("??", "first.txt", None)]
 
 
 @pytest.mark.parametrize("state, expected", [

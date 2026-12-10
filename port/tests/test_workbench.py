@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 
 import json
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF8
 from pathlib import Path
 import subprocess
 import time
@@ -118,6 +119,31 @@ def test_pdf_is_data_only_with_size_and_magic_checks(client):
     assert client.request(f"/api/sessions/{sid}/file-preview?path=report.pdf")[0] == 413
 
 
+@pytest.mark.parametrize("encoding,bom", [("utf-8", BOM_UTF8), ("utf-16-le", BOM_UTF16_LE),
+                                          ("utf-16-be", BOM_UTF16_BE)])
+def test_preview_decodes_bom_marked_text_and_tables(client, encoding, bom):
+    sid = create(client)
+    preview = f"/api/sessions/{sid}/file-preview?path="
+    raw = "你好，工作区\r\n"
+    (client.hub.cwd / "notes.txt").write_bytes(bom + raw.encode(encoding))
+    status, data = client.request(preview + "notes.txt")
+    assert status == 200 and data["text"] == raw
+
+    raw = '名称\t值\r\n"第一行\r\n第二行"\t测试\r\n'
+    (client.hub.cwd / "report.tsv").write_bytes(bom + raw.encode(encoding))
+    expected = [["名称", "值"], ["第一行\r\n第二行", "测试"]]
+    for status, data in (client.request(preview + "report.tsv"), get(client, "csv", sid, path="report.tsv")):
+        assert status == 200 and data["rows"] == expected and not data["cut"]
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xfe\x00", b"a\x00b", "name,value".encode("utf-16-be")])
+def test_preview_still_rejects_malformed_or_unmarked_binary_data(client, raw):
+    sid = create(client)
+    (client.hub.cwd / "invalid.csv").write_bytes(raw)
+    assert client.request(f"/api/sessions/{sid}/file-preview?path=invalid.csv")[0] == 415
+    assert get(client, "csv", sid, path="invalid.csv")[0] == 400
+
+
 def test_export_and_project_promotion_preserve_old_context(client, tmp_path):
     sid = create(client, True)
     c = client.hub.controller(sid)
@@ -156,6 +182,32 @@ def test_empty_and_trashed_sessions_keep_workspace_ownership(client):
     assert post(client, "purge", id=sid, confirm=sid)[0] == 200
     assert post(client, "cleanup", id=cwd.name, confirm=cwd.name)[0] == 200
     assert not cwd.exists()
+
+
+def test_workspace_inventory_and_management_skip_directory_links(client):
+    def link(alias, target):
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
+                           check=True, capture_output=True)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
+
+    workspaces, trash = auth.home() / "workspaces", auth.home() / "trash"
+    workspace, trashed = workspaces / "saved", trash / "saved"
+    workspace.mkdir(parents=True)
+    trashed.mkdir(parents=True)
+    (workspace / "note.txt").write_bytes(b"hello")
+    (trashed / "session.json").write_text("{}", encoding="utf-8")
+    link(workspaces / "linked", workspace)
+    link(workspace / "nested-link", trashed)
+    link(trash / "linked", trashed)
+
+    assert [(r["id"], r["files"], r["bytes"]) for r in get(client, "workspaces")[1]["items"]] == [("saved", 1, 5)]
+    assert [r["id"] for r in get(client, "trash")[1]["items"]] == ["saved"]
+    assert post(client, "cleanup", id="linked", confirm="linked")[0] == 404
+    assert post(client, "restore", id="linked")[0] == 404
+    assert post(client, "purge", id="linked", confirm="linked")[0] == 404
+    assert (workspace / "note.txt").is_file() and (trashed / "session.json").is_file()
 
 
 def test_mcp_quotes_advanced_settings_and_skill_management(client):

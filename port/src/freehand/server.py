@@ -43,6 +43,7 @@ from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import plan_signs
+from freehand.workbench import TEXT_PREVIEW_MAX
 
 WEB = Path(__file__).resolve().parent / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -98,7 +99,6 @@ EDITOR_FILES = {".txt", ".md", ".markdown", ".json", ".jsonl", ".log", ".csv", "
                 ".py", ".pyi", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".swift", ".kt",
                 ".sh", ".bash", ".zsh", ".sql", ".r", ".vue", ".svelte"} | HTML_FILES
 DOWNLOAD_MAX = 100_000_000
-TEXT_PREVIEW_MAX = 2_000_000
 
 
 def linked_file(c: Controller, raw: str) -> Path:
@@ -177,17 +177,15 @@ def file_preview(path: Path) -> dict[str, Any]:
             data = f.read(limit + 1)
         if len(data) > limit:
             raise ApiError(413, "This file grew beyond the preview limit. Download it instead.", file=info)
-        text = data.decode("utf-8-sig")
-        if any(ord(c) < 32 and c not in "\n\r\t\f" for c in text):
-            raise ValueError
-    except (UnicodeError, ValueError):
-        raise ApiError(415, "This is a binary file or not UTF-8 text. "
+        text = workbench.decode_preview_text(data)
+    except ValueError:
+        raise ApiError(415, "Preview supports UTF-8 and UTF-16 text with a byte order mark. "
                        "Download it or open it with an app instead.", file=info) from None
     except OSError:
         raise ApiError(404, "This file could not be found or read.") from None
     if path.suffix.lower() in (".csv", ".tsv"):
         try:
-            reader = csv.reader(io.StringIO(text), delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
+            reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
             rows = []
             for row in reader:
                 rows.append(row[:100])

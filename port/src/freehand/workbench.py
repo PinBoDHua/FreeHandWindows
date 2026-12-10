@@ -11,14 +11,17 @@ import subprocess
 import sys
 import threading
 import time
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from pathlib import Path
-from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
 from freehand.runtime import auth, host
 from freehand.terminals import Terminal
+
+TEXT_PREVIEW_MAX = 2_000_000
 
 
 class WorkbenchError(ValueError):
@@ -41,6 +44,15 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+def decode_preview_text(data: bytes) -> str:
+    # Require a BOM for UTF-16 to distinguish Windows text exports from binary data.
+    encoding = "utf-16" if data.startswith((BOM_UTF16_LE, BOM_UTF16_BE)) else "utf-8-sig"
+    text = data.decode(encoding)
+    if re.search(r"[\x00-\x08\x0b\x0e-\x1f]", text):
+        raise ValueError("Unexpected control character in text.")
+    return text
+
+
 def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
     require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
     root = root.resolve()
@@ -50,31 +62,62 @@ def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
     return path
 
 
+def reparse_point(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def ordinary_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+        return S_ISDIR(info.st_mode) and not reparse_point(info)
+    except OSError:
+        return False
+
+
+def managed_directory(root: Path, name: Any) -> Path:
+    require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name) and not name.endswith("."),
+            "Select a valid entry.")
+    path = root / name
+    # Check the entry itself before passing it to a filesystem operation.
+    require(ordinary_directory(root) and ordinary_directory(path), "That entry is unavailable.", 404)
+    return path
+
+
 def inventory(root: Path) -> tuple[int, int, bool]:
     size = count = 0
-    for folder, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if not (Path(folder) / d).is_symlink()]
-        for name in files:
-            path = Path(folder) / name
-            if path.is_symlink():
-                continue
-            try:
-                size += path.stat().st_size
-                count += 1
-            except OSError:
-                pass
-            if count >= 200_000:
-                return size, count, True
+    pending = [root]
+    while pending:
+        folder = pending.pop()
+        if not ordinary_directory(folder):
+            continue
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if reparse_point(info):
+                        continue
+                    if S_ISDIR(info.st_mode):
+                        pending.append(Path(entry.path))
+                    elif S_ISREG(info.st_mode):
+                        size += info.st_size
+                        count += 1
+                        if count >= 200_000:
+                            return size, count, True
+        except OSError:
+            continue
     return size, count, False
 
 
 def all_records(trash: bool = False) -> list[dict]:
     root = auth.home() / ("trash" if trash else "sessions")
     return [{**session.info(p), "id": p.name, "trash": trash} for p in root.glob("*")
-            if p.is_dir() and not p.is_symlink() and (p / "session.json").is_file()]
+            if ordinary_directory(p) and (p / "session.json").is_file()]
 
 
-def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
+def run(cwd: Path, args: list[str], timeout: int = 20, *, output_limit: int = 1_000_000) -> str:
     try:
         result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=timeout,
@@ -86,14 +129,23 @@ def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
     except OSError:
         raise WorkbenchError(f"Could not start {args[0]}. Is it installed?", 409) from None
     require(result.returncode == 0, (result.stderr or result.stdout or "The operation failed.")[-4000:], 409)
-    return result.stdout[:1_000_000]
+    return result.stdout[:output_limit]
 
 
 GIT = [*session.GIT, "-c", "credential.interactive=false"]
 
 
-def git(cwd: Path, *args: str, timeout: int = 20) -> str:
-    return run(cwd, [*GIT, *args], timeout)
+def git(cwd: Path, *args: str, timeout: int = 20, output_limit: int = 1_000_000) -> str:
+    return run(cwd, [*GIT, *args], timeout, output_limit=output_limit)
+
+
+def git_worktrees(cwd: Path, *, timeout: int = 20) -> list[dict[str, str]]:
+    listing = git(cwd, "worktree", "list", "--porcelain", "-z", timeout=timeout)
+    # A capped result must not be used to authorize access or identify the main worktree.
+    require(listing.endswith("\0\0"), "The Git worktree listing is incomplete.", 409)
+    entries = [dict(field.partition(" ")[::2] for field in block.split("\0"))
+               for block in listing[:-2].split("\0\0")]
+    return [entry for entry in entries if entry.get("worktree")]
 
 
 def in_related_worktree(cwd: Path, path: Path) -> bool:
@@ -105,16 +157,10 @@ def in_related_worktree(cwd: Path, path: Path) -> bool:
         return (folder / lines[0]).resolve(), (folder / lines[1]).resolve()
 
     try:
-        listing = git(cwd, "worktree", "list", "--porcelain", "-z", timeout=2)
-        # NUL framing preserves spaces, quotes and Unicode; truncated output must not grant access.
-        if not listing.endswith("\0\0"):
-            return False
-        for block in listing.split("\0\0"):
-            fields = dict(field.split(" ", 1) if " " in field else (field, "") for field in block.split("\0"))
-            raw = fields.get("worktree")
-            if not raw or "bare" in fields or "prunable" in fields:
+        for fields in git_worktrees(cwd, timeout=2):
+            if "bare" in fields or "prunable" in fields:
                 continue
-            root = Path(raw).resolve()
+            root = Path(fields["worktree"]).resolve()
             if root not in path.parents:
                 continue
             source = identity(cwd)
@@ -131,30 +177,54 @@ def git_root(cwd: Path) -> Path:
     return Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
 
 
+def git_porcelain_status(root: Path) -> tuple[dict[str, str], list[tuple[str, str, str | None]]]:
+    # v2 includes object IDs and modes in every tracked row, so budget for more than the path text.
+    raw = git(root, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z",
+              "--untracked-files=normal", output_limit=8_000_000)
+    headers, rows = {}, []
+    # Keep only complete NUL-delimited records since run() caps large results.
+    fields = iter(raw.split("\0")[:-1])
+    for record in fields:
+        kind, _, value = record.partition(" ")
+        if kind == "#":
+            key, _, text = value.partition(" ")
+            headers[key] = text
+        elif kind == "?":
+            rows.append(("??", value, None))
+        elif kind in ("1", "2", "u"):
+            parts = value.split(" ", {"1": 7, "2": 8, "u": 9}[kind])
+            old = next(fields, None) if kind == "2" else None
+            if kind != "2" or old is not None:
+                rows.append((parts[0].replace(".", " "), parts[-1], old))
+    return headers, rows
+
+
+def status_tracking(root: Path, headers: dict[str, str]) -> tuple[str, str, int, int]:
+    branch = headers.get("branch.head", "")
+    if branch == "(detached)":  # also a valid branch name
+        branch = git(root, "branch", "--show-current").strip()
+    upstream = headers.get("branch.upstream", "")
+    counts = headers.get("branch.ab", "").split()
+    if counts:
+        return branch, upstream, int(counts[0][1:]), int(counts[1][1:])
+    if upstream:  # the upstream may be gone, or HEAD may have no commits to compare yet
+        try:
+            upstream = git(root, "rev-parse", "--abbrev-ref", "@{upstream}").strip()
+        except WorkbenchError:
+            upstream = ""
+    return branch, upstream, 0, 0
+
+
 def git_status(cwd: Path) -> dict:
     root = git_root(cwd)
-    fields = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal").split("\0")
-    rows = []
-    while fields:
-        row = fields.pop(0)
-        if not row:
-            continue
-        old = fields.pop(0) if row[0] in "RC" or row[1] in "RC" else None
-        rows.append({"index": row[0], "worktree": row[1], "path": row[3:], "from": old})
-    branch = git(root, "branch", "--show-current").strip()
+    headers, changes = git_porcelain_status(root)
+    rows = [{"index": xy[0], "worktree": xy[1], "path": path, "from": old} for xy, path, old in changes]
+    branch, upstream, ahead, behind = status_tracking(root, headers)
     branches = git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
-    worktrees = []
-    for block in git(root, "worktree", "list", "--porcelain").strip().split("\n\n"):
-        entry = dict(line.partition(" ")[::2] for line in block.splitlines())
-        if entry.get("worktree"):
-            worktrees.append(entry)
-    log = git(root, "log", "-30", "--format=%h%x09%an%x09%ar%x09%s") if branches else ""
-    upstream, ahead, behind = "", 0, 0
-    try:
-        upstream = git(root, "rev-parse", "--abbrev-ref", "@{upstream}").strip()
-        ahead, behind = map(int, git(root, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
-    except WorkbenchError:
-        pass
+    worktrees = git_worktrees(root)
+    log = ""
+    if headers.get("branch.oid") != "(initial)":
+        log = git(root, "log", "-30", "--format=%h%x09%an%x09%ar%x09%s")
     return {"root": str(root), "branch": branch, "branches": branches, "files": rows, "log": log,
             "upstream": upstream, "ahead": ahead, "behind": behind, "worktrees": worktrees,
             "remotes": git(root, "remote").splitlines(), "stashes": git(root, "stash", "list").splitlines()}
@@ -337,8 +407,9 @@ class Workbench:
         if action == "workspaces":
             records = all_records() + all_records(True)
             rows = []
-            for path in sorted((auth.home() / "workspaces").glob("*")):
-                if not path.is_dir() or path.is_symlink():
+            root = auth.home() / "workspaces"
+            for path in sorted(root.iterdir()) if ordinary_directory(root) else ():
+                if not ordinary_directory(path):
                     continue
                 size, count, cut = inventory(path)
                 owners = [{"id": s["id"], "title": s.get("title"), "trash": s["trash"]} for s in records
@@ -426,7 +497,7 @@ class Workbench:
                 try:
                     info = entry.stat()  # reuse the directory entry's metadata when the filesystem provides it
                     # DirEntry.stat can describe the junction itself on Windows; the panel shows its target.
-                    if getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                    if reparse_point(info):
                         info = path.stat()
                     rows.append({"name": entry.name, "path": path.as_posix(), "directory": S_ISDIR(info.st_mode),
                                  "bytes": info.st_size, "modified": info.st_mtime, "symlink": entry.is_symlink()})
@@ -464,14 +535,17 @@ class Workbench:
                               if t is not None and t.owner == c.dir.name]}
         if action == "csv":
             path = inside(cwd, data.get("path", ""))
-            require(path.is_file() and path.stat().st_size <= 2_000_000, "CSV preview is limited to 2 MB.")
+            require(path.is_file() and path.stat().st_size <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")
+            with path.open("rb") as stream:
+                raw = stream.read(TEXT_PREVIEW_MAX + 1)
+            require(len(raw) <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")
             try:
-                text = path.read_text(encoding="utf-8-sig")
-            except UnicodeError:
-                raise WorkbenchError("CSV must be UTF-8 encoded.") from None
+                text = decode_preview_text(raw)
+            except ValueError:
+                raise WorkbenchError("CSV must be UTF-8 or UTF-16 with a byte order mark.") from None
             delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
             rows = []
-            for row in csv.reader(io.StringIO(text), delimiter=delimiter):
+            for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
                 rows.append(row[:100])
                 if len(rows) > 1000:
                     break
@@ -505,17 +579,14 @@ class Workbench:
             return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
         if action == "restore":
             name = data.get("id")
-            require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")
-            source = inside(auth.home() / "trash", name)
-            require(source.is_dir() and (source / "session.json").is_file(), "Not a session.")
+            source = managed_directory(auth.home() / "trash", name)
+            require((source / "session.json").is_file(), "Not a session.")
             target = session.sessions_dir() / name
             require(not target.exists(), "A session already has this name; nothing was overwritten.", 409)
             shutil.move(str(source), str(target))
             return {"id": name}
         if action == "cleanup":
-            root = auth.home() / "workspaces"
-            path = inside(root, data.get("id", ""))
-            require(path.parent == root.resolve() and path.is_dir(), "Select a workspace.")
+            path = managed_directory(auth.home() / "workspaces", data.get("id"))
             require(data.get("confirm") == path.name, "Type the workspace ID to confirm removal.")
             refs = [s for s in all_records() + all_records(True)
                     if Path(s.get("cwd") or "/").resolve() == path.resolve()]
@@ -527,9 +598,8 @@ class Workbench:
             return {"ok": True}
         if action == "purge":
             name = data.get("id")
-            require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")
+            path = managed_directory(auth.home() / "trash", name)
             require(data.get("confirm") == name, "Type the session ID to permanently delete it.")
-            path = inside(auth.home() / "trash", name)
             require((path / "session.json").is_file(), "Not a session.")
             shutil.rmtree(path)
             return {"ok": True}
@@ -760,7 +830,7 @@ class Workbench:
                 raw = data.get("path")
                 require(isinstance(raw, str), "Select a worktree.")
                 target = Path(raw).resolve()
-                worktrees = git_status(root)["worktrees"]
+                worktrees = git_worktrees(root)
                 require(any(Path(w["worktree"]).resolve() == target for w in worktrees), "Unknown worktree.")
                 require(target != root, "Cannot remove the current worktree.")
                 require(data.get("confirm") is True, "Confirm removing the clean worktree.")
