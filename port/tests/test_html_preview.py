@@ -109,6 +109,19 @@ def test_asset_links_respect_visible_paths_after_resolution(document):
     assert fetch(base + 'hidden-alias/style.css')[0] == 404
 
 
+def test_preview_media_supports_partial_reads_under_the_same_sandbox(document, monkeypatch):
+    _, folder, data = document
+    url = data['preview_url'].rsplit('/', 1)[0] + '/clip.mp4'
+    (folder / 'clip.mp4').write_bytes(b'0123456789')
+    status, headers, body = fetch(url, headers={'Range': 'bytes=4-7'})
+    assert status == 206 and body == b'4567' and headers['Content-Type'] == 'video/mp4'
+    assert headers['Content-Range'] == 'bytes 4-7/10' and headers['Access-Control-Allow-Origin'] == '*'
+    assert 'sandbox allow-scripts' in headers['Content-Security-Policy']
+    assert fetch(url, headers={'Range': 'bytes=20-'})[0] == 416
+    monkeypatch.setattr(html_preview, 'ASSET_MAX', 5)
+    assert fetch(url, headers={'Range': 'bytes=4-7'})[0] == 413
+
+
 def test_native_browser_and_editor_actions_are_explicit_and_type_checked(client, document, launches, monkeypatch):
     sid, folder, data = document
     at = f'/api/sessions/{sid}/file-action'

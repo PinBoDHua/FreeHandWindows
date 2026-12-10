@@ -36,10 +36,11 @@ from collections import Counter
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
+from freehand.file_response import open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import plan_signs
@@ -99,6 +100,7 @@ EDITOR_FILES = {".txt", ".md", ".markdown", ".json", ".jsonl", ".log", ".csv", "
                 ".py", ".pyi", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".swift", ".kt",
                 ".sh", ".bash", ".zsh", ".sql", ".r", ".vue", ".svelte"} | HTML_FILES
 DOWNLOAD_MAX = 100_000_000
+PDF_MAX = 30_000_000
 
 
 def linked_file(c: Controller, raw: str) -> Path:
@@ -124,6 +126,8 @@ def linked_file(c: Controller, raw: str) -> Path:
         raise ApiError(400, "That is not a local file path.")
     raw = urllib.parse.unquote(raw)
     if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
+        raise ApiError(400, "That is not a local file path.")
+    if os.name == "nt" and ":" in re.sub(r"^[a-zA-Z]:(?=[/\\])", "", raw):
         raise ApiError(400, "That is not a local file path.")
     workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
     roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
@@ -151,6 +155,13 @@ def linked_file_info(path: Path) -> dict[str, Any]:
             "reveal_label": "Show in Finder" if sys.platform == "darwin" else "Show in folder"}
 
 
+def check_pdf(stream: BinaryIO, size: int, **extra: Any) -> None:
+    if size > PDF_MAX:
+        raise ApiError(413, "PDF preview is limited to 30 MB. Use Download or Open in app.", **extra)
+    if stream.read(5) != b"%PDF-":
+        raise ApiError(415, "This file does not look like a PDF.", **extra)
+
+
 def file_preview(path: Path) -> dict[str, Any]:
     """Only data; executable documents are served separately by HTMLPreviews."""
     info = linked_file_info(path)
@@ -159,12 +170,12 @@ def file_preview(path: Path) -> dict[str, Any]:
         raise ApiError(415, "This document type has no inline preview. "
                        "Download it or open it with an app instead.", file=info)
     if path.suffix.lower() == ".pdf":
-        if path.stat().st_size > 30_000_000:
-            raise ApiError(413, "PDF preview is limited to 30 MB. Use Download or Open in app.", file=info)
-        with path.open("rb") as stream:
-            if not stream.read(5).startswith(b"%PDF-"):
-                raise ApiError(415, "This file does not look like a PDF.", file=info)
-        return {**info, "kind": "pdf", "size": path.stat().st_size}
+        try:
+            with open_regular_file(path) as (stream, size):
+                check_pdf(stream, size, file=info)
+        except (OSError, RuntimeError):
+            raise ApiError(404, "This file could not be found or read.") from None
+        return {**info, "kind": "pdf", "size": size}
     limit = IMAGE_MAX if image else TEXT_PREVIEW_MAX
     try:
         size = path.stat().st_size
@@ -875,10 +886,11 @@ class Handler(BaseHTTPRequestHandler):
             with contextlib.suppress(OSError, ValueError):
                 self.connection.settimeout(previous)
 
-    def reply(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
+    def reply_headers(self, status: int, length: int, content_type: str,
+                      headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -887,7 +899,34 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
+
+    def reply(self, status: int, body: bytes, content_type: str, headers: dict[str, str] | None = None) -> None:
+        self.reply_headers(status, len(body), content_type, headers)
         self.wfile.write(body)
+
+    def reply_file(self, path: Path, *, pdf: bool = False) -> None:
+        if pdf:
+            if path.suffix.lower() != ".pdf":
+                raise ApiError(415, "Not a PDF.")
+            kind = "application/pdf"
+            headers = {"Content-Disposition": "inline", "Content-Security-Policy": "sandbox; frame-ancestors 'self'"}
+        else:
+            kind = "application/octet-stream"
+            headers = {
+                "Content-Disposition": "attachment; filename=download; filename*=UTF-8''"
+                                       + urllib.parse.quote(path.name, safe=""),
+                "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+            }
+        try:
+            with open_regular_file(path) as (stream, size):
+                if pdf:
+                    check_pdf(stream, size)
+                elif size > DOWNLOAD_MAX:
+                    raise ApiError(413, "This file is too large to download here. Use Show in folder instead.")
+                send_file(self, stream, size, lambda status, length, ranges:
+                          self.reply_headers(status, length, kind, {**headers, **ranges}))
+        except (OSError, RuntimeError):
+            raise ApiError(404, "This file could not be found or read.") from None
 
     def json(self, payload: Any, status: int = 200) -> None:
         self.reply(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -978,16 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 3 and parts[:2] == ["api", "workbench"]:
             self.json(hub.workbench.get(parts[2], query))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "pdf":
-            file = linked_file(hub.controller(parts[2]), query.get("path", ""))
-            info = file_preview(file)
-            if info["kind"] != "pdf":
-                raise ApiError(415, "Not a PDF.")
-            with file.open("rb") as stream:
-                body = stream.read(30_000_001)
-            if len(body) > 30_000_000:
-                raise ApiError(413, "PDF is too large.")
-            self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
-                       "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
+            self.reply_file(linked_file(hub.controller(parts[2]), query.get("path", "")), pdf=True)
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
                        "busy": hub.has_active_work(), "pid": os.getpid()})
@@ -1066,21 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
                     info["preview_url"] = hub.html_previews.url(path)
                 self.json(info)
             else:
-                try:
-                    with path.open("rb") as f:
-                        if path.stat().st_size > DOWNLOAD_MAX:
-                            raise ApiError(413, "This file is too large to download here. Use Show in folder instead.")
-                        body = f.read(DOWNLOAD_MAX + 1)
-                    if len(body) > DOWNLOAD_MAX:
-                        raise ApiError(413, "This file is too large to download here. Use Show in folder instead.")
-                except OSError:
-                    raise ApiError(404, "This file could not be found or read.") from None
-                # Never serve model-written HTML/SVG as our page's origin, even when opened outside the UI.
-                self.reply(200, body, "application/octet-stream", {
-                    "Content-Disposition": "attachment; filename=download; filename*=UTF-8''"
-                                           + urllib.parse.quote(path.name, safe=""),
-                    "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
-                })
+                self.reply_file(path)
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "changes":
             c = hub.controller(parts[2])
             sha = re.compile(r"[0-9a-f]{7,64}")

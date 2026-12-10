@@ -22,6 +22,7 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Compact file tabs and a breadcrumb leave the panel to the document; the full path stays in its tooltip/menu.
   PDFs fit the panel width with the native toolbar and thumbnails hidden. **… → Show PDF controls** brings back
   the browser's page/zoom/print controls. The folder icon returns to the file browser.
+- PDF previews and media in HTML previews support byte-range requests, so the browser can fetch the part it needs.
 - Text/code use escaped source; Markdown can switch between
   **Source** and **Rendered**; PNG, JPEG, GIF and WebP use the existing image endpoint. HTML and SVG never run.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads

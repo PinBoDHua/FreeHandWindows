@@ -5,14 +5,18 @@ import os
 
 from pathlib import Path
 from html import escape
+from io import BytesIO
 import subprocess
 import threading
 from types import SimpleNamespace
+from email.message import Message
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import pytest
 
-from freehand import server, session
+from freehand import file_response, server, session
 from repl_driver import wait_until
 from test_server import Client
 from test_web_math import markdown
@@ -239,6 +243,91 @@ def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches)
             assert client.request(f"/api/sessions/{sid}/{route}?path={query}")[0] in (400, 404)
         assert client.request(f"/api/sessions/{sid}/file-action", {"path": path, "action": "open"})[0] in (400, 404)
     assert not launches
+
+
+@pytest.mark.parametrize("route,limit", [("pdf", "PDF_MAX"), ("download", "DOWNLOAD_MAX")])
+def test_file_response_serves_exact_ranges_within_the_original_size_limit(client, monkeypatch, route, limit):
+    sid = client.request("/api/sessions", {})[1]["id"]
+    data = b"%PDF-1.4\n" + bytes(range(256)) * 3000
+    name = "测试报告.pdf"
+    path = client.hub.cwd / name
+    path.write_bytes(data)
+    url = f"{client.base}/api/sessions/{sid}/{route}?path={quote(name)}"
+
+    def get(value, **headers):
+        req = Request(url, headers={"Authorization": f"Bearer {client.hub.token}", "Range": value, **headers})
+        try:
+            response = urlopen(req, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, response.headers, response.read()
+
+    start, end = 3, file_response.CHUNK_SIZE + 15
+    status, headers, body = get(f"bytes={start}-{end}")
+    assert status == 206 and body == data[start:end + 1]
+    assert headers["Accept-Ranges"] == "bytes" and headers["Content-Range"] == f"bytes {start}-{end}/{len(data)}"
+    assert int(headers["Content-Length"]) == len(body)
+    assert headers["Cache-Control"] == "no-store" and "sandbox" in headers["Content-Security-Policy"]
+    assert headers["Content-Disposition"].startswith("inline" if route == "pdf" else "attachment")
+    assert get("bytes=-7")[2] == data[-7:]
+    assert get(f"bytes={len(data) - 7}-")[2] == data[-7:]
+    status, headers, body = get(f"bytes={len(data)}-")
+    assert status == 416 and headers["Content-Range"] == f"bytes */{len(data)}" and not body
+    status, headers, body = get("bytes=0-2", **{"If-Range": '"outdated"'})
+    assert status == 200 and headers["Content-Range"] is None and body == data
+    monkeypatch.setattr(server, limit, len(data) - 1)
+    assert get("bytes=0-1")[0] == 413
+    if route == "pdf":
+        path.write_bytes(b"not a pdf")
+        assert get("bytes=7-8")[0] == 415
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("items=1-3", (200, 0, 10)), ("bytes=1-2, 4-5", (200, 0, 10)), ("bytes=-", (200, 0, 10)),
+    ("bytes=-0", (416, 0, 0)), ("bytes=1-0", (416, 0, 0)), ("bytes=9-100", (206, 9, 1)),
+    ("bytes=1-" + "9" * 5000, (206, 1, 9)), ("bytes=" + "9" * 5000 + "-", (416, 0, 0)),
+    ("bytes=-" + "9" * 5000, (206, 0, 10)),
+])
+def test_only_supported_single_ranges_are_applied(value, expected):
+    assert file_response._range(value, 10)[:3] == expected
+
+
+@pytest.mark.parametrize("size,written,closed", [(5, b"01234", False), (12, b"0123456789", True)])
+def test_file_stream_stops_at_the_declared_end_or_closes_on_early_eof(monkeypatch, size, written, closed):
+    def write(chunk):
+        assert len(chunk) <= 3
+        received.extend(chunk)
+
+    monkeypatch.setattr(file_response, "CHUNK_SIZE", 3)
+    received = bytearray()
+    handler = SimpleNamespace(headers=Message(), wfile=SimpleNamespace(write=write), close_connection=False)
+    sent = []
+    file_response.send_file(handler, BytesIO(b"0123456789"), size, lambda *args: sent.append(args))
+    assert sent == [(200, size, {"Accept-Ranges": "bytes"})]
+    assert received == written and handler.close_connection == closed
+
+
+def test_file_open_checks_the_resolved_path_of_the_open_file(tmp_path):
+    root, alias = tmp_path / "data", tmp_path / "alias"
+    root.mkdir()
+    (root / "readme.txt").write_bytes(b"workbench fixture")
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(root)], check=True, capture_output=True)
+    else:
+        alias.symlink_to(root, target_is_directory=True)
+    with pytest.raises(OSError, match="file changed"), file_response.open_regular_file(alias / "readme.txt"):
+        pytest.fail("the unresolved path should be rejected")
+    with file_response.open_regular_file((alias / "readme.txt").resolve()) as (stream, size):
+        assert stream.read() == b"workbench fixture" and size == 17
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows alternate data streams")
+def test_file_endpoints_require_a_regular_windows_filename(client):
+    sid = client.request("/api/sessions", {})[1]["id"]
+    (client.hub.cwd / "note.txt").touch()
+    raw = str(client.hub.cwd / "note.txt") + ":metadata"
+    assert client.request(f"/api/sessions/{sid}/download?path={quote(raw, safe='')}")[0] == 400
 
 
 def test_reveal_on_windows_accepts_explorers_exit_code(client, monkeypatch):

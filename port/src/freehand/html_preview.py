@@ -9,6 +9,8 @@ import secrets
 import threading
 from urllib.parse import quote, unquote, urlsplit
 
+from freehand.file_response import open_regular_file, send_file
+
 
 HTML_FILES = {".html", ".htm"}
 TYPES = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
@@ -64,10 +66,11 @@ class PreviewHandler(BaseHTTPRequestHandler):
     def log_message(self, *args: object) -> None:
         pass
 
-    def respond(self, status: int, body: bytes, kind: str = "text/plain; charset=utf-8", grant: str = "") -> None:
+    def response_headers(self, status: int, length: int, kind: str, grant: str = "",
+                         headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -78,7 +81,12 @@ class PreviewHandler(BaseHTTPRequestHandler):
                          f"script-src 'unsafe-inline' {source}; style-src 'unsafe-inline' {source}; "
                          f"img-src data: blob: {source}; font-src data: {source}; media-src {source}; "
                          f"connect-src {source}; base-uri 'none'; form-action 'none'; object-src 'none'")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
+
+    def respond(self, status: int, body: bytes, kind: str = "text/plain; charset=utf-8") -> None:
+        self.response_headers(status, len(body), kind)
         self.wfile.write(body)
 
     def do_GET(self) -> None:
@@ -98,19 +106,17 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 self.respond(404, b"Preview file not found.")
                 return
             path = root.joinpath(*relative).resolve()
+            kind = TYPES.get(path.suffix.lower())
             if (root not in path.parents or any(p.startswith(".") for p in path.relative_to(root).parts)
-                    or path.suffix.lower() not in TYPES or not path.is_file()):
+                    or kind is None):
                 self.respond(404, b"Preview file not found.")
                 return
-            with path.open("rb") as stream:
-                if path.stat().st_size > ASSET_MAX:
+            with open_regular_file(path) as (stream, size):
+                if size > ASSET_MAX:
                     self.respond(413, b"This preview asset is too large.")
                     return
-                body = stream.read(ASSET_MAX + 1)
-            if len(body) > ASSET_MAX:
-                self.respond(413, b"This preview asset is too large.")
-                return
-            self.respond(200, body, TYPES[path.suffix.lower()], grant)
+                send_file(self, stream, size, lambda status, length, headers:
+                          self.response_headers(status, length, kind, grant, headers))
         except (OSError, ValueError, RuntimeError):
             self.respond(404, b"Preview file not found.")
 

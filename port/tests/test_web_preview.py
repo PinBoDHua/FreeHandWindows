@@ -136,6 +136,16 @@ def test_tabs_keep_pdf_mounted_scroll_refresh_and_keyboard(preview, launches):
     assert not launches and not page.exceptions
 
 
+def test_browser_can_request_a_pdf_fragment_with_the_preview_ticket(preview):
+    page, _, _ = preview
+    open_pdf(page)
+    data = page.eval("(async () => {"
+                     "const {src} = document.querySelector('.preview-pdf');"
+                     "const res = await fetch(src, { headers: { Range: 'bytes=0-7' } });"
+                     "return [res.status, res.headers.get('Content-Range'), await res.text()]; })()")
+    assert data == [206, f'bytes 0-7/{len(sample_pdf())}', '%PDF-1.4']
+
+
 def test_unsupported_document_stays_inline_and_file_browser_has_context_menu(preview, launches):
     page, sid, cwd = preview
     page.eval("log.querySelector('[data-file=\"budget.xlsx\"]').click()")
