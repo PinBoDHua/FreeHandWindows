@@ -100,6 +100,38 @@ def test_a_server_that_does_not_start_or_dies_says_why(tmp_path, capsys):
     assert "dies: the server stopped" in err and "missing API key" in err
 
 
+def test_a_dying_server_does_not_put_credentials_from_stderr_into_the_error(tmp_path, capsys):
+    script = tmp_path / "leaky.py"
+    script.write_text(
+        "import sys\n"
+        "print('Authorization: Bearer ghp_' + 'a' * 36, file=sys.stderr)\n"
+        "print('GITHUB_TOKEN=ghp_' + 'b' * 36, file=sys.stderr)\n"
+        "print('see https://user:s3cret@example.test/report?access_token=tok123', file=sys.stderr)\n"
+        "print('missing API key', file=sys.stderr)\n"
+        "sys.exit(4)\n")
+    assert cli.main(["mcp", "add", "leaky", "--", sys.executable, str(script)]) == 0
+    assert cli.main(["mcp", "tools", "leaky"]) == 1
+    err = capsys.readouterr().err
+    assert "leaky: the server stopped (exit status 4)" in err
+    assert "missing API key" in err                        # ordinary diagnostics stay useful
+    for secret in ("ghp_aaaa", "ghp_bbbb", "s3cret", "tok123"):
+        assert secret not in err
+    assert "Authorization: " in err and "\u2026" in err
+
+
+@pytest.mark.parametrize(("text", "hidden"), [
+    ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+    ("api_key = sk-proj-12345678901234567890", "12345678901234567890"),
+    ("GITHUB_TOKEN=ghp_" + "Q" * 36, "Q" * 20),
+    ("open https://user:pass@host.test/x", "pass"),
+    ("GET /x?access_token=t0k3n", "t0k3n"),
+    ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop", "eyJhbGci"),
+    ("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----", "AAAA"),
+])
+def test_redaction_covers_the_usual_credential_shapes(text, hidden):
+    assert hidden not in mcp.redact_diagnostics(text)
+
+
 def test_tools_are_listed_and_called_over_http_with_json_and_event_stream_answers(capsys, monkeypatch):
     seen: list[dict] = []
 

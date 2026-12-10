@@ -69,6 +69,31 @@ def describe(spec: dict[str, Any]) -> str:
 
 
 # ---- transports --------------------------------------------------------------------------------------------------- #
+_REDACTIONS = [
+    # Private keys in full, before their header line is matched by the header rule.
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+     "[private key redacted]"),
+    (re.compile(r"(?i)\b((?:proxy-)?authorization)\s*:\s*[^\r\n]+"), r"\1: …"),
+    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
+    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|"
+                r"passwd|token)\b(\s*[=:]\s*)([^\s'\";,]+)"), r"\1\2…"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|"
+                r"sk-(?:proj-|live-)?[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})"), "…"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "…"),
+    (re.compile(r"(://)[^/\s@]+@"), r"\1…@"),
+    (re.compile(r"(?i)([?&](?:access_token|refresh_token|token|api[_-]?key|key|secret|password|code)=)[^&\s]+"),
+     r"\1…"),
+]
+
+
+def redact_diagnostics(text: str) -> str:
+    """A server's stderr can hold credentials (many do print authorization headers on failure), and this text is
+    shown to the person and to a model running `freehand mcp call`; redact the usual shapes before it is shown."""
+    for pattern, replacement in _REDACTIONS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 class Stdio:
     """A server started as a process: one JSON message per line, in and out."""
 
@@ -114,7 +139,7 @@ class Stdio:
             self.errors.append(raw.decode("utf-8", "replace").rstrip())
 
     def said(self) -> str:
-        tail = "\n".join(self.errors).strip()
+        tail = redact_diagnostics("\n".join(self.errors).strip())
         return f"; it said:\n{tail[-2000:]}" if tail else ""
 
     def send(self, message: dict[str, Any]) -> None:
