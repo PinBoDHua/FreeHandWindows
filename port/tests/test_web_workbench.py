@@ -265,8 +265,6 @@ def test_line_terminal_keeps_each_unsent_command_when_switching_tabs(client, chr
 
 def test_terminal_input_order_and_quiet_polling_in_the_browser(client, chrome_page):
     start(chrome_page, client, create(client))
-    chrome_page.eval("freehandWorkbench.open('terminal')")
-    chrome_page.wait_for("Boolean(document.querySelector('.term-tab'))")
     chrome_page.eval("""(() => {
       const realApi = api, schedule = setTimeout, now = Date.now;
       window.terminalPolls = 0; window.inputsSent = 0; window.terminalHidden = false; window.terminalOffset = 0;
@@ -276,14 +274,25 @@ def test_terminal_input_order_and_quiet_polling_in_the_browser(client, chrome_pa
         if (fn.name === 'poll') window.lastTerminalDelay = delay;
         return schedule(fn, delay, ...args);
       };
-      api = (path, body) => {
-        if (path.startsWith('/api/workbench/terminals?')) window.terminalPolls += 1;
+      api = (path, body, signal) => {
+        if (path.startsWith('/api/workbench/terminals?')) {
+          window.terminalPolls += 1;
+          // A late shell prompt would update lastActivity after the test advances its clock.
+          return realApi(path, body, signal).then(data => {
+            for (const term of data.items) term.output = '';
+            return data;
+          });
+        }
         if (path === '/api/workbench/terminal' && body?.action === 'input') {
           if (++window.inputsSent === 1) return new Promise(resolve => { window.finishInput = resolve; });
           return Promise.resolve({ok:true});
         }
-        return realApi(path, body);
+        return realApi(path, body, signal);
       };
+    })()""")
+    chrome_page.eval("freehandWorkbench.open('terminal')")
+    chrome_page.wait_for("Boolean(document.querySelector('.term-tab'))")
+    chrome_page.eval("""(() => {
       const control = document.querySelector('[aria-label="Send Ctrl-C"]');
       control.click(); control.click();
     })()""")
