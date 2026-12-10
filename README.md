@@ -8,9 +8,19 @@ WSL2。
 [`v0.1.5`](https://github.com/microsoft/FreeHand/tree/v0.1.5)（`50ffa88`），并保留 MIT 许可证。
 Windows 安装包和便携版由本移植项目从该源码构建。
 
-截至 2026-12-10，已同步到官方 `main` 的 `1abb49f`，包括聊天请求格式与会话恢复、仅收到心跳时的流式超时重试，
+截至 2026-12-11，已同步到官方 `main` 的 `1abb49f`，包括聊天请求格式与会话恢复、仅收到心跳时的流式超时重试，
 以及 `freehand -p` 使用会话工作目录运行钩子和展开命令的修复。
 [上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...1abb49f5f7d4bf69e62a0f84397bcd0434687c2e)
+
+## Windows 本地更新 · 2026-12-11
+
+- 在集成终端的 `+` 旁选择 Git Bash、PowerShell 7、Windows PowerShell 或命令提示符。行模式的“打开控制台”使用当前标签
+  的 shell。Git Bash 从现有终端启动时使用当前 PATH，避免 MCP 和 ACP 命令误调用其他 Freehand 安装。
+  [Windows 终端说明](port/docs/windows.md#web-terminal)
+- 从资源管理器把文件夹拖到桌面端左侧“项目”即可打开。原会话的草稿会保留，新项目沿用现有的信任确认流程。
+- 文件面板分批加载，筛选和排序覆盖当前目录的全部文件。活动和用量页面只读取所需的界面状态，避免载入草稿附件。
+  [工作台说明](port/docs/workbench.md#files-and-context-boundaries)
+- 回复中的链接使用本地图标，桌面原生操作仅由 Freehand 主页面发起。[安全说明](port/docs/security.md)
 
 ## Windows 本地更新 · 2026-12-10
 
