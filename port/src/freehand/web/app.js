@@ -342,13 +342,6 @@ window.addEventListener("error", (event) => {
   recordDiag("error", event.error?.stack || event.message);
   notice(`Unexpected interface error: ${event.message || "unknown"}`, { copyDiag: true });
 });
-// A site icon that does not load (offline, blocked, no icon) becomes the local globe, now and in later renders.
-document.addEventListener("error", (event) => {
-  const img = event.target;
-  if (!(img instanceof HTMLImageElement) || !img.classList.contains("web-favicon")) return;
-  faviconFailed.add(img.dataset.host);
-  img.outerHTML = glyph("globe", "i web-icon");
-}, true);
 window.addEventListener("unhandledrejection", (event) => {
   const msg = event.reason?.message || String(event.reason || "unhandled promise rejection");
   recordDiag("rejection", event.reason?.stack || msg);

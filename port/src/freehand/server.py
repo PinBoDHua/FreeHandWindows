@@ -1062,9 +1062,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/":
                 data = themed(data)
             self.reply(200, data, kind, {
-                "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
-                                           # site icons of web links in replies (md.js `webIcon`)
-                                           "https://www.google.com https://*.gstatic.com; "
+                "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; "
                                            "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
                                            "frame-ancestors 'none'"})
             return
