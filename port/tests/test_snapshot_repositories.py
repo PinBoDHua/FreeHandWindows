@@ -177,8 +177,10 @@ def test_removing_a_symlink_to_a_repository_leaves_the_repository_alone(workspac
     (work / "container" / "link").symlink_to(outside, target_is_directory=True)
     finish(snaps, commit)
     before = contents(outside)
+    mode = outside.stat().st_mode
     snaps.undo(require_end=True)
     assert not (work / "link").is_symlink() and not (work / "container").exists()
+    assert outside.stat().st_mode == mode
     assert contents(outside) == before
 
 

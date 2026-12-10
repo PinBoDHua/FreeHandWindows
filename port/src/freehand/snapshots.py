@@ -600,8 +600,12 @@ class Snapshots:
             if target.is_dir() and not target.is_symlink():
                 shutil.rmtree(target, onerror=self._make_writable)    # a read-only file below must not stop an undo
             else:
-                self._make_writable(None, str(target), None)
-                target.unlink()
+                try:
+                    target.unlink()
+                except PermissionError:
+                    if os.name != "nt" or target.is_symlink():
+                        raise
+                    self._make_writable(os.unlink, str(target), None)
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -614,12 +618,12 @@ class Snapshots:
     @staticmethod
     def _make_writable(function: Any, path: str, _error: Any) -> None:
         """rmtree's retry: Windows keeps a read-only file from being removed; clear the bit and try the step again."""
-        try:
-            os.chmod(path, stat.S_IWRITE)
-        except OSError:
-            pass
-        if function is not None:
-            function(path)
+        if os.name == "nt" and not os.path.islink(path):
+            try:
+                os.chmod(path, stat.S_IWRITE)
+            except OSError:
+                pass
+        function(path)
 
     def _clear_dir(self, path: str) -> None:
         import shutil
