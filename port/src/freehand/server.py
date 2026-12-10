@@ -101,6 +101,7 @@ EDITOR_FILES = {".txt", ".md", ".markdown", ".json", ".jsonl", ".log", ".csv", "
                 ".sh", ".bash", ".zsh", ".sql", ".r", ".vue", ".svelte"} | HTML_FILES
 DOWNLOAD_MAX = 100_000_000
 PDF_MAX = 30_000_000
+FILE_LINE_SUFFIX = re.compile(r"(?::[0-9]+(?:[:-][0-9]+)?|#L[0-9]+(?:-L[0-9]+)?)$")
 
 
 def linked_file(c: Controller, raw: str) -> Path:
@@ -111,30 +112,43 @@ def linked_file(c: Controller, raw: str) -> Path:
     """
     if not isinstance(raw, str) or not raw or any(ord(ch) < 32 for ch in raw):
         raise ApiError(400, "That is not a local file path.")
-    if raw.lower().startswith("file:"):
+    from_url = raw.lower().startswith("file:")
+    if from_url:
         try:
             url = urllib.parse.urlsplit(raw)
         except ValueError:
             raise ApiError(400, "That is not a local file path.") from None
         if url.netloc.lower() not in ("", "localhost") or not url.path.startswith("/"):
             raise ApiError(400, "That is not a local file path.")
-        raw = urllib.parse.unquote(url.path)
-        if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", raw):
-            raw = raw[1:]
-        candidates = (raw,)
-    else:
-        # Native filenames can contain a literal %XX. An encoded relative link still works when it names a file.
-        decoded = urllib.parse.unquote(raw)
-        candidates = (raw, decoded) if decoded != raw else (raw,)
+        raw = url.path
+    names = [raw]
+    # A reply can cite file.md:11, file.py:11:3 or file.py#L11-L15. Try the literal filename first.
+    if match := FILE_LINE_SUFFIX.search(raw):
+        target = raw[:match.start()]
+        # An unqualified name with a colon could be a URL scheme or a drive-relative Windows path.
+        if target and (match[0].startswith("#") or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9+-]*", target)):
+            names.append(target)
+    candidates = []
+    for name in names:
+        if not from_url:
+            candidates.append(name)  # Real filenames can contain a literal %XX.
+        candidates.append(urllib.parse.unquote(name))
+    valid = False
     try:
         workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
         roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
-        for name in candidates:
+        for name in dict.fromkeys(candidates):
+            if os.name == "nt":
+                if re.match(r"^/[a-zA-Z]:[/\\]", name):
+                    name = name[1:]
+                elif not from_url and re.match(r"^/[a-zA-Z]/", name):  # Git Bash absolute path
+                    name = f"{name[1]}:{name[2:]}"
             drive = os.name == "nt" and bool(re.match(r"^[a-zA-Z]:[/\\]", name))
             if (name.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in name)
                     or (not drive and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", name))
                     or (os.name == "nt" and ":" in name[2 if drive else 0:])):
-                raise ApiError(400, "That is not a local file path.")
+                continue
+            valid = True
             path = Path(name).expanduser()
             path = (path if path.is_absolute() else workdir / path).resolve()
             if (not any(path == r or r in path.parents for r in roots)
@@ -145,6 +159,8 @@ def linked_file(c: Controller, raw: str) -> Path:
                 return path
     except (OSError, ValueError, RuntimeError):
         raise ApiError(404, "This file could not be found or read.") from None
+    if not valid:
+        raise ApiError(400, "That is not a local file path.")
     raise ApiError(404, "This file no longer exists, or is not a regular file.")
 
 

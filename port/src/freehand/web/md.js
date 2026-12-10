@@ -817,11 +817,14 @@ function inline(source) {
     const href = raw.startsWith("&lt;") ? raw.slice(4, -4) : raw;
     if (!href || (!image && !text) || /[\u0000-\u0003]/.test(href)) return whole;
     if (/^https?:\/\//i.test(href)) return link(href, text || href);
+    // A dotted filename followed by a line number can look like a URL scheme.
+    const path = href.replace(/:[0-9]+(?:[:-][0-9]+)?$/, "");
+    const citedFile = path !== href && /^[a-z][a-z0-9+.-]*\.[a-z0-9+-]+$/i.test(path);
     if (/^(?:[a-z][a-z0-9+.-]*:|[?#]|\/\/|\\)/i.test(href)
-        && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href)) return whole;
+        && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href) && !citedFile) return whole;
     if (image) return hold(`<img class="md-img" alt="${text}" data-path="${href}">`);
     return hold(`<span class="file-link"><button type="button" class="file-open" data-file="${href}"`
-      + ` title="Preview ${href}">${fileIcon(href)}${text}</button>`
+      + ` title="Preview ${href}">${fileIcon(path)}${text}</button>`
       + `<button type="button" class="file-more" data-file="${href}"`
       + ` aria-label="File actions: ${href}" title="File actions" aria-haspopup="menu">⋯</button></span>`);
   }).replace(/&lt;(https?:\/\/(?:(?!&(?:lt|gt);)[^\s\u0000-\u0003])+)&gt;/gi, (_, href) => link(href, href));

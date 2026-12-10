@@ -19,6 +19,7 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Clicking a file link, sent file attachment or local reply image opens the read-only side preview. Right-click a
   link, file tab or filename (or use **…**) for **Open with default app**, **Show in Finder** / **Show in folder**,
   **Download** and **Copy path**. On macOS, supported PDFs and images also offer **Open in Preview**.
+  File links work while a reply streams, including references like `README.md:11` and `src/app.py#L10-L15`.
 - Compact file tabs and a breadcrumb leave the panel to the document; the full path stays in its tooltip/menu.
   PDFs fit the panel width with the native toolbar and thumbnails hidden. **… → Show PDF controls** brings back
   the browser's page/zoom/print controls. The folder icon returns to the file browser.

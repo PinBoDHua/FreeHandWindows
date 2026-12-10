@@ -2103,7 +2103,9 @@ function renderMarkdown(node, text) {
   // Checking the document selection can lay out the transcript again during replay of detached replies.
   if (node.isConnected) {
     const selected = getSelection();
-    if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
+    // Keep the pressed button mounted so a streamed redraw between mouse-down and mouse-up cannot cancel a click.
+    if ((!selected.isCollapsed && node.contains(selected.anchorNode))
+        || node.querySelector(".file-open:active, .file-more:active")) {
       node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
       return;
     }
@@ -2185,6 +2187,7 @@ function restoreReading(position) {
 let drawerRequest = 0;
 const fileTabs = [];
 let activeFile = null, fileTabSequence = 0;
+const previewName = (tab) => tab.info?.name || baseName(tab.path.replaceAll("\\", "/"));
 const savePreviewScroll = () => {
   if (activeFile?.panel && !activeFile.panelLoading && !activeFile.panel.hidden) {
     activeFile.scroll = activeFile.panel.scrollTop;
@@ -2260,8 +2263,8 @@ function drawFilePreview() {
   available.forEach((t, i) => {
     const item = el("span", "file-tab" + (t === tab ? " current" : ""));
     const select = el("button", "tab-name");
-    select.innerHTML = fileIcon(t.path);
-    select.append(el("span", "file-name", baseName(t.path)));
+    select.innerHTML = fileIcon(t.info?.name || t.path);
+    select.append(el("span", "file-name", previewName(t)));
     select.type = "button";
     select.title = t.path;
     select.setAttribute("role", "tab");
@@ -2283,7 +2286,7 @@ function drawFilePreview() {
     });
     const close = el("button", "icon", "×");
     close.type = "button";
-    close.setAttribute("aria-label", `Close ${baseName(t.path)}`);
+    close.setAttribute("aria-label", `Close ${previewName(t)}`);
     close.addEventListener("click", () => {
       savePreviewScroll();
       fileTabs.splice(fileTabs.indexOf(t), 1);
@@ -2305,7 +2308,7 @@ function drawFilePreview() {
   const parent = baseName(fullPath.replaceAll("\\", "/").split("/").slice(0, -1).join("/"));
   if (parent && parent !== "/") breadcrumb.append(el("span", "preview-parent file-name", parent),
     el("span", "preview-separator", "›"));
-  const filename = el("span", "preview-filename file-name", baseName(tab.path));
+  const filename = el("span", "preview-filename file-name", previewName(tab));
   breadcrumb.append(filename);
   breadcrumb.addEventListener("contextmenu", (event) => {
     event.preventDefault(); void fileMenu(breadcrumb, tab.sid, tab.path);
@@ -2336,7 +2339,7 @@ function drawFilePreview() {
     panel.setAttribute("aria-labelledby", `file-tab-${tab.id}`);
     panel.setAttribute("role", "tabpanel");
     panel.tabIndex = 0;
-    panel.setAttribute("aria-label", baseName(tab.path));
+    panel.setAttribute("aria-label", previewName(tab));
     panel.setAttribute("aria-busy", String(tab.loading));
     if (tab.loading) panel.append(el("p", "lede", "Loading file…"));
     else if (tab.error) {

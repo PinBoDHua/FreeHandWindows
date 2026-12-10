@@ -90,6 +90,7 @@ def test_padded_destinations_keep_web_links_and_scheme_checks():
 @pytest.mark.parametrize("destination", [
     "javascript:alert(1)", "data:text/html,test", "vbscript:msgbox(1)", "//evil.example/file.pdf",
     "#anchor", "mailto:x@y.test", "shell:AppsFolder", "file:relative.txt",
+    "javascript:123", "tel:123", "C:11",
 ])
 def test_nonlocal_schemes_do_not_become_file_controls(destination):
     html = markdown(f"[link]({destination})")
@@ -228,6 +229,34 @@ def test_files_resolve_against_current_workdir_and_survive_reload(client, tmp_pa
     (other / name).write_bytes(b"different file")
     client.hub.controller(sid).agent.cfg["workdir"] = str(other)
     assert client.raw(f"/api/sessions/{sid}/download?path=" + quote(name))[1] == b"different file"
+
+
+def test_file_preview_accepts_line_references(client):
+    sid = client.request("/api/sessions", {})[1]["id"]
+    cwd = client.hub.cwd
+    readme = cwd / "README.md"
+    notes = cwd / "中文 notes.md"
+    readme.write_text("# Readme", encoding="utf-8")
+    notes.write_text("# Notes", encoding="utf-8")
+    links = [
+        ("README.md:11", readme), ("README.md#L11-L15", readme),
+        (f"{readme}:11:2", readme), (readme.as_uri() + ":11", readme),
+        (quote(notes.name) + ":11", notes), (notes.as_uri() + "#L11", notes),
+    ]
+    if os.name == "nt":
+        links.extend([(f"/{readme.as_posix()}:11", readme),
+                      (f"/{readme.drive[0].lower()}{readme.as_posix()[2:]}:11", readme)])
+    for link, file in links:
+        status, info = client.request(f"/api/sessions/{sid}/file-preview?path=" + quote(link, safe=""))
+        assert status == 200, (link, info)
+        assert info["name"] == file.name and info["path"] == str(file.resolve())
+        assert info["text"] == file.read_text(encoding="utf-8")
+
+    # A real filename takes precedence over the same spelling with a line anchor.
+    literal = cwd / "README.md#L11"
+    literal.write_text("# Literal filename", encoding="utf-8")
+    status, info = client.request(f"/api/sessions/{sid}/file-info?path=README.md%23L11")
+    assert status == 200 and info["name"] == literal.name
 
 
 def test_invalid_missing_outside_and_symlink_paths_are_refused(client, launches):

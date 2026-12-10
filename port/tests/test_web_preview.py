@@ -71,6 +71,50 @@ def preview(client, chrome_page):
     return page, sid, cwd
 
 
+def test_readme_and_code_links_open_in_sidebar_while_reply_is_streaming(client, chrome_page):
+    sid = client.request('/api/sessions', {})[1]['id']
+    cwd = client.hub.cwd
+    (cwd / 'README.md').write_text('# Project README', encoding='utf-8')
+    code = cwd / '示例 code.py'
+    code.write_text('def example():\n    return 42\n', encoding='utf-8')
+    page = chrome_page
+    page.navigate(server.address(client.httpd, client.hub))
+    page.eval(f'openSession({json.dumps(sid)})')
+    page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
+
+    def stream(delta):
+        page.eval(f"show({{type: 'text', delta: {json.dumps(delta)}}})")
+        page.wait_for('view.text.drawn === view.text.raw.length')
+
+    stream('[README.md](README.md:11')
+    assert page.eval("!log.querySelector('.file-open')")
+    stream(')')
+    link = "log.querySelector('.file-open')"
+    x, y = page.eval(f"(() => {{ const b = {link}.getBoundingClientRect();"
+                     " return [b.x + b.width / 2, b.y + b.height / 2]; })()")
+    mouse = {"x": x, "y": y, "button": "left", "clickCount": 1}
+    page.call('Input.dispatchMouseEvent', {"type": "mousePressed", **mouse})
+    assert page.eval(f"{link}.matches(':active')")
+
+    path = code.as_posix()
+    if os.name == 'nt':
+        path = '/' + path
+    # A token arriving between mouse-down and mouse-up must leave the file link clickable.
+    stream(f'\n\n[Example code](<{path}#L2>)')
+    page.call('Input.dispatchMouseEvent', {"type": "mouseReleased", **mouse})
+    page.wait_for("document.querySelector('.preview-markdown h1')?.textContent === 'Project README'")
+    assert page.eval("document.querySelector('.preview-filename').textContent") == 'README.md'
+
+    page.wait_for("log.querySelectorAll('.file-open').length === 2")
+    click(page, '#log .file-open[data-file$="#L2"]')
+    page.wait_for("document.querySelector('.file-preview:not([hidden]) code')?.textContent.includes('return 42')")
+    assert page.eval("!view.text.closed && !log.querySelector('.copy-all')")
+    assert page.eval("document.querySelector('.preview-filename').textContent") == code.name
+    stream('\n\nMore text continues streaming.')
+    assert page.eval("view.drawer === 'files' && !activeFile.panel.hidden")
+    assert not page.exceptions
+
+
 def open_pdf(page):
     page.eval("log.querySelector('.file-open').click()")
     page.wait_for("activeFile?.data?.kind === 'pdf' && Boolean(document.querySelector('.preview-pdf'))")
