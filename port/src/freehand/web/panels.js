@@ -496,6 +496,9 @@
   const hide = button("icon", tr("Hide the terminal", "隐藏终端"), icon("down"));
   bar.append(termTabs, add, el("span", "grow"), interrupt, clear, hide);
   const screenNode = el("div", "terminal-screen");
+  screenNode.setAttribute("role", "log");
+  screenNode.setAttribute("aria-live", "off");
+  screenNode.setAttribute("aria-label", tr("Terminal output", "终端输出"));
   const keys = el("textarea", "term-input");
   keys.setAttribute("aria-label", tr("Terminal input", "终端输入"));
   keys.autocapitalize = "off"; keys.spellcheck = false; keys.setAttribute("autocorrect", "off");

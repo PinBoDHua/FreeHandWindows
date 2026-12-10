@@ -287,6 +287,8 @@ function announce(text) {
   setTimeout(() => { box.textContent = text; }, 50);
 }
 
+let lastNotice = "";
+
 function recordDiag(where, detail) {
   view.diag.push({ at: new Date().toISOString(), where, detail: String(detail || "").slice(0, 500) });
   if (view.diag.length > 30) view.diag.shift();
@@ -295,7 +297,8 @@ function recordDiag(where, detail) {
 function notice(text, { copyDiag = false } = {}) {
   const box = $("notice");
   box.replaceChildren();
-  if (!text) { box.hidden = true; return; }
+  if (!text) { box.hidden = true; lastNotice = ""; return; }
+  if (text !== lastNotice) { lastNotice = text; announce(text); }
   box.append(el("span", "", text));
   const close = el("button", "icon close", "✕");
   close.type = "button";
@@ -558,6 +561,16 @@ function dismissOnOutside(box, done) {
   };
 }
 
+let dialogHeading = 0;
+
+function nameDialog(box) {
+  if (box.hasAttribute("aria-label")) return;
+  const heading = box.querySelector("h1, h2, h3");
+  if (!heading) return;
+  if (!heading.id) heading.id = `dialog-heading-${++dialogHeading}`;
+  box.setAttribute("aria-labelledby", heading.id);
+}
+
 function openDialog(build, cls = "") {
   if (document.querySelector(".pop")) leaveMenu();
   // Settings stays open under a question it asks (remove this? which name?): that one gets a dialog of its own,
@@ -572,6 +585,7 @@ function openDialog(build, cls = "") {
     if (prev) prev(null);
   }
   return new Promise((resolve) => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.className = cls;
     dialog.onkeydown = null;
     dialog.removeAttribute("aria-label");
@@ -587,8 +601,10 @@ function openDialog(build, cls = "") {
       document.querySelectorAll("dialog.stacked[open]").forEach(box => box.close());
       if (dialog.open) dialog.close();
       resolve(value);
-      setTimeout(() => {                              // back to the message, unless what was chosen moved it
-        if (!dialog.open && (!document.activeElement || document.activeElement === document.body)) input.focus();
+      setTimeout(() => {                              // back to the opener, unless what was chosen moved focus
+        if (!dialog.open && (!document.activeElement || document.activeElement === document.body)) {
+          (opener && opener.isConnected && !opener.closest("dialog") ? opener : input).focus();
+        }
       });
     };
     // Native menu commands and callers can close the element without using this dialog's buttons.
@@ -596,6 +612,7 @@ function openDialog(build, cls = "") {
     dialog.addEventListener("close", closed);
     dialogResolve = done;
     build(dialog, done);
+    nameDialog(dialog);
     dialog.oncancel = cancelling(dialog, done);
     cleanOutside = dismissOnOutside(dialog, done);
     dialog.showModal();
@@ -633,6 +650,7 @@ function stackedDialog(build, cls) {
     };
     box.addEventListener("close", () => done(null));
     build(box, done);
+    nameDialog(box);
     box.oncancel = cancelling(box, done);
     cleanOutside = dismissOnOutside(box, done);
     box.showModal();
@@ -3217,6 +3235,11 @@ function drawActivity() {
   // be read: green and still, as their dots in the sidebar
   link.classList.toggle("live", busy);
   link.classList.toggle("unread", !busy && ids.size > 0);
+  const count = ids.size;
+  link.setAttribute("aria-label", count
+    ? (busy ? `Activity: ${count} conversation${count === 1 ? "" : "s"} working`
+      : `Activity: ${count} finished since you last looked`)
+    : "Activity");
 }
 
 // Archived sessions stay out of both lists until restored from their menu.
@@ -4192,6 +4215,7 @@ async function send(mode = "steer") {
       loadOverview().catch(() => {});                 // on the sidebar's list from its first message
       view.relist = true;                             // and again once it is on disk: see model_call
     }
+    announce(result === "queued" ? "Message queued." : "Message sent. The model is working.");
   } catch (err) {
     view.sentPics = null;
     giveBack();
@@ -4274,19 +4298,28 @@ function showPopup(items, pick) {
   items.forEach((item, i) => {
     const button = el("button", i === view.popupAt ? "on" : "");
     button.type = "button";
+    button.id = `suggestion-${i}`;
+    button.tabIndex = -1;
     button.setAttribute("role", "option");
     button.setAttribute("aria-selected", String(i === view.popupAt));
     button.append(el("span", "k", item.key), el("span", "d", item.detail || ""));
     button.addEventListener("mousedown", (event) => { event.preventDefault(); pick(item); });
+    button.addEventListener("click", () => pick(item));
     popup.append(button);
   });
   popup.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  const field = $("input");
+  field.setAttribute("aria-expanded", String(Boolean(items.length)));
+  if (items.length) field.setAttribute("aria-activedescendant", `suggestion-${view.popupAt}`);
+  else field.removeAttribute("aria-activedescendant");
 }
 
 function hidePopup() {
   fileQuery += 1;
   fileSuggestPending = false;
   $("popup").hidden = true;
+  $("input").setAttribute("aria-expanded", "false");
+  $("input").removeAttribute("aria-activedescendant");
   view.popupItems = [];
   view.popupAt = 0;
 }
@@ -4833,6 +4866,7 @@ function pickEffort(anchor) {
 // ---- the drawer: changes, context ---------------------------------------------------------------------------------
 let drawerFocusFrom = null;
 function openDrawer(kind, title, tools, body) {
+  const wasOpen = Boolean(view.drawer);
   if (!view.drawer) drawerFocusFrom = document.activeElement;
   const reading = readingPosition();
   if (view.drawer === "files" && kind !== "files") savePreviewScroll();
@@ -4855,6 +4889,10 @@ function openDrawer(kind, title, tools, body) {
   restoreReading(reading);
   $("app").classList.remove("nav");
   drawSideButtons();
+  if (!wasOpen) {
+    announce(title);
+    $("drawer-close").focus();
+  }
 }
 
 // an empty panel says what would be there, and how it gets there, in the middle of the space it would fill

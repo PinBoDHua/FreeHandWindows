@@ -100,13 +100,14 @@
     <div id="dock">
       <button id="latest" class="chip" type="button" hidden>Back to latest ↓</button>
       <section id="outbox" aria-label="Waiting messages" hidden></section>
-      <div id="notice" hidden></div>
+      <div id="notice" role="status" aria-live="polite" hidden></div>
       <div id="popup" class="menu" role="listbox" aria-label="Suggestions" hidden></div>
       <form id="composer" autocomplete="off">
         <div id="thumbs" hidden></div>
         <div id="input-wrap">
         <textarea id="input" rows="1" placeholder="Ask anything, or describe a task" aria-label="Message to the model"
-                  autofocus></textarea>
+                  role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="popup" aria-describedby="hint" autofocus></textarea>
           <div id="next-question" role="note" aria-label="Suggested next message" hidden>
             <span id="next-question-text"></span><kbd aria-hidden="true">Tab</kbd>
           </div>
@@ -124,7 +125,7 @@
   </main>
 
   <div id="scrim"></div>
-  <aside id="drawer" hidden aria-label="Details">
+  <aside id="drawer" hidden aria-labelledby="drawer-title">
     <header><h2 id="drawer-title"></h2><span id="drawer-tools"></span>
       <button id="drawer-close" class="icon" type="button" aria-label="Close"></button></header>
     <div id="drawer-body"></div>

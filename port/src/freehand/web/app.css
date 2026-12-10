@@ -1,7 +1,7 @@
 /* Neutral surfaces and a consistent reading column keep attention on the conversation. */
 :root {
   --bg: #ffffff; --side: #f7f7f8; --raised: #ffffff; --ink: #18181b; --soft: #3f3f46; --muted: #71717a;
-  --faint: #a1a1aa; --hair: #e4e4e7; --hover: rgba(24, 24, 27, .05); --press: rgba(24, 24, 27, .09);
+  --faint: #71717a; --hair: #e4e4e7; --hover: rgba(24, 24, 27, .05); --press: rgba(24, 24, 27, .09);
   --violet: #6b3ff2; --pink: #d92a5e; --red: #dc2626; --ok: #16803c; --amber: #a16207; --codebg: #f6f6f7;
   --syntax-keyword: #a33b75; --syntax-string: #26734d; --syntax-number: #956218;
   --syntax-function: #6550ad; --syntax-type: #28618b;
@@ -19,7 +19,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #0f0f11; --side: #141417; --raised: #18181c; --ink: #ededef; --soft: #c9c9cf; --muted: #9b9ba4;
-    --faint: #6b6b75; --hair: #27272d; --hover: rgba(255, 255, 255, .06); --press: rgba(255, 255, 255, .1);
+    --faint: #9b9ba4; --hair: #27272d; --hover: rgba(255, 255, 255, .06); --press: rgba(255, 255, 255, .1);
     --violet: #a48bff; --pink: #ff6f9f; --red: #f87171; --ok: #4ade80; --amber: #eab308; --codebg: #151518;
     --syntax-keyword: #e5a0cb; --syntax-string: #8bc7a3; --syntax-number: #d7b87a;
     --syntax-function: #baa7ed; --syntax-type: #89bddd;
@@ -31,7 +31,7 @@
 }
 :root[data-theme="dark"] {
   --bg: #0f0f11; --side: #141417; --raised: #18181c; --ink: #ededef; --soft: #c9c9cf; --muted: #9b9ba4;
-  --faint: #6b6b75; --hair: #27272d; --hover: rgba(255, 255, 255, .06); --press: rgba(255, 255, 255, .1);
+  --faint: #9b9ba4; --hair: #27272d; --hover: rgba(255, 255, 255, .06); --press: rgba(255, 255, 255, .1);
   --violet: #a48bff; --pink: #ff6f9f; --red: #f87171; --ok: #4ade80; --amber: #eab308; --codebg: #151518;
   --syntax-keyword: #e5a0cb; --syntax-string: #8bc7a3; --syntax-number: #d7b87a;
   --syntax-function: #baa7ed; --syntax-type: #89bddd;
@@ -649,6 +649,13 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
               border-radius: 6px; font-size: 13px; overflow-wrap: anywhere; }
 .pop button:hover { background: var(--hover); }
 .pop [role="menuitem"]:focus-visible { outline: none; background: var(--press); }
+/* High contrast / forced colours paints backgrounds away: keep a real ring around the focused menu item there. */
+@media (forced-colors: active) {
+  .pop [role="menuitem"]:focus, .pop [role="menuitem"]:focus-visible,
+  .pop [role="option"]:focus, .pop [role="option"]:focus-visible {
+    outline: 2px solid Highlight; outline-offset: -2px;
+  }
+}
 .pop button.danger { color: var(--red); }
 .pop hr { border: 0; border-top: 1px solid var(--hair); margin: 4px 6px; }
 .pop .sub { font-size: 11.5px; color: var(--faint); padding: 4px 10px 2px; }
