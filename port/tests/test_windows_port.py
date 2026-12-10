@@ -426,15 +426,19 @@ def test_the_powershell_installer_refuses_to_replace_a_running_freehand():
 
 
 
-def test_the_installer_stops_before_replacing_a_running_freehand(tmp_path):
+@pytest.mark.parametrize("same_directory", [True, False], ids=["target", "similar-directory"])
+def test_installer_guard_matches_only_the_executable_being_replaced(tmp_path, same_directory):
     """Windows cannot replace a running image; the installer says so before uv fails halfway through."""
     tools_dir, bin_dir = tmp_path / "tools", tmp_path / "bin"
     tools_dir.mkdir(), bin_dir.mkdir()
     (tools_dir / "uv.cmd").write_text(
         '@echo off\r\nif "%1 %2"=="tool dir" (\r\n  echo ' + str(bin_dir) + '\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n',
         encoding="ascii")
-    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", bin_dir / "freehand.exe")
-    running = subprocess.Popen([str(bin_dir / "freehand.exe"), "-n", "30", "127.0.0.1"],
+    run_dir = bin_dir if same_directory else tmp_path / "bin-portable"
+    run_dir.mkdir(exist_ok=True)
+    exe = run_dir / "freehand.exe"
+    shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", exe)
+    running = subprocess.Popen([str(exe), "-n", "30", "127.0.0.1"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.6)
@@ -445,8 +449,12 @@ def test_the_installer_stops_before_replacing_a_running_freehand(tmp_path):
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 env=env, timeout=120)
         assert result.returncode == 1
-        assert "Freehand is running from" in result.stdout
-        assert "then run this installer again" in result.stdout
+        if same_directory:
+            assert "Freehand is running from" in result.stdout
+            assert "then run this installer again" in result.stdout
+        else:
+            assert "Installing Freehand" in result.stdout
+            assert "uv tool install failed" in result.stderr
     finally:
         running.kill()
         running.wait(10)

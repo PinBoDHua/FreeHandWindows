@@ -73,8 +73,9 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 $toolBinLines = & uv tool dir --bin 2>$null
 $toolBin = if ($LASTEXITCODE -eq 0 -and $toolBinLines) { @($toolBinLines)[0].Trim() } else { $null }
 if ($toolBin) {
+    $toolExe = Join-Path $toolBin "freehand.exe"
     $running = @(Get-Process -Name freehand -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and $_.Path.StartsWith($toolBin.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase) })
+        $_.Path -and $_.Path.Equals($toolExe, [System.StringComparison]::OrdinalIgnoreCase) })
     if ($running.Count -gt 0) {
         Write-Host "Freehand is running from $toolBin (PID $($running[0].Id))." -ForegroundColor Yellow
         Write-Host "Quit Freehand, close its integrated terminals, and stop its background service, then run this installer again."
