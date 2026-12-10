@@ -1079,6 +1079,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             working = winpty.conpty_works()
         row(True if working else None, "terminal",
             "ConPTY output verified" if working else "ConPTY unavailable (integrated terminals use line mode)")
+        long_paths = host.long_paths_enabled()
+        row(True if long_paths else None, "long paths",
+            "enabled" if long_paths else "off (deep paths may fail; enable LongPathsEnabled in Windows settings)")
     # 5. Disk usage under ~/.freehand
     sizes = {name: _dir_bytes(home / name) for name in ("sessions", "trace", "snapshots", "trash", "web.log")}
     total = sum(sizes.values())

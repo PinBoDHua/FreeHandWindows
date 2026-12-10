@@ -821,6 +821,19 @@ def pid_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def long_paths_enabled() -> bool:
+    """Whether Windows long-path support is on: without it a path over 260 characters fails in tools and Python."""
+    if not IS_WINDOWS:
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\FileSystem") as key:
+            return bool(winreg.QueryValueEx(key, "LongPathsEnabled")[0])
+    except OSError:
+        return False
+
+
 class ProcessJob:
     """A Windows job object for the processes one terminal starts.
 

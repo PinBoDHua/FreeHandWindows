@@ -156,6 +156,7 @@ def test_doctor_reports_a_native_windows_installation(tmp_path):
     result = subprocess.run([sys.executable, "-m", "freehand", "doctor"], capture_output=True, text=True,
                             env=env, timeout=60)
     assert "win32" in result.stdout
+    assert "long paths" in result.stdout
     assert "shell" in result.stdout
     assert "ConPTY output verified" in result.stdout or "integrated terminals use line mode" in result.stdout
 
