@@ -57,7 +57,8 @@ therefore reach the model intact, and the live tail of a running command uses th
 
 Commands get a process group of their own (and a hidden console), so a timeout or **Esc** stops the command and every
 child it started (`taskkill /T /F`). The session's environment is filtered as on other platforms;
-`FREEHAND_SESSION`, `FREEHAND_HOME`, `HOME` and `TMPDIR` are translated to `/c/...` form for bash.
+`FREEHAND_SESSION`, `FREEHAND_HOME`, `HOME` and `TMPDIR` are translated to `/c/...` form for bash; UNC paths use
+`//server/share/...` form.
 
 Paths the model sees are Windows paths (`D:\work`); inside bash `pwd` is the MSYS form (`/d/work`). Both name the same
 place, and the first message says `os: Windows ...` and `shell: bash (Git for Windows)` so the model knows which
@@ -175,7 +176,9 @@ points to `~/.freehand/web.log`.
 Windows update discovery uses the [Windows port's releases](https://github.com/PinBoDHua/FreeHandWindows/releases).
 Signed NSIS installations verify package integrity and the publisher's Authenticode signature before updating.
 Unsigned previews and portable packages open the download for their own architecture and package type. Install a
-build from this repository once when moving from an older build that used the upstream feed.
+build from this repository once when moving from an older build that used the upstream feed. Portable updates retain
+the runtime named by the background service until it has stopped, so an old turn cannot lose its assets while a newer
+build is being prepared.
 
 The root **Signed Windows release** workflow requires the repository's `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`
 secrets for signed packages. It verifies the timestamped signatures and runs install, launch, upgrade and uninstall

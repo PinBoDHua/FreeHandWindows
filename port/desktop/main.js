@@ -63,16 +63,24 @@ function bundledFreehand() {
 }
 
 async function prunePortableRuntimes(cache, current) {
-  // Every portable build stages its own full CLI runtime. Keep the current one and anything a live service may still
-  // run from; remove older copies once a week has passed, so updates do not add 56 MB each, forever.
+  // Every portable build stages its own full CLI runtime. The service state names a build that must survive even
+  // while its turn keeps the older service alive; recursive deletion can otherwise remove assets before hitting
+  // the locked executable.
   const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  let serviceBuild = "";
+  try {
+    const home = process.env.FREEHAND_HOME || path.join(os.homedir(), ".freehand");
+    const state = JSON.parse(await fs.promises.readFile(path.join(home, "web.json"), "utf8"));
+    if (typeof state.build === "string"
+      && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(state.build)) serviceBuild = state.build;
+  } catch { /* no running service, or an older build without a portable runtime ID */ }
   let entries = [];
   try {
     entries = await fs.promises.readdir(cache, { withFileTypes: true });
   } catch {
     return;
   }
-  await Promise.all(entries.filter((entry) => entry.isDirectory() && entry.name !== current
+  await Promise.all(entries.filter((entry) => entry.isDirectory() && entry.name !== current && entry.name !== serviceBuild
     && !entry.name.startsWith("copy-")).map(async (entry) => {
     const folder = path.join(cache, entry.name);
     try {

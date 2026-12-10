@@ -332,7 +332,7 @@ def shell_env(env: dict[str, str]) -> dict[str, str]:
     if IS_WINDOWS and shell()[0] in ("bash", "sh"):
         for key in ("FREEHAND_SESSION", "FREEHAND_HOME", "HOME", "TMPDIR"):
             value = out.get(key)
-            if value and _DRIVE_PATH.match(value):
+            if value and (_DRIVE_PATH.match(value) or value.startswith("\\\\")):
                 out[key] = to_posix_path(value)
     return out
 

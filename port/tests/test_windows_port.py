@@ -92,6 +92,11 @@ def test_windows_paths_are_translated_for_bash():
     posix = host.to_posix_path(native)
     assert posix.startswith("/") and "\\" not in posix
     assert host.to_posix_path("C:/Users/me/x") == "/c/Users/me/x"
+    assert host.to_posix_path(r"\\server\share\Freehand") == "//server/share/Freehand"
+    translated = host.shell_env({"FREEHAND_HOME": r"\\server\share\Freehand",
+                                 "FREEHAND_SESSION": r"\\server\share\Sessions\current"})
+    assert translated == {"FREEHAND_HOME": "//server/share/Freehand",
+                          "FREEHAND_SESSION": "//server/share/Sessions/current"}
     assert host.quote_path(native).startswith("'")
     assert host.quote_path(native).endswith("'")
 
@@ -222,6 +227,20 @@ def test_doctor_reports_a_native_windows_installation(tmp_path):
     assert "long paths" in result.stdout
     assert "shell" in result.stdout
     assert "ConPTY output verified" in result.stdout or "integrated terminals use line mode" in result.stdout
+
+
+@pytest.mark.parametrize(("extra", "expected"), [(None, True), ("*S-1-5-32-545:(OI)(CI)(R)", False)])
+def test_doctor_acl_recognizes_owner_rights_without_allowing_other_users(tmp_path, extra, expected):
+    from freehand import cli
+
+    folder = tmp_path / "acl"
+    folder.mkdir()
+    argv = ["icacls", str(folder), "/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)(F)"]
+    if extra:
+        argv.append(extra)
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert cli._private_windows_acl(folder) is expected
 
 
 def test_windows_update_points_to_the_port_installer(tmp_path):

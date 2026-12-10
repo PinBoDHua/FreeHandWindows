@@ -12,6 +12,7 @@ const COPY = "copy-temporary";
 const IN_USE = "44444444-4444-4444-4444-444444444444";
 const DAY = 24 * 60 * 60 * 1000;
 const removed = [];
+const attempted = [];
 const mtimes = new Map([[CURRENT, Date.now()], [OLD, Date.now() - 8 * DAY], [RECENT, Date.now() - 60 * 60 * 1000],
   [IN_USE, Date.now() - 8 * DAY]]);
 
@@ -40,8 +41,13 @@ const context = vm.createContext({
           return [CURRENT, OLD, RECENT, COPY, IN_USE].map((name) => ({ name, isDirectory: () => true }));
         },
         async stat(folder) { return { mtimeMs: mtimes.get(path.basename(folder)) }; },
+        async readFile(file) {
+          assert.equal(file, path.join("/home", ".freehand", "web.json"));
+          return JSON.stringify({ build: IN_USE });
+        },
         async rm(folder, options) {
           const name = path.basename(folder);
+          attempted.push(name);
           if (name === IN_USE) throw Error("The file is in use");
           removed.push([folder, options]);
         },
@@ -61,6 +67,7 @@ vm.runInContext(source + "\nglobalThis.__prunePortableRuntimes = prunePortableRu
   await context.__prunePortableRuntimes(CACHE, CURRENT);
   const names = removed.map(([folder]) => path.basename(folder));
   assert.deepEqual(names, [OLD], "only the week-old copy that is not in use is removed");
+  assert.equal(attempted.includes(IN_USE), false, "the background service's runtime is protected before deletion");
   assert.ok(removed.every(([, options]) => options.recursive && options.force), "a directory is removed whole");
   assert.equal(names.includes(COPY), false, "an interrupted copy is not a staged runtime");
   assert.equal(names.includes(IN_USE), false, "a runtime a service still uses is left for a later launch");
