@@ -146,6 +146,10 @@ in a development checkout. The bundled CLI is the same program the terminal runs
 The installer is `dist\Freehand-<version>-x64.exe` and the portable launcher is
 `dist\Freehand-<version>-x64-portable.exe`. On its first launch, the portable app copies the bundled CLI to its app data
 folder so background turns can continue after the portable launcher removes its temporary extraction directory.
+The desktop and `freehand web --background` share one background service per Freehand home. An open integrated
+terminal keeps that service running during an update. If startup fails, the launcher reports the exit status and
+points to `~/.freehand/web.log`.
+
 Code signing is not configured for the preview builds: Windows SmartScreen may show an "unrecognized app" warning, as
 with the unsigned macOS and Linux previews.
 

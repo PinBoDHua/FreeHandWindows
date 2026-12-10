@@ -48,6 +48,7 @@ def test_a_held_session_lock_is_seen_in_this_process(tmp_path):
     lock = host.FileLock(path, blocking=False)
     assert lock.acquire()
     try:
+        assert path.stat().st_size == 0
         assert host.is_locked(path)
         assert not host.FileLock(path, blocking=False).acquire()
     finally:

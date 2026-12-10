@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +24,17 @@ from freehand.runtime import auth, host
 
 # a server with nothing running and no page open this long ends (FREEHAND_WEB_IDLE_S: for tests)
 IDLE_S = float(os.environ.get("FREEHAND_WEB_IDLE_S") or 600)
-START_TIMEOUT_S = 45.0
+START_TIMEOUT_S = 40.0            # the desktop launcher stops waiting after 45 seconds
+STOP_TIMEOUT_S = 10.0
+STATE_MAX = 16_384
 
 
 def state_path() -> Path:
     return auth.home() / "web.json"
+
+
+def service_lock_path() -> Path:
+    return state_path().with_name("web-service.lock")
 
 
 def build_id() -> str:
@@ -61,41 +66,79 @@ def build_id() -> str:
 
 def read_state() -> dict[str, Any] | None:
     try:
-        state = json.loads(state_path().read_text(encoding="utf-8"))
-        return state if isinstance(state, dict) and state.get("url") and state.get("token") else None
-    except (FileNotFoundError, ValueError):
+        with state_path().open("rb") as stream:
+            raw = stream.read(STATE_MAX + 1)
+        state = json.loads(raw) if len(raw) <= STATE_MAX else None
+        return state if isinstance(state, dict) and _local_port(state) is not None else None
+    except (OSError, ValueError, RecursionError):
         return None
 
 
-def _call(state: dict[str, Any], path: str, body: dict[str, Any] | None = None, timeout: float = 3.0) -> Any:
-    base = state["url"].split("/?", 1)[0]
-    req = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(),
-                                 method="GET" if body is None else "POST",
-                                 headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read() or b"{}")
+def _local_port(state: dict[str, Any]) -> int | None:
+    url = state.get("url")
+    if isinstance(url, str):
+        address = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/\?token=([A-Za-z0-9_-]{1,128})", url)
+        if address and address[2] == state.get("token") and 0 < (port := int(address[1])) <= 65535:
+            return port
+    return None
+
+
+def _call(state: dict[str, Any], path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    port = _local_port(state)
+    if port is None:
+        raise ValueError("Invalid local service address.")
+    # Connect directly: neither proxy settings nor HTTP redirects may route the bearer token elsewhere.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+    try:
+        connection.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body),
+                           headers={"Authorization": f"Bearer {state['token']}", "Content-Type": "application/json"})
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise urllib.error.HTTPError(f"http://127.0.0.1:{port}{path}", response.status,
+                                             response.reason, response.headers, None)
+            raw = response.read(STATE_MAX + 1)
+        data = json.loads(raw or b"{}") if len(raw) <= STATE_MAX else None
+        if not isinstance(data, dict):
+            raise ValueError("Invalid local service response.")
+        return data
+    finally:
+        connection.close()
 
 
 def ping(state: dict[str, Any]) -> dict[str, Any] | None:
     """The running server's answer (its build, whether it works), or None when nothing answers there."""
     try:
         return _call(state, "/api/ping")
-    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         return None
 
 
 def ensure(cwd: Path) -> dict[str, Any]:
     """The address of a background server of this build, started when there is none. {"url", "version", "reused",
     "stale"}: stale when an older build is kept because something is running in it."""
+    deadline = time.monotonic() + START_TIMEOUT_S
+    lock = host.FileLock(state_path().with_name("web-start.lock"), blocking=False)
+    while not lock.acquire():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Timed out waiting for the local service launcher.")
+        time.sleep(0.1)
+    try:
+        return _ensure_locked(cwd, deadline)
+    finally:
+        lock.release()
+
+
+def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
     from freehand import __version__
     build = build_id()
     state = read_state()
     answer = ping(state) if state else None
     if answer is not None:
+        reused = {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
         if answer.get("build") == build:
-            return {"url": state["url"], "version": __version__, "reused": True, "stale": False}
+            return {**reused, "version": __version__, "stale": False}
         if answer.get("busy"):
-            return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
+            return reused
         # Older servers can exit before the shutdown response finishes arriving.
         try:                                              # idle and out of date: replaced
             _call(state, "/api/shutdown", {})
@@ -103,13 +146,27 @@ def ensure(cwd: Path) -> dict[str, Any]:
             if exc.code != 409:
                 raise
             # A task started after the ping: keep tracking this server rather than starting a second one.
-            return {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+            return reused
+        except (OSError, ValueError, RecursionError, http.client.HTTPException):
             pass
-        end = time.time() + 10
-        while time.time() < end and ping(state) is not None:
+        end = min(deadline, time.monotonic() + STOP_TIMEOUT_S)
+        while ping(state) is not None:
+            if time.monotonic() >= end:
+                return reused
             time.sleep(0.1)
-    auth.home().mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The previous socket may close just before its owner removes web.json and releases the lifetime lock.
+    while host.is_locked(service_lock_path()):
+        current = read_state()
+        if current and (answer is None or current != state):
+            reply = ping(current)
+            if reply is not None:
+                return {"url": current["url"], "version": reply.get("version"), "reused": True,
+                        "stale": reply.get("build") != build}
+        if time.monotonic() >= deadline:
+            raise RuntimeError("The local service is still starting or stopping.")
+        time.sleep(0.1)
+    if time.monotonic() >= deadline:
+        raise RuntimeError("Timed out preparing the local service.")
     log_path = auth.home() / "web.log"
     try:
         if log_path.exists() and log_path.stat().st_size > 5_000_000:
@@ -118,27 +175,44 @@ def ensure(cwd: Path) -> dict[str, Any]:
         pass
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(log_fd, "ab") as log:
+        log_start = os.fstat(log.fileno()).st_size
         prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
-        subprocess.Popen([*prefix, "web", "--daemon"], cwd=str(cwd), stdin=subprocess.DEVNULL,
-                         stdout=log, stderr=log, start_new_session=True)   # its own session: it outlives the app
-    end = time.time() + START_TIMEOUT_S
-    while time.time() < end:
+        process = subprocess.Popen([*prefix, "web", "--daemon"], cwd=str(cwd), stdin=subprocess.DEVNULL,
+                                   stdout=log, stderr=log, **host.group_kwargs())
+    while time.monotonic() < deadline:
         state = read_state()
         if state and state.get("build") == build and ping(state) is not None:
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
+        result = process.poll()
+        if result is not None and (result != 0 or not host.is_locked(service_lock_path())):
+            break
         time.sleep(0.1)
-    detail = ""
+    message = "the background server did not start"
+    if process.returncode is not None:
+        message += f" (exit status {process.returncode})"
     try:
-        tail = log_path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-5:]
+        with log_path.open("rb") as log:
+            log.seek(max(log_start, os.fstat(log.fileno()).st_size - 4096))
+            tail = log.read(4096).decode("utf-8", errors="replace").strip().splitlines()[-5:]
         if tail:
-            detail = ": " + " | ".join(tail)
+            message += ": " + " | ".join(tail)
     except OSError:
         pass
-    raise RuntimeError(f"the background server did not start; see {log_path}{detail}")
+    raise RuntimeError(f"{message}; see {log_path}")
 
 
 def serve(cwd: Path) -> int:
     """Run as the background server: say where in web.json (readable by this account only), end when idle."""
+    lock = host.FileLock(service_lock_path(), blocking=False)
+    if not lock.acquire():
+        return 0
+    try:
+        return _serve_locked(cwd)
+    finally:
+        lock.release()
+
+
+def _serve_locked(cwd: Path) -> int:
     from freehand import __version__, server
     httpd, hub = server.make_server(cwd, 0)
     build = build_id()

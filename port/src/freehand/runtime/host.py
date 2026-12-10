@@ -474,9 +474,7 @@ class FileLock:
         try:
             if IS_WINDOWS:
                 import msvcrt
-                if os.fstat(self._fd).st_size == 0:      # msvcrt locks bytes; there must be one
-                    os.write(self._fd, bytes(1))
-                os.lseek(self._fd, 0, os.SEEK_SET)
+                # The first byte can be locked past EOF, without a write racing another process's lock.
                 while True:
                     try:
                         msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)

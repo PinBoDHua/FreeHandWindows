@@ -4,13 +4,17 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from freehand import daemon
+from test_server import Client
 
 
 def test_windows_bundle_stamp_identifies_both_installed_and_portable_copies(tmp_path, monkeypatch):
@@ -84,6 +88,114 @@ def test_an_idle_background_server_ends_and_says_so(tmp_path, monkeypatch):
     assert json.loads(json.dumps(state))["pid"]
 
 
+def test_concurrent_cli_launches_share_one_background_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "concurrent-test")
+    daemon.state_path().write_bytes(b"{")
+    command = [sys.executable, "-m", "freehand", "web", "--background"]
+    options = {"cwd": tmp_path, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "encoding": "utf-8"}
+    with subprocess.Popen(command, **options) as first, subprocess.Popen(command, **options) as second:
+        try:
+            results = []
+            for proc in (first, second):
+                out, err = proc.communicate(timeout=20)
+                assert proc.returncode == 0, err
+                results.append(json.loads(out))
+            state = daemon.read_state()
+            assert results[0]["url"] == results[1]["url"] == state["url"]
+            assert sorted(result["reused"] for result in results) == [False, True]
+            assert daemon.ping(state)["pid"] == state["pid"]
+            direct = subprocess.run([*command[:-1], "--daemon"], cwd=tmp_path, timeout=5, capture_output=True)
+            assert direct.returncode == 0 and daemon.read_state() == state
+        finally:
+            for proc in (first, second):
+                if proc.poll() is None:
+                    proc.kill()
+            stop(daemon.read_state() or {})
+
+
+def test_failed_child_reports_its_exit_and_its_own_log_promptly(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_WEB_BUILD", "failed-test")
+    log_path = daemon.state_path().with_name("web.log")
+    log_path.write_text("Previous startup diagnostic\n", encoding="utf-8")
+    popen = subprocess.Popen
+
+    def failed_child(_command, **kwargs):
+        script = "import sys; print('This startup failed', file=sys.stderr); sys.exit(17)"
+        return popen([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", failed_child)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match="exit status 17.*This startup failed") as exc:
+        daemon.ensure(tmp_path)
+    assert "Previous startup diagnostic" not in str(exc.value)
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("url", ["http://remote.invalid:1234/?token=stub", "http://127.0.0.1:0/?token=stub",
+                                 "http://127.0.0.1:1234/?token=different", "http://127.0.0.1:1234/other?token=stub"])
+def test_invalid_service_state_is_ignored_without_opening_a_connection(monkeypatch, url):
+    state = {"url": url, "token": "stub"}
+    daemon.state_path().write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(http.client, "HTTPConnection", lambda *_a, **_k: pytest.fail("unexpected connection"))
+    assert daemon.read_state() is None
+    assert daemon.ping(state) is None
+
+
+def test_state_reader_caps_the_size_of_an_otherwise_valid_file():
+    state = {"url": "http://127.0.0.1:1234/?token=stub", "token": "stub"}
+    daemon.state_path().write_text(json.dumps(state) + " " * daemon.STATE_MAX, encoding="utf-8")
+    assert daemon.read_state() is None
+
+
+def test_local_http_bypasses_proxies_and_never_follows_redirects(monkeypatch):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            if len(seen) == 1:
+                body = b'{"busy":false}'
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(302)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.setenv("NO_PROXY", "")
+            monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+            state = {"url": f"http://127.0.0.1:{httpd.server_port}/?token=stub", "token": "stub"}
+            assert daemon.ping(state) == {"busy": False}
+            assert daemon.ping(state) is None
+            assert seen == ["/api/ping", "/api/ping"]
+        finally:
+            httpd.shutdown()
+            worker.join(5)
+
+
+def test_shutdown_rechecks_for_open_terminals_before_replacing_service(tmp_path, monkeypatch):
+    client = Client(tmp_path)
+    shutdown = []
+    client.hub.on_shutdown = lambda: shutdown.append(True)
+    try:
+        monkeypatch.setattr(client.hub.workbench, "terminals_running", lambda: True)
+        assert client.request("/api/ping")[1]["busy"]
+        assert client.request("/api/shutdown", {})[0] == 409
+        assert not shutdown
+        monkeypatch.setattr(client.hub.workbench, "terminals_running", lambda: False)
+        assert client.request("/api/shutdown", {})[0] == 200 and shutdown == [True]
+    finally:
+        client.close()
+
+
 def test_ping_treats_an_incomplete_response_as_unavailable(monkeypatch):
     def incomplete(*args, **kwargs):
         raise http.client.IncompleteRead(b"", 12)
@@ -113,3 +225,13 @@ def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, 
         with pytest.raises(urllib.error.HTTPError) as error:
             daemon.ensure(tmp_path)
         assert error.value.code == status
+
+
+def test_an_acknowledged_shutdown_that_never_finishes_keeps_the_existing_service(tmp_path, monkeypatch):
+    state = {"url": "http://127.0.0.1:1/?token=stub", "token": "stub"}
+    monkeypatch.setattr(daemon, "STOP_TIMEOUT_S", 0)
+    monkeypatch.setattr(daemon, "read_state", lambda: state)
+    monkeypatch.setattr(daemon, "ping", lambda _: {"build": "old", "busy": False, "version": "0.1"})
+    monkeypatch.setattr(daemon, "_call", lambda *_: {"ok": True})
+    monkeypatch.setattr(daemon.subprocess, "Popen", lambda *_a, **_k: pytest.fail("duplicate service"))
+    assert daemon.ensure(tmp_path) == {"url": state["url"], "version": "0.1", "reused": True, "stale": True}

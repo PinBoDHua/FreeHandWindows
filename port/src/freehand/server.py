@@ -326,11 +326,14 @@ class Hub:
         with self.lock:
             return any(c.busy for c in self.controllers.values())
 
+    def has_active_work(self) -> bool:
+        return self.busy() or self.workbench.terminals_running()
+
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
         with self.lock:
             watched = any(c.listeners for c in self.controllers.values())
-        if self.busy() or watched or self.workbench.terminals_running():
+        if watched or self.has_active_work():
             self.active = time.time()
             return 0.0
         return time.time() - self.active
@@ -987,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
             self.json({"build": hub.build, "version": __version__,
-                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+                       "busy": hub.has_active_work(), "pid": os.getpid()})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
@@ -1204,7 +1207,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
             if hub.on_shutdown is None:
                 raise ApiError(404, "Not found.")
-            if hub.busy():
+            if hub.has_active_work():
                 raise ApiError(409, "Something is running here.")
             hub.on_shutdown()
             return {"ok": True}
