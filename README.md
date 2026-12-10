@@ -130,7 +130,7 @@ python -m venv .venv
 .venv\Scripts\python -m pytest -q -m "not browser"
 ```
 
-CI（[`port/.github/workflows/ci.yml`](port/.github/workflows/ci.yml)）的 Core 矩阵现在包含 `windows-latest`
+CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的 Core 矩阵包含 `windows-latest`
 （Python 3.10/3.14，各 3 片并行），安装脚本作业也会在 Windows 上跑一遍 `install.ps1` 并验证装好的
 `freehand.exe --version`；浏览器套件在 CI 中由 Linux/macOS 各 3 片加 Windows 1 片（用 runner 预装的 Chrome）覆盖，
 本地 Windows 也可用 `FREEHAND_CHROME` 指定 Chrome。

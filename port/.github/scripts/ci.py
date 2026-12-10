@@ -14,6 +14,10 @@ CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-sc
 
 def documentation(path):
     p = PurePosixPath(path)
+    if p.parts[:1] == ('port',):
+        p = p.relative_to('port')
+    if not p.parts:
+        return False
     if len(p.parts) == 1:
         return p.name in {'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SECURITY.md'} or (
             p.name.startswith('README') and p.suffix == '.md')

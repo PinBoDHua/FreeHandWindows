@@ -14,6 +14,7 @@ import pytest
 import conftest
 
 ROOT = Path(__file__).resolve().parents[1]
+CI_WORKFLOW = ROOT.parent / '.github/workflows/ci.yml'
 ci = SimpleNamespace(**runpy.run_path(str(ROOT / '.github/scripts/ci.py')))
 BASE = 'a' * 40
 
@@ -21,6 +22,7 @@ BASE = 'a' * 40
 @pytest.mark.parametrize('path', [
     'README.md', 'README.zh-CN.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'LICENSE',
     'docs/releasing.md', 'docs/images/preview.png', 'docs/中文说明.md',
+    'port/README.zh-CN.md', 'port/docs/releasing.md', 'port/docs/images/preview.png',
 ])
 def test_documentation_allowlist(path):
     assert ci.documentation(path)
@@ -30,6 +32,7 @@ def test_documentation_allowlist(path):
     'src/freehand/ui.py', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
     'tests/test_ci.py', 'pyproject.toml', 'uv.lock', 'AGENTS.md', 'docs/script.py', 'docs/site.js',
     'docs/package.json', 'README.py', 'new-file',
+    'port/src/freehand/ui.py', 'port/desktop/README.md', 'port/.github/scripts/ci.py', 'port/docs/site.js',
 ])
 def test_unknown_and_executable_paths_require_full_checks(path):
     assert not ci.documentation(path)
@@ -42,8 +45,8 @@ def route(paths, event_name='push', ref='refs/heads/main', workflow='CI', base=B
 
 @pytest.mark.parametrize('event', ['push', 'pull_request'])
 def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
-    assert not route(['README.md', 'docs/releasing.md'], event_name=event)
-    assert route(['README.md', 'src/freehand/ui.py'], event_name=event)
+    assert not route(['README.md', 'port/docs/releasing.md'], event_name=event)
+    assert route(['README.md', 'port/src/freehand/ui.py'], event_name=event)
     assert route([], event_name=event)
 
 
@@ -78,14 +81,16 @@ def test_real_git_diff_includes_deleted_sources_when_renamed_into_docs(tmp_path,
     monkeypatch.setenv('GIT_COMMITTER_NAME', 'CI fixture')
     monkeypatch.setenv('GIT_AUTHOR_EMAIL', 'fixture@example.invalid')
     monkeypatch.setenv('GIT_COMMITTER_EMAIL', 'fixture@example.invalid')
-    (tmp_path / 'source.py').write_text('pass\n')
+    port = tmp_path / 'port'
+    port.mkdir()
+    (port / 'source.py').write_text('pass\n')
     git('add', '.')
     git('commit', '-m', 'Initial source')
     base = git('rev-parse', 'HEAD')
-    git('mv', 'source.py', 'README.md')
+    git('mv', 'port/source.py', 'port/README.md')
     git('commit', '-m', 'Move source into docs')
-    monkeypatch.chdir(tmp_path)
-    assert set(ci.changed_files(base)) == {'source.py', 'README.md'}
+    monkeypatch.chdir(port)
+    assert set(ci.changed_files(base)) == {'port/source.py', 'port/README.md'}
     assert ci.full_checks('push', 'refs/heads/main', 'CI', {'before': base}, ci.changed_files)
 
 
@@ -135,8 +140,16 @@ def test_result_gate_rejects_missing_or_unaccounted_checks():
 
 def test_gate_and_workflow_account_for_the_same_jobs():
     import re
-    source = (ROOT / '.github/workflows/ci.yml').read_text().split('jobs:', 1)[1]
+    source = CI_WORKFLOW.read_text().split('jobs:', 1)[1]
     assert set(re.findall(r'^  ([\w-]+):$', source, re.MULTILINE)) == {*ci.CHECKS, 'result'}
+
+
+def test_ci_runs_commands_from_port_and_resolves_action_paths_from_repo_root():
+    source = CI_WORKFLOW.read_text()
+    assert 'defaults:\n  run:\n    working-directory: port\n' in source
+    assert 'working-directory: port/desktop' in source
+    assert 'cache-dependency-path: port/desktop/package-lock.json' in source
+    assert source.count('path: port/test-results/') == 2
 
 
 @pytest.mark.parametrize('value', ['0/3', '4/3', '1/0', '-1/3', 'one/3', '1', '1/2/3', ''])
@@ -151,7 +164,7 @@ def test_shard_numbers_are_one_based():
 
 
 def test_core_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
-    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    workflow = CI_WORKFLOW.read_text()
     for job, next_job in [('core', 'browser'), ('browser', 'runtime-python39')]:
         section = workflow.split(f'\n  {job}:', 1)[1].split(f'\n  {next_job}:', 1)[0]
         assert '-o faulthandler_timeout=120' in section
@@ -271,7 +284,7 @@ def test_parallel_shard_runner_passes_all_shards_and_reports_failures(tmp_path):
 
 
 def test_core_job_uses_in_runner_parallel_shards():
-    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    workflow = CI_WORKFLOW.read_text()
     section = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
     assert 'ci.py parallel --shards 3 --' in section
 
@@ -346,6 +359,6 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     assert result.returncode == 0, result.stderr
     prepared = tmp_path / 'runner/Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing'
     assert output.read_text() == f'FREEHAND_CHROME={prepared}\n'
-    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    workflow = CI_WORKFLOW.read_text()
     assert workflow.index('ci.py chrome') < workflow.index('-k browser_connects') < workflow.index('--suite=browser')
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in workflow

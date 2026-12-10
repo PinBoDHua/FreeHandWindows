@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: port
+
 # A release caller has a separate group and must not be cancelled by an ordinary PR/main build.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -51,7 +55,8 @@ jobs:
             https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
           echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c
           tar -xzf actionlint.tar.gz actionlint
-          ./actionlint -color -shellcheck= -pyflakes= "$GITHUB_WORKSPACE"/.github/workflows/*.yml
+          ./actionlint -color -shellcheck= -pyflakes= \
+            "$GITHUB_WORKSPACE"/.github/workflows/*.yml "$GITHUB_WORKSPACE"/port/.github/workflows/*.yml
       - name: Check CI contracts and documentation assets
         run: uv run --no-sync pytest -q tests/test_ci.py tests/test_release_workflows.py tests/test_brand_assets.py
       - name: Build wheel and source distribution
@@ -84,7 +89,7 @@ jobs:
         if: always()
         with:
           name: core-${{ matrix.os }}-${{ matrix.python }}
-          path: test-results/
+          path: port/test-results/
           if-no-files-found: warn
           retention-days: 7
 
@@ -152,7 +157,7 @@ jobs:
         if: always()
         with:
           name: browser-${{ matrix.os }}-${{ matrix.shard }}
-          path: test-results/
+          path: port/test-results/
           if-no-files-found: warn
           retention-days: 7
 
@@ -193,7 +198,9 @@ jobs:
         # installer would otherwise offer winget when it could not find bash on PATH.
         run: |
           powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSpec "$PWD" -NoGit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bin = (uv tool dir --bin | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & (Join-Path $bin "freehand.exe") --version
 
   desktop-dependencies:
@@ -207,15 +214,15 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          cache-dependency-path: port/desktop/package-lock.json
       - run: npm ci
-        working-directory: desktop
+        working-directory: port/desktop
       - run: python3 ../.github/scripts/npm_audit.py
-        working-directory: desktop
+        working-directory: port/desktop
       - run: npm run test:build-deps
-        working-directory: desktop
+        working-directory: port/desktop
       - run: npm run test:updates
-        working-directory: desktop
+        working-directory: port/desktop
 
   result:
     name: CI result

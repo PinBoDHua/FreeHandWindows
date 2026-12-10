@@ -1,7 +1,7 @@
 # CI: fast feedback, complete checks
 
-The normal entry point is [CI](../.github/workflows/ci.yml). It runs for every PR and every push to `main`.
-The release workflows reuse it **on the release commit**, not on an unrelated green revision of `main`.
+[CI](../../.github/workflows/ci.yml) runs for every PR and every push to `main`. It lives at the GitHub repository
+root and runs project commands in `port/`.
 
 ```text
 change scope ──┐

@@ -2,10 +2,8 @@
 
 ## Required checks
 
-Both the tag-triggered PyPI release and the manually triggered desktop release call
-[the shared CI workflow](../.github/workflows/ci.yml) from the selected release commit. Publishing/packaging jobs
-use `needs: checks`, so a failed or cancelled check prevents publication. They do not reuse a green result from a
-different commit on `main`.
+The Windows port runs [CI](../../.github/workflows/ci.yml) from the repository root. The upstream PyPI and desktop
+release workflows are kept under `port/.github/workflows/` for reference. The release process below applies upstream.
 
 The shared checks include:
 
