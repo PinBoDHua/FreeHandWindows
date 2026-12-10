@@ -888,6 +888,10 @@ def clean_title(reply: str) -> str:
 def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     """The whole session as Markdown, from its journal: every message, command, output, patch and context edit,
     including what the model later removed from its own context."""
+    return "\n".join(markdown_lines(d, max_output_lines))
+
+
+def markdown_lines(d: Path, max_output_lines: int = 60) -> Iterator[str]:
     s = info(d)
     meta = s.get("meta") or {}
     cfg: dict[str, Any] = {}
@@ -895,47 +899,39 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError):
         pass
-    out = [f"# {s.get('title') or d.name}", "",
-           f"Freehand session `{d.name}` · {s.get('cwd')} · {cfg.get('provider', 'openai-responses')} "
-           f"{cfg.get('model')} · started {s.get('created')}", ""]
+    yield from (f"# {s.get('title') or d.name}", "",
+                f"Freehand session `{d.name}` · {s.get('cwd')} · {cfg.get('provider', 'openai-responses')} "
+                f"{cfg.get('model')} · started {s.get('created')}", "")
     fence = "````"
     open_console = False
     from freehand import export
     known = export._known_calls(d)
-    try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for raw in lines:
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
+    for ev in export.journal(d):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
-            out += [fence, ""]
+            yield from (fence, "")
             open_console = False
         if kind == "user" and not ev.get("context_only"):
             text = export.user_text(str(ev.get("text", "")))
-            out += ["## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, ""]
+            yield from ("## You" + (" (queued while the model worked)" if ev.get("queued") else ""), "", text, "")
         elif kind == "user":
-            out += ["## You (shared)", "", f"{fence}text", str(ev.get("text", "")), fence, ""]
+            yield from ("## You (shared)", "", f"{fence}text", str(ev.get("text", "")), fence, "")
         elif kind == "assistant" and ev.get("text"):
-            out += ["## Model", "", str(ev["text"]), ""]
+            yield from ("## Model", "", str(ev["text"]), "")
         elif kind == "tool_call":
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
-                out += [f"{fence}console", f"$ {args.get('command', '')}"]
+                yield from (f"{fence}console", f"$ {args.get('command', '')}")
                 open_console = True
             elif ev.get("tool") == "apply_patch":
-                out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
+                yield from (f"{fence}diff", str(args.get("patch", "")).strip(), fence, "")
             elif ev.get("tool") == "finish":
-                out += [f"**Finished:** {args.get('summary', '')}", ""]
+                yield from (f"**Finished:** {args.get('summary', '')}", "")
             else:
-                out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
+                yield from (f"`{ev.get('tool')}` {json.dumps(args)}", "")
         elif kind == "tool_result" and ev.get("tool") == "bash":
             if not open_console:
-                out += [f"{fence}console"]
+                yield f"{fence}console"
             text = ""
             try:
                 text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
@@ -945,27 +941,28 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
             status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
+            yield from body
+            yield from (f"[{status}, {ev.get('duration_s')}s]", fence, "")
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from freehand.ui import viewed_note
-            out += [f"> ◉ The model viewed {viewed_note(ev['viewed'])}", ""]
+            yield from (f"> ◉ The model viewed {viewed_note(ev['viewed'])}", "")
         elif kind == "transcript_edit":
             who = "You edited" if ev.get("when") == "between turns" else "The model edited"
             from freehand.ui import edit_note
             note = edit_note({**ev, "before": ev.get("items_before"), "after": ev.get("items_after")})
-            out += [f"> ↺ {who} the context: {note}", ""]
+            yield from (f"> ↺ {who} the context: {note}", "")
         elif kind == "interrupt":
-            out += ["> ⏹ interrupted", ""]
+            yield from ("> ⏹ interrupted", "")
     if open_console:
-        out += [fence, ""]
+        yield from (fence, "")
     m = meta
     if m:
         cached = 100 * m.get("cached_tokens", 0) / m["input_tokens"] if m.get("input_tokens") else 0
-        out += ["---", "", f"{m.get('model_calls', 0)} model calls · {m.get('tool_calls', 0)} tool calls · input "
-                f"{m.get('input_tokens', 0):,} tokens ({cached:.0f}% cached) · output {m.get('output_tokens', 0):,} · "
-                + (f"${m.get('cost_usd', 0):.2f} at API prices" if m.get("cost_known", True) else "cost unknown"), ""]
-    return "\n".join(out)
+        cost = f"${m.get('cost_usd', 0):.2f} at API prices" if m.get("cost_known", True) else "cost unknown"
+        yield from ("---", "", f"{m.get('model_calls', 0)} model calls · {m.get('tool_calls', 0)} tool calls · input "
+                    f"{m.get('input_tokens', 0):,} tokens ({cached:.0f}% cached) · "
+                    f"output {m.get('output_tokens', 0):,} · {cost}", "")
 
 
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:

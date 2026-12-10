@@ -49,6 +49,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   Changes, Terminal, Open in the editor chosen in Settings (VS Code with its own mark), Git actions and a project
   scripts submenu in one menu. The web preview is a tab of the side panel.
   Session management stays in the first menu, with history, context, copy and export under More actions.
+  HTML and Markdown downloads use the session title for the filename. Saved HTML shows embedded attachments
+  offline and blocks automatic requests for remote images.
   Click an open menu's trigger again to close it. Side panels open immediately, including while changes load.
 - Conversations and Projects each have one aligned add button, without extra hover controls. Global Search also
   provides Filter sessions and Archived conversations. Clicking the Settings backdrop dismisses Settings;

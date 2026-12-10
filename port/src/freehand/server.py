@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
-from freehand.file_response import open_regular_file, send_file
+from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import image_mime, plan_signs
@@ -969,6 +969,32 @@ class Handler(BaseHTTPRequestHandler):
             send_file(self, stream, size, lambda status, length, headers:
                       self.reply_headers(status, length, kind, headers))
 
+    def reply_export(self, folder: Path, markdown: bool) -> None:
+        ext = "md" if markdown else "html"
+        chunks = session.markdown_lines(folder) if markdown else export.html_chunks(folder)
+        title = session.info(folder).get("title") or ""
+        title = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+', "", title)
+        title = re.sub(r"[\s.]+", "-", title).strip("-_")[:80]
+        plain = re.sub(r"[^A-Za-z0-9_-]+", "", title).strip("-_") or folder.name
+        wide = urllib.parse.quote(f"freehand-{title or folder.name}.{ext}", safe="")
+        headers = {"Content-Disposition": f'attachment; filename="freehand-{plain}.{ext}"; '
+                                          f"filename*=UTF-8''{wide}", "Content-Security-Policy": "sandbox"}
+        content_type = "text/markdown; charset=utf-8" if markdown else "text/html; charset=utf-8"
+        separator = b""
+        between = b"\n" if markdown else b""
+        # Stage large exports on disk to send an exact Content-Length without keeping the whole response in memory.
+        with tempfile.SpooledTemporaryFile(max_size=1_000_000, mode="w+b") as stream:
+            for chunk in chunks:
+                stream.write(separator + chunk.encode("utf-8"))
+                separator = between
+            size = stream.tell()
+            stream.seek(0)
+            try:
+                self.reply_headers(200, size, content_type, headers)
+                shutil.copyfileobj(stream, self.wfile, length=CHUNK_SIZE)
+            except OSError:
+                self.close_connection = True
+
     def json(self, payload: Any, status: int = 200) -> None:
         self.reply(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
@@ -1147,19 +1173,7 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "context":
             self.json(hub.controller(parts[2]).context())
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "export":
-            c = hub.controller(parts[2])
-            md = query.get("format") == "md"
-            body = session.export_markdown(c.dir) if md else export.export_html(c.dir)
-            ext = "md" if md else "html"
-            # named after the session's title, cleaned of what a file name cannot hold; an ASCII name for old browsers
-            title = re.sub(r"[\s.]+", "-", re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "", session.info(c.dir).get("title")
-                                                  or "")).strip("-_")[:80]
-            plain = re.sub(r"[^A-Za-z0-9_-]+", "", title).strip("-_") or c.dir.name
-            wide = urllib.parse.quote(f"freehand-{title or c.dir.name}.{ext}", safe="")
-            self.reply(200, body.encode("utf-8"), "text/markdown; charset=utf-8" if md else "text/html; charset=utf-8",
-                       {"Content-Disposition": f'attachment; filename="freehand-{plain}.{ext}"; '
-                                               f"filename*=UTF-8''{wide}",
-                        "Content-Security-Policy": "sandbox"})
+            self.reply_export(hub.controller(parts[2]).dir, query.get("format") == "md")
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "models":
             c = hub.controller(parts[2])
             try:

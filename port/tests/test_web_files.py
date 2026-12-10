@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from freehand import file_response, server, session
+from freehand import export, file_response, server, session
 from repl_driver import wait_until
 from test_server import Client
 from test_web_math import markdown
@@ -544,6 +544,43 @@ def test_file_links_in_saved_and_streaming_replies(chrome_page, tmp_path, launch
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_downloaded_exports_keep_chinese_titles_and_block_remote_images(client, chrome_page, tmp_path):
+    sid = client.request("/api/sessions", {})[1]["id"]
+    directory = client.hub.controller(sid).dir
+    client.request(f"/api/sessions/{sid}/title", {"title": "阶段 / 记录?"})
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    export.store_image(directory, base64.b64decode(png))
+    journal = directory / "log" / "journal.jsonl"
+    journal.parent.mkdir(exist_ok=True)
+    journal.write_text(
+        json.dumps({"kind": "user", "text": "本地附件", "images": 1}, ensure_ascii=False) + "\n"
+        + json.dumps({"kind": "assistant", "text": f"![远程图片]({client.base}/remote.png)"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    chrome_page.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(downloads)})
+    chrome_page.navigate(server.address(client.httpd, client.hub))
+    chrome_page.wait_for("Boolean(view.overview)")
+
+    for fmt in ("html", "md"):
+        chrome_page.eval(f"void exportSession({sid!r}, {fmt!r})")
+        saved = downloads / f"freehand-阶段-记录.{fmt}"
+        headers, _ = client.raw(f"/api/sessions/{sid}/export?format={fmt}")
+        size = int(headers["Content-Length"])
+        wait_until(lambda: saved.is_file() and saved.stat().st_size == size, what=f"complete {fmt} export")
+        assert "本地附件" in saved.read_text(encoding="utf-8")
+
+    chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
+      addEventListener('securitypolicyviolation', event => {
+        if (event.effectiveDirective === 'img-src') window.blockedExportImage = event.blockedURI;
+      });
+    """})
+    chrome_page.call("Page.navigate", {"url": (downloads / "freehand-阶段-记录.html").as_uri()})
+    chrome_page.wait_for("window.blockedExportImage?.endsWith('/remote.png')")
+    chrome_page.wait_for("document.querySelector('img.att')?.naturalWidth === 1")
 
 
 def test_a_site_icon_that_fails_becomes_the_globe_and_stays_one(chrome_page, tmp_path):

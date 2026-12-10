@@ -671,6 +671,42 @@ def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(pro
     assert (session.sessions_dir().parent / "trash" / sid / "transcript.json").is_file()   # moved, not erased
 
 
+@pytest.mark.parametrize("format", ["html", "md"])
+def test_large_export_spools_to_disk_and_preserves_unicode_records(project, monkeypatch, format):
+    session.set_trust(project.hub.cwd, True)
+    status, created = project.request("/api/sessions", {})
+    assert status == 200, created
+    sid = created["id"]
+    directory = project.hub.controller(sid).dir
+    project.request(f"/api/sessions/{sid}/title", {"title": "会话 / 复盘\u202e"})
+    journal = directory / "log" / "journal.jsonl"
+    journal.parent.mkdir(exist_ok=True)
+    text = "开头\u2028新行" + "中文" * 1000
+    with journal.open("w", encoding="utf-8") as log:
+        for index in range(250):
+            log.write(json.dumps({"kind": "assistant", "text": f"{index:03} {text}"}, ensure_ascii=False) + "\n")
+        log.write("[]\n{\n")
+    rolled = []
+
+    class ObservedSpool(server.tempfile.SpooledTemporaryFile):
+        def rollover(self):
+            super().rollover()
+            rolled.append(self)
+
+    monkeypatch.setattr(server.tempfile, "SpooledTemporaryFile", ObservedSpool)
+    headers, payload = project.raw(f"/api/sessions/{sid}/export?format={format}")
+    assert rolled and rolled[0].closed
+    assert len(payload) > 1_000_000 and int(headers["Content-Length"]) == len(payload)
+    assert f"filename*=UTF-8''{urllib.parse.quote('freehand-会话-复盘.' + format)}" in headers["Content-Disposition"]
+    document = payload.decode("utf-8")
+    assert "000 开头\u2028新行" in document and f"249 {text}" in document
+    if format == "md":
+        assert document == session.export_markdown(directory)
+    else:
+        assert document.endswith("</footer></main></body></html>\n")
+        assert 'http-equiv="Content-Security-Policy"' in document and "img-src data:" in document
+
+
 def test_the_page_comes_in_the_chosen_theme_before_any_script_runs(client):
     # the opening animation and the first paint come before the settings are asked for
     assert b'<html lang="en" data-theme="dark">' in client.raw("/")[1]

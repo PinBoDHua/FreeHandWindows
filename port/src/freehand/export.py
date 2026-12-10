@@ -21,18 +21,22 @@ from freehand.runtime.agent import image_mime
 MAX_OUTPUT_LINES = 400
 PICTURE_NAME = re.compile(r"[0-9]{4,}\.(?:png|jpg|gif|webp|bin)")
 EXPORT_IMAGE_MAX = 8_000_000
+HTML_EXPORT_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        stream = (d / "log" / "journal.jsonl").open(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return
-    for raw in lines:
-        try:
-            yield json.loads(raw)
-        except ValueError:
-            continue
+    with stream:
+        for raw in stream:
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                yield event
 
 
 def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -257,11 +261,6 @@ footer { color:var(--dim); font-size:12px; margin-top:48px; text-align:center; }
 """
 
 
-def _md(text: str) -> str:
-    from markdown_it import MarkdownIt
-    return MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough").render(text)
-
-
 def _img(path: Path, *, stored: bool = False) -> str:
     try:
         with open_regular_file(path if stored else path.resolve()) as (stream, size):
@@ -293,34 +292,28 @@ def _diff(patch: str) -> str:
     return f'<div class="diff">{"".join(rows)}</div>'
 
 
-def export_html(d: Path) -> str:
-    s = session.info(d)
-    meta = s.get("meta") or {}
-    try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cfg = {}
-    title = s.get("title") or d.name
+def _html_entries(d: Path, cwd: Path) -> Iterator[str]:
+    from markdown_it import MarkdownIt
+    render = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable(["table", "strikethrough"]).render
     images = iter(stored_images(d))
-    cwd = Path(str(s.get("cwd") or "/"))
 
     def rel(path: str) -> str:
         p = Path(path)
         return str(p.relative_to(cwd)) if p.is_absolute() and p.is_relative_to(cwd) else path
 
-    out: list[str] = []
     for e in timeline(d):
         k = e["kind"]
         if k == "user":
-            pics = "".join(_img(p, stored=True) for p in [next(images, None) for _ in range(e["images"])] if p)
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
-            out.append(f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}'
-                       f'</div>{pics}</div>')
+            yield f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}</div>'
+            for _, picture in zip(range(e["images"]), images):
+                yield _img(picture, stored=True)
+            yield "</div>\n"
         elif k == "shared":
-            out.append(f'<div class="entry"><div class="label">You · shared output</div><pre class="out">'
-                       f'{html.escape(e["text"])}</pre></div>')
+            yield ('<div class="entry"><div class="label">You · shared output</div><pre class="out">'
+                   f'{html.escape(e["text"])}</pre></div>\n')
         elif k == "assistant":
-            out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
+            yield f'<div class="entry reply">{render(e["text"])}</div>\n'
         elif k == "bash":
             r = e.get("result") or {}
             command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable
@@ -333,8 +326,8 @@ def export_html(d: Path) -> str:
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
             body = (f'<pre class="out"><code>$ {html.escape(command)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "Bash", command.splitlines()[0] if command else "",
-                                                     side, body) + "</div>")
+            arg = command.splitlines()[0] if command else ""
+            yield '<div class="entry">' + _tool("" if ok else "bad", "Bash", arg, side, body) + "</div>\n"
         elif k == "apply_patch":
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
@@ -344,32 +337,41 @@ def export_html(d: Path) -> str:
             dels = sum(1 for ln in patch.splitlines() if ln.startswith("-"))
             ok = r.get("ok", True) is not False
             body = _diff(patch) + ("" if ok else f'<pre class="out">{html.escape(str(r.get("error", "")))}</pre>')
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "Edit", ", ".join(rel(f) for f in files),
-                                                     f"+{adds} −{dels}",
-                                                     body) + "</div>")
+            arg = ", ".join(rel(f) for f in files)
+            yield '<div class="entry">' + _tool("" if ok else "bad", "Edit", arg, f"+{adds} −{dels}", body) + "</div>\n"
         elif k == "view_image":
             r = e.get("result") or {}
             path = Path(str(r.get("path") or e["args"].get("path") or ""))
             ok = r.get("ok", True) is not False
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", _img(path) if ok else "")
-                       + "</div>")
+            body = _img(path) if ok else ""
+            yield '<div class="entry">' + _tool("" if ok else "bad", "View", rel(str(path)), "", body) + "</div>\n"
         elif k == "finish":
             cut = '<p class="note">… the rest of this reply was not kept in the log</p>' if e.get("partial") else ""
-            out.append(f'<div class="entry done reply">{_md(e["summary"])}{cut}</div>')
+            yield f'<div class="entry done reply">{render(e["summary"])}{cut}</div>\n'
         elif k == "edit" and e.get("viewed"):
             from freehand.ui import viewed_note
-            out.append('<div class="entry">' + _tool("", "View", viewed_note(e["viewed"]), "", "") + "</div>")
+            yield '<div class="entry">' + _tool("", "View", viewed_note(e["viewed"]), "", "") + "</div>\n"
         elif k == "edit":
             who = "You edited the context" if e["you"] else "The model edited its context"
             from freehand.ui import edit_note
-            out.append(f'<div class="note">✂ {who}: {html.escape(edit_note(e))}</div>')
+            yield f'<div class="note">✂ {who}: {html.escape(edit_note(e))}</div>\n'
         elif k in ("compaction", "compaction_failed"):
             from freehand.ui import compaction_note
-            out.append(f'<div class="note">{html.escape(compaction_note(e))}</div>')
+            yield f'<div class="note">{html.escape(compaction_note(e))}</div>\n'
         elif k == "interrupt":
-            out.append('<div class="note">Interrupted</div>')
+            yield '<div class="note">Interrupted</div>\n'
         elif k == "refusal":
-            out.append('<div class="note">The model declined to continue</div>')
+            yield '<div class="note">The model declined to continue</div>\n'
+
+
+def html_chunks(d: Path) -> Iterator[str]:
+    s = session.info(d)
+    meta = s.get("meta") or {}
+    try:
+        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    title = s.get("title") or d.name
     stats = []
     if meta:
         inp = int(meta.get("input_tokens") or 0)
@@ -386,9 +388,15 @@ def export_html(d: Path) -> str:
             f'started {html.escape(str(started))}</div></header>'
             + '<div class="stats">' + "".join(f'<div class="stat"><b>{html.escape(v)}</b>{html.escape(k)}</div>'
                                               for k, v in stats) + "</div>")
-    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>{html.escape(title)} · Freehand</title><style>{CSS}</style></head><body><main>{head}"
-            + "\n".join(out)
-            + f"<footer>Exported from Freehand {__version__} on {time.strftime('%Y-%m-%d %H:%M')} · session "
-              f"{html.escape(d.name)}</footer></main></body></html>\n")
+    yield ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+           f'<meta http-equiv="Content-Security-Policy" content="{HTML_EXPORT_POLICY}">'
+           '<meta name="referrer" content="no-referrer">'
+           '<meta name="viewport" content="width=device-width, initial-scale=1">'
+           f'<title>{html.escape(title)} · Freehand</title><style>{CSS}</style></head><body><main>{head}')
+    yield from _html_entries(d, Path(str(s.get("cwd") or "/")))
+    yield (f"<footer>Exported from Freehand {__version__} on {time.strftime('%Y-%m-%d %H:%M')} · session "
+           f"{html.escape(d.name)}</footer></main></body></html>\n")
+
+
+def export_html(d: Path) -> str:
+    return "".join(html_chunks(d))

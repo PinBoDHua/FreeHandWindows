@@ -162,23 +162,29 @@ const refreshAssetTicket = async (id) => {
 };
 const exportSession = async (id, format = "") => {
   try {
-    const blob = await fetchBlob(`/api/sessions/${id}/export${format ? `?format=${format}` : ""}`);
-    saveBlob(blob, `freehand-${id}.${format || "html"}`);
+    const response = await downloadResponse(`/api/sessions/${id}/export${format ? `?format=${format}` : ""}`);
+    let name = `freehand-${id}.${format || "html"}`;
+    const encoded = /(?:^|;\s*)filename\*=UTF-8''([^;]+)/i.exec(response.headers.get("Content-Disposition") || "");
+    if (encoded) {
+      try { name = decodeURIComponent(encoded[1]); } catch { /* keep the fallback name for a malformed header */ }
+    }
+    saveBlob(await response.blob(), name);
   } catch (err) {
     notice(err.message);
   }
 };
 const downloadFile = async (sid, path, name) => {
   try {
-    saveBlob(await fetchBlob(`/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`), name);
+    const response = await downloadResponse(`/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`);
+    saveBlob(await response.blob(), name);
   } catch (err) {
     notice(err.message);
   }
 };
-const fetchBlob = async (path) => {
+const downloadResponse = async (path) => {
   let response;
   try {
-    response = await fetch(path, { headers: window.freehandAuthHeaders() });
+    response = await fetch(path, { headers: window.freehandAuthHeaders(), redirect: "error" });
   } catch {
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
@@ -187,7 +193,7 @@ const fetchBlob = async (path) => {
     throw Object.assign(new Error(data.error || `The server answered ${response.status}.`), data,
                           { httpStatus: response.status });
   }
-  return response.blob();
+  return response;
 };
 const saveBlob = (blob, name) => {
   const url = URL.createObjectURL(blob);
