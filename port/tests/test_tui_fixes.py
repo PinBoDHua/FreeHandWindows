@@ -25,7 +25,7 @@ from rich.text import Text
 from fakes import FakeResponses, call, say
 from freehand import inputs, session, style, tui, ui
 from freehand.runtime import agent as runtime
-from repl_driver import Driver, wait_until
+from repl_driver import Driver, quit_open, wait_until
 
 DARK = style.PALETTES["dark"]
 
@@ -73,6 +73,18 @@ def started(tmp_path, script, **settings):
     for k, v in settings.items():
         session.save_setting(k, v)
     return srv, Driver(session.create(tmp_path, interactive=True), tmp_path)
+
+
+def test_cleanup_exits_with_an_unsent_draft(tmp_path):
+    srv, drv = started(tmp_path, [])
+    try:
+        drv.send("unsent draft")
+        wait_until(lambda: drv.app.prompt.buffer.text == "unsent draft", what="the draft")
+        quit_open()
+        assert not drv.thread.is_alive()
+        assert drv.rc == 0
+    finally:
+        srv.close()
 
 
 # ---- 1. what a running command writes, as it comes ------------------------------------------------------------------
@@ -146,6 +158,7 @@ def test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows(tmp_path, m
         wait_until(lambda: (tmp_path / "pid").exists(), what="the command")
         drv.send("/theme\r")
         asked(drv, "Theme")
+        wait_until(lambda: tui._questions, what="the theme picker")
         question = tui._questions[-1]
         seen = []
         monkeypatch.setattr(question, "invalidate", lambda: seen.append(1))

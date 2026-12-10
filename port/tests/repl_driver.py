@@ -3,7 +3,6 @@ for the model to go idle between steps."""
 from __future__ import annotations
 
 import io
-import contextlib
 import threading
 import time
 
@@ -31,13 +30,9 @@ def quit_open() -> None:
     while _open:
         driver = _open.pop()
         try:
-            if driver.thread.is_alive():
-                driver.send("\x04")
-                driver.thread.join(10)
+            driver._close(timeout=10)
         except Exception:  # noqa: BLE001 - best effort while the test is already failing
             pass
-        with contextlib.suppress(Exception):
-            driver._pipe.__exit__(None, None, None)
 
 
 class Driver:
@@ -50,8 +45,8 @@ class Driver:
         self.rc = None
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
-        wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
         _open.append(self)
+        wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
 
     def _run(self):
         self.rc = self.app.run()
@@ -74,10 +69,15 @@ class Driver:
         wait_until(lambda: not self.app.busy and not (self.app.worker and self.app.worker.is_alive()), timeout, "idle")
         wait_until(lambda: self.app.prompt.app.is_running, timeout, "the prompt to return")
 
+    def _close(self, timeout):
+        # Ctrl-D only exits an empty input. Closing the write end wakes the reader regardless of the contents.
+        self.inp.close()
+        self.thread.join(timeout)
+        assert not self.thread.is_alive(), "the interactive UI did not exit after EOF"
+        self._pipe.__exit__(None, None, None)
+
     def quit(self):
+        self._close(timeout=20)
         if self in _open:
             _open.remove(self)
-        self.send("\x04")
-        self.thread.join(20)
-        self._pipe.__exit__(None, None, None)
         assert self.rc == 0, f"exit code {self.rc}"
