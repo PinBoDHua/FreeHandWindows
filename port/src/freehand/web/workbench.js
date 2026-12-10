@@ -103,9 +103,9 @@
     if (change) node.addEventListener("change", () => change(node.value));
     return node;
   };
-  const request = (name, data = {}, sid = view.session) => {
+  const request = (name, data = {}, sid = view.session, signal) => {
     const query = new URLSearchParams({ ...(sid ? { session: sid } : {}), ...data });
-    return api(`/api/workbench/${name}?${query}`);
+    return api(`/api/workbench/${name}?${query}`, undefined, signal);
   };
   const post = async (name, data = {}, sid = view.session) => {
     const result = await api(`/api/workbench/${name}`, { session: sid, ...data });
@@ -674,44 +674,112 @@
       const heading = row(summary, more);
       heading.classList.add("git-heading");
       body.replaceChildren(heading, tabs, content);
+      let previewRequest;
+      async function inspect(target, action, query, draw) {
+        previewRequest?.abort();
+        const controller = new AbortController();
+        previewRequest = controller;
+        const current = () => !controller.signal.aborted && active(target) && sid === view.session;
+        target.textContent = tr("Loading diff…", "正在加载差异…");
+        try {
+          const found = await request(action, query, sid, controller.signal);
+          if (current()) draw(found);
+        } catch (error) {
+          if (current()) target.replaceChildren(el("span", "wb-error", error.message));
+        }
+      }
       const views = {
         Changes() {
-          const chosen = new Set(), list = el("div", "git-files"), patch = el("div", "git-patch diff");
+          const chosen = new Set(), list = el("div", "git-files"), patch = el("div", "git-patch");
           const selection = row();
+          const selectedCount = el("span", "git-sync");
           selection.hidden = true;
           selection.classList.add("git-selection");
           patch.tabIndex = 0;
-          const detail = el("div", "wb-review"), selected = { path: "", staged: false };
-          const show = async (file, staged) => {
-            selected.path = file.path; selected.staged = staged;
-            const diff = await request("git-diff", { path: file.path, staged: staged ? "1" : "0",
-              untracked: file.index === "?" ? "1" : "0" }, sid);
-            if (!active(body)) return;
-            // coloured as the conversation's diffs are, and opened with the file rather than below the fold
-            patch.innerHTML = diff.patch ? diffHtml(diff.patch) : "";
-            if (!diff.patch) patch.textContent = tr("No textual difference.", "没有文本差异。");
-            if (diff.cut) patch.append(text(tr("Diff truncated", "差异已截断")));
-            list.querySelectorAll(".wb-row").forEach((r) => r.classList.toggle("on", r.dataset.path === file.path));
-            detail.replaceChildren(row(text(tr(staged ? "Staged" : "Working tree", staged ? "已暂存" : "工作目录")),
-              button("Preview", () => previewFile(sid, data.root + "/" + file.path)),
-              button("Feedback", () => feedback(file.path)),
-              button("Editor", () => editor(data.root + "/" + file.path, 1, sid))), patch);
+          const emptyPatch = {
+            binary: tr("Binary file. Open the file preview instead.", "二进制文件。请打开文件预览。"),
+            directory: tr("Git groups untracked folders. Open the folder in your editor to inspect its files.",
+              "Git 会合并显示未跟踪的文件夹。请在编辑器中打开该文件夹查看其中的文件。"),
           };
-          for (const f of data.files) {
+          const detail = el("div", "wb-review");
+          let selectedPath = "", marked = null;
+          const show = (file, staged, line) => {
+            selectedPath = file.path;
+            marked?.classList.remove("on");
+            marked = line;
+            marked?.classList.add("on");
+            return inspect(detail, "git-diff", { path: file.path, staged: staged ? "1" : "0",
+              untracked: file.index === "?" ? "1" : "0" }, (diff) => {
+              // The whole preview stays copyable when there are too many lines to highlight and number.
+              const html = !diff.kind && diff.patch.length <= 80_000 && diff.patch.split("\n", 2001).length <= 2000
+                ? diffHtml(diff.patch) : "";
+              patch.classList.toggle("diff", Boolean(html));
+              if (html) patch.innerHTML = html;
+              else patch.textContent = diff.patch || emptyPatch[diff.kind]
+                || tr("No textual difference.", "没有文本差异。");
+              if (diff.cut) patch.append(text(tr("Diff truncated", "差异已截断")));
+              const location = data.root + "/" + file.path;
+              const mode = staged ? tr("Staged", "已暂存") : tr("Working tree", "工作目录");
+              const caption = text(`${file.path} · ${mode}`, "wb-path");
+              const actions = row(caption);
+              if (diff.kind !== "directory") actions.append(button("Preview", () => previewFile(sid, location)),
+                button("Feedback", () => feedback(file.path)));
+              actions.append(button("Editor", () => editor(location, 1, sid)));
+              detail.replaceChildren(actions, patch);
+              patch.scrollTop = 0;
+              patch.scrollLeft = 0;
+            });
+          };
+          const fileRow = (f) => {
             const check = el("input"); check.type = "checkbox"; check.setAttribute("aria-label", `Select ${f.path}`);
+            check.checked = chosen.has(f.path);
             check.addEventListener("change", () => {
               if (check.checked) chosen.add(f.path); else chosen.delete(f.path);
               selection.hidden = !chosen.size;
+              selectedCount.textContent = tr(`${chosen.size} selected`, `已选择 ${chosen.size} 项`);
             });
-            const name = button("", () => show(f, false), "file-name");
+            const name = button("", () => show(f, false, line), "file-name");
             const code = `${f.index}${f.worktree}`.trim() || "M";
             name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
               f.path));
             const line = row(check, name);
             line.dataset.path = f.path;
-            if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
-            list.append(line);
+            if (f.path === selectedPath) { marked = line; line.classList.add("on"); }
+            if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true, line)));
+            return line;
+          };
+          const search = el("input", "wb-filter");
+          search.type = "search";
+          search.placeholder = tr("Filter changed files", "筛选变更文件");
+          search.setAttribute("aria-label", search.placeholder);
+          search.autocomplete = "off";
+          search.spellcheck = false;
+          const count = el("span", "git-sync");
+          count.setAttribute("role", "status");
+          let matches = data.files, shown = 0;
+          const moreFiles = button(tr("Show more files", "显示更多文件"), () => {
+            const start = shown;
+            addPage();
+            list.children[start]?.querySelector(".file-name")?.focus();
+          });
+          function addPage() {
+            const page = matches.slice(shown, shown + 150);
+            list.append(...page.map(fileRow));
+            shown += page.length;
+            moreFiles.hidden = shown >= matches.length;
+            count.textContent = tr(`${shown} of ${matches.length} files`, `已显示 ${shown} / ${matches.length} 个文件`);
           }
+          search.addEventListener("input", () => {
+            const query = search.value.trim().toLowerCase();
+            matches = query ? data.files.filter((f) => f.path.toLowerCase().includes(query)
+              || f.from?.toLowerCase().includes(query)) : data.files;
+            list.replaceChildren();
+            shown = 0;
+            addPage();
+            if (!shown) list.append(text(tr("No matching changes", "没有匹配的变更")));
+            list.scrollTop = 0;
+          });
+          addPage();
           if (!data.files.length) list.append(panelEmpty("checkCircle", tr("Nothing to commit", "没有可提交的内容"),
             tr("Working tree clean", "工作区干净")));
           const message = field("Commit message");
@@ -721,14 +789,15 @@
             if (!chosen.size) throw new Error("Select files first.");
             return [...chosen];
           };
-          selection.append(button("Stage selected", () => op("stage", { paths: selectedPaths() })),
+          selection.append(selectedCount, button("Stage selected", () => op("stage", { paths: selectedPaths() })),
             button("Unstage", () => op("unstage", { paths: selectedPaths() })),
             button("Discard unstaged…", async () => {
               const paths = selectedPaths();
               if (await danger("Discard unstaged changes?", paths.join("\n"), "Discard"))
                 await op("discard", { paths, confirm: true });
             }, "danger"));
-          content.replaceChildren(list, selection, detail);
+          content.replaceChildren(...(data.files.length > 1 ? [row(search, count)] : []), list, moreFiles,
+            selection, detail);
           if (data.files.length) content.append(message.wrap,
             button("Commit staged", async () => {
               if (await confirmDialog("Commit staged files?", "Git hooks and signing run as configured. "
@@ -743,16 +812,16 @@
             || ["AA", "DD"].includes(`${f.index}${f.worktree}`))) {
             content.append(text("Resolve conflicting files in your editor, then stage."));
           }
-          if (data.files.length) show(data.files[0], false).catch(() => {});
+          if (data.files.length) void show(data.files[0], false, list.firstElementChild);
         },
         History() {
           content.replaceChildren();
           const detail = el("pre", "git-patch");
           for (const line of data.log.split("\n").filter(Boolean)) {
-            content.append(button(line, async () => {
-              const found = await request("git-commit", { commit: line.split("\t")[0] }, sid);
+            const commit = line.split("\t", 1)[0];
+            content.append(button(line, () => inspect(detail, "git-commit", { commit }, (found) => {
               detail.textContent = found.patch + (found.cut ? "\n[Truncated]" : "");
-            }, "commit-row"));
+            }), "commit-row"));
           }
           content.append(detail, el("h3", "", "Stashes"), el("pre", "", data.stashes.join("\n") || "No stashes"));
         },
@@ -803,6 +872,7 @@
       };
       for (const [name, draw] of Object.entries(views)) {
         const tab = button(name, () => {
+          previewRequest?.abort();
           tabs.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.name === name)); draw();
         });
         tab.dataset.name = name; tabs.append(tab);

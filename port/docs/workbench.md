@@ -66,6 +66,8 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 - **Git safety:** write operations use your Git configuration, identity, credentials and hooks. Diff reads disable
   external diff drivers and `textconv` filters, and pass paths literally. Remote operations run only when explicitly
   triggered. A timeout does not guarantee an operation did not finish—check Git status before retrying.
+- **Git changes:** filter by file path or show more rows in batches. Checked files stay selected across filters.
+  Large diffs use plain text. Untracked previews read up to 1 MB and recognize UTF-8 and UTF-16 with a byte order mark.
 - **Symlink boundaries:** the file tree does not traverse symlinks outside the workspace, directory exports do not
   follow symlinks to external files, and directory exports require a new destination.
 - **Windows copies:** Save As and workspace copies prepare files on the destination drive before publishing them.

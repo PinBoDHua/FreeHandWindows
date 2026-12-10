@@ -25,6 +25,8 @@ from freehand.runtime import auth, host
 from freehand.terminals import Terminal
 
 TEXT_PREVIEW_MAX = 2_000_000
+DIFF_PREVIEW_MAX = 400_000
+UNTRACKED_DIFF_MAX = 1_000_000
 
 
 class WorkbenchError(ValueError):
@@ -54,6 +56,26 @@ def decode_preview_text(data: bytes) -> str:
     if re.search(r"[\x00-\x08\x0b\x0e-\x1f]", text):
         raise ValueError("Unexpected control character in text.")
     return text
+
+
+def untracked_diff(file: Path) -> dict:
+    if file.is_dir():
+        return {"patch": "", "cut": False, "kind": "directory"}
+    require(file.is_file(), "Select a regular file to preview.")
+    too_large = "This file is too large to show as a diff."
+    try:
+        with open_regular_file(file) as (stream, size):
+            require(size <= UNTRACKED_DIFF_MAX, too_large)
+            raw = stream.read(UNTRACKED_DIFF_MAX + 1)
+    except OSError:
+        raise WorkbenchError("Could not open this file. Check whether it has changed.", 409) from None
+    require(len(raw) <= UNTRACKED_DIFF_MAX, too_large)
+    try:
+        lines = decode_preview_text(raw).splitlines()
+    except ValueError:
+        return {"patch": "", "cut": False, "kind": "binary"}
+    patch = "\n".join("+" + line for line in lines)
+    return {"patch": patch[:DIFF_PREVIEW_MAX], "cut": len(patch) > DIFF_PREVIEW_MAX, "kind": "untracked"}
 
 
 def inside(root: Path, raw: str = ".", exists: bool = True) -> Path:
@@ -605,24 +627,20 @@ class Workbench:
         if action == "git-commit":
             revision = data.get("commit", "")
             require(isinstance(revision, str) and re.fullmatch(r"[a-fA-F0-9]{4,64}", revision), "Invalid commit ID.")
-            patch = git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
-            return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
+            patch = git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--",
+                        output_limit=DIFF_PREVIEW_MAX + 1)
+            return {"patch": patch[:DIFF_PREVIEW_MAX], "cut": len(patch) > DIFF_PREVIEW_MAX}
         if action == "git-diff":
             root = git_root(cwd)
-            path = str(inside(root, data.get("path") or ".", exists=False).relative_to(root))
-            staged = data.get("staged") == "1"
-            if data.get("untracked") == "1":
-                file = inside(root, path)
-                require(file.is_file() and file.stat().st_size <= 1_000_000,
-                  "This file is too large to show as a diff.")
-                try:
-                    patch = "\n".join("+" + line for line in file.read_text(encoding="utf-8").splitlines())
-                except UnicodeError:
-                    patch = "Binary file. Open the file preview instead."
-            else:
-                patch = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                            *(["--cached"] if staged else []), "--", path)
-            return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
+            untracked = data.get("untracked") == "1"
+            file = inside(root, data.get("path") or ".", exists=untracked)
+            path = str(file.relative_to(root))
+            if untracked:
+                return {**untracked_diff(file), "path": path}
+            patch = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                        *(["--cached"] if data.get("staged") == "1" else []), "--", path,
+                        output_limit=DIFF_PREVIEW_MAX + 1)
+            return {"patch": patch[:DIFF_PREVIEW_MAX], "cut": len(patch) > DIFF_PREVIEW_MAX, "path": path}
         if action == "csv":
             path = inside(cwd, data.get("path", ""))
             require(path.is_file() and path.stat().st_size <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")

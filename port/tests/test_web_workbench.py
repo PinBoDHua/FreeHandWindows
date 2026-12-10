@@ -58,6 +58,72 @@ def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
     assert not chrome_page.exceptions
 
 
+def test_git_change_filter_batches_rows_and_keeps_the_latest_preview(client, chrome_page):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    for index in range(175):
+        (cwd / f"{index:03}.txt").write_bytes(f"file-{index:03}".encode())
+    (cwd / "中文.txt").write_bytes("<em data-preview-marker>新文件</em>".encode("utf-16"))
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const realFetch = window.fetch;
+      window.fetch = (url, options) => {
+        const target = new URL(url, location.href);
+        if (target.pathname !== '/api/workbench/git-diff' || target.searchParams.get('path') !== '000.txt')
+          return realFetch(url, options);
+        window.firstDiffSignal = options.signal;
+        return new Promise(resolve => { window.releaseFirstDiff = resolve; })
+          .then(() => realFetch(url, { ...options, signal: undefined }))
+          .then(response => {
+            const read = response.json.bind(response);
+            response.json = () => read().then(data => { window.lateDiffRead = true; return data; });
+            return response;
+          });
+      };
+      void freehandWorkbench.open('git');
+    })()""")
+    chrome_page.wait_for("Boolean(window.releaseFirstDiff)")
+    assert chrome_page.eval("document.querySelectorAll('.git-files .wb-row').length") == 150
+    chrome_page.eval("document.querySelector('.git-files input').click()")
+    chrome_page.eval("[...document.querySelectorAll('.git-content > button')]"
+                     ".find(b => b.textContent === 'Show more files').click()")
+    assert chrome_page.eval("document.querySelectorAll('.git-files .wb-row').length") == 176
+    chrome_page.eval("""(() => {
+      const filter = document.querySelector('.git-content input[type=search]');
+      filter.value = '中文.TXT';
+      filter.dispatchEvent(new Event('input'));
+    })()""")
+    assert chrome_page.eval("document.querySelectorAll('.git-files .wb-row').length") == 1
+    assert chrome_page.eval("document.querySelector('.git-selection').textContent.includes('1 selected')")
+    chrome_page.eval("document.querySelector('.git-files .file-name').click()")
+    chrome_page.wait_for("document.querySelector('.git-patch')?.textContent.includes('+<em data-preview-marker>')")
+    assert chrome_page.eval("window.firstDiffSignal.aborted")
+    assert not chrome_page.eval("Boolean(document.querySelector('.git-patch em'))")
+    chrome_page.eval("window.releaseFirstDiff()")
+    chrome_page.wait_for("window.lateDiffRead")
+    assert "新文件" in chrome_page.eval("document.querySelector('.git-patch').textContent")
+    assert chrome_page.eval("document.querySelector('.git-files .on').dataset.path") == "中文.txt"
+    assert not chrome_page.exceptions
+
+
+def test_git_large_diff_remains_readable_without_a_dom_node_for_each_line(client, chrome_page):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    path = cwd / "notes.txt"
+    path.write_bytes(b"header\n")
+    git(cwd, "add", path.name)
+    git(cwd, "commit", "-m", "initial")
+    path.write_bytes(b"header\n" + b"new line\n" * 3000)
+    start(chrome_page, client, sid)
+    chrome_page.eval("void freehandWorkbench.open('git')")
+    chrome_page.wait_for("document.querySelector('.git-patch')?.textContent.includes('+new line')")
+    assert chrome_page.eval("document.querySelector('.git-patch').childElementCount") == 0
+    assert chrome_page.eval("document.querySelector('.git-patch').textContent.split('+new line').length") == 3001
+    assert not chrome_page.exceptions
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows workspace copy with junctions")
 def test_windows_workbench_saves_and_copies_without_following_junctions(client, chrome_page, tmp_path):
     sid = create(client, True)

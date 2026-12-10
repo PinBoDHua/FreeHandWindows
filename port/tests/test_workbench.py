@@ -6,6 +6,7 @@ import os
 import json
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF8
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import threading
@@ -350,6 +351,52 @@ def test_mcp_quotes_advanced_settings_and_skill_management(client):
     assert post(client, "skill", name="../escape", text="bad")[0] == 400
     assert post(client, "skill", name="writer", remove=True, confirm=True)[0] == 200
     assert not get(client, "skills")[1]["items"]
+
+
+def test_git_untracked_previews_distinguish_windows_text_binary_and_directories(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    (cwd / "草稿.txt").write_bytes("标题\r\n第二行".encode("utf-16"))
+    (cwd / "bom.txt").write_bytes(BOM_UTF8 + b"hello\r\n")
+    (cwd / "binary.dat").write_bytes(b"data\x00hidden")
+    (cwd / "folder").mkdir()
+    (cwd / "long.txt").write_bytes(b"a" * workbench.DIFF_PREVIEW_MAX)
+
+    for name, patch in [("草稿.txt", "+标题\n+第二行"), ("bom.txt", "+hello")]:
+        assert get(client, "git-diff", sid, path=name, untracked="1") == (200, {
+            "path": name, "patch": patch, "cut": False, "kind": "untracked",
+        })
+    for name, kind in [("binary.dat", "binary"), ("folder/", "directory")]:
+        status, preview = get(client, "git-diff", sid, path=name, untracked="1")
+        assert status == 200 and preview["kind"] == kind and preview["patch"] == ""
+    status, preview = get(client, "git-diff", sid, path="long.txt", untracked="1")
+    assert status == 200 and preview["cut"] and len(preview["patch"]) == workbench.DIFF_PREVIEW_MAX
+    assert get(client, "git-diff", sid, path="../outside.txt", untracked="1")[0] == 403
+
+
+def test_git_untracked_preview_bounds_file_reads_after_stat(client, monkeypatch):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    file = cwd / "growing.txt"
+    file.write_bytes(b"ab" * workbench.UNTRACKED_DIFF_MAX)
+    assert get(client, "git-diff", sid, path=file.name, untracked="1")[0] == 400
+
+    requests = []
+
+    @contextmanager
+    def grown(path):
+        with path.open("rb") as stream:
+            def read(size):
+                requests.append(size)
+                return stream.read(size)
+            yield SimpleNamespace(read=read), 1
+
+    monkeypatch.setattr(workbench, "open_regular_file", grown)
+    status, error = get(client, "git-diff", sid, path=file.name, untracked="1")
+    assert status == 400 and "too large" in error["error"]
+    assert requests == [workbench.UNTRACKED_DIFF_MAX + 1]
 
 
 def test_git_operations_and_isolated_worktree(client):
