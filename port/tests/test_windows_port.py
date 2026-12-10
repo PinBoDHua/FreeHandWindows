@@ -223,8 +223,8 @@ def test_selected_git_bash_starts_in_the_workspace_with_its_own_environment(tmp_
     monkeypatch.setattr(host, "conpty_supported", lambda: False)
     terminal = Terminal(cwd, "owner", windows_terminal_profiles()["bash"])
     try:
-        terminal.write("printf 'from=%s home=%s\n' \"$PWD\" \"$FREEHAND_HOME\"\r")
-        expected = f"from={host.to_posix_path(str(cwd))} home={host.to_posix_path(os.environ['FREEHAND_HOME'])}"
+        terminal.write('printf "from=%s home=%s\n" "$(cygpath -aw "$PWD")" "$FREEHAND_HOME"\r')
+        expected = f"from={cwd} home={host.to_posix_path(os.environ['FREEHAND_HOME'])}"
         wait_until(lambda: expected in terminal.read()["output"], what="the workspace and translated home")
     finally:
         terminal.close()
