@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -53,6 +53,19 @@ def test_devtools_port_reader_retries_until_the_browser_releases_the_file(tmp_pa
     page.proc = SimpleNamespace(poll=lambda: None)
     assert page._wait_ws_url() == target
     assert not locked
+
+
+def test_navigation_retries_the_target_after_a_failed_load(monkeypatch):
+    monkeypatch.setattr(e2e.time, 'sleep', Mock())
+    page = object.__new__(e2e.CDPPage)
+    page.call = Mock(side_effect=[{'errorText': 'net::ERR_CONNECTION_RESET'}, {}, {}])
+    page.wait_for = Mock(side_effect=[AssertionError('the page stayed blank'), None])
+    url = 'http://127.0.0.1:8000/'
+
+    page.navigate(url)
+
+    assert page.call.call_args_list == [call('Page.navigate', {'url': url})] * 3
+    assert [args.kwargs['timeout'] for args in page.wait_for.call_args_list] == [20, 20]
 
 
 @pytest.mark.parametrize('failed', ['connect', 'Runtime.enable', 'Page.enable', 'Log.enable', 'Emulation.setEmulatedMedia'])
