@@ -29,6 +29,8 @@ Freehand is a local tool. By default it acts with your permissions. Windows user
   readable as files and can include secrets that entered the conversation.
 - **The browser interface is local.** `freehand web` listens on 127.0.0.1 and answers only requests that carry the
   token in the address it prints. Whoever has that address while it runs can run commands as you.
+- **Desktop native actions are scoped to the main Freehand page.** Its frame and local origin are checked for
+  every native bridge request.
 - **MCP servers are yours.** They come from your own `config.json` or, in ACP sessions, from the connected client,
   never automatically from a repository. A call runs with your permissions like any other command. Client-supplied
   MCP connection details remain session-local; tool results can still contain secrets and become part of history.

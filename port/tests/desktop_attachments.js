@@ -87,6 +87,8 @@ files.set(file, filename("考勤统计-1.xls"));
     assert.equal(await thumbnail(event, invalid), "");
   }
   await assert.rejects(thumbnail({ ...event, sender: {} }, filename("a.xls")), /Untrusted/);
+  const childFrame = { ...event, senderFrame: { url: origin, parent: event.senderFrame } };
+  await assert.rejects(thumbnail(childFrame, filename("a.xls")), /Untrusted/);
   origin = "https://elsewhere.example/";
   assert.equal(await bridge.thumbnailFor(file), "", "untrusted IPC fails closed at the preload bridge");
   assert.equal(stats.length, before);

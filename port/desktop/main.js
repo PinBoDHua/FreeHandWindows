@@ -517,8 +517,11 @@ async function saveBeforeClose(window) {
 }
 
 function trusted(event) {
-  const source = event?.senderFrame?.url || "";
-  try { return event.sender === win?.webContents && new URL(source).origin === allowedOrigin; } catch { return false; }
+  try {
+    const frame = event?.senderFrame;
+    return event?.sender === win?.webContents && Boolean(frame && !frame.parent
+      && new URL(frame.url).origin === allowedOrigin);
+  } catch { return false; }
 }
 function assertTrusted(event) {
   if (!trusted(event)) throw new Error("Untrusted window");
