@@ -58,6 +58,12 @@ def hover(page, selector):
 def test_turn_previews_jump_follow_scroll_and_clear(page):
     draw(page, history(4))
     page.wait_for("document.querySelectorAll('.timeline-mark').length === 4")
+    assert page.eval("""(() => {
+      const date = new Date(1732500002000), footer = log.querySelector('.foot time');
+      const label = date.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      return footer.dateTime === date.toISOString() && footer.textContent === label
+        && footer.title === date.toLocaleString();
+    })()""")
     assert page.eval("document.querySelector('.timeline-mark[aria-current]').dataset.start") == "3"
     hover(page, '.timeline-mark[data-start="1"]')
     page.wait_for("!document.querySelector('.timeline-preview').hidden")
@@ -134,6 +140,21 @@ def test_long_chat_groups_preview_list_keyboard_and_mobile(page):
         assert page.eval("(() => { const r = document.querySelector('.timeline-preview').getBoundingClientRect();"
                          "return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()")
         assert page.eval("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_replaying_replies_does_not_read_the_document_selection(page):
+    events = json.dumps(history(8))
+    assert page.eval(f"""(() => {{
+      const original = window.getSelection;
+      let checks = 0;
+      window.getSelection = () => {{ checks++; return original.call(window); }};
+      try {{
+        drawHistory({events});
+        const replayChecks = checks;
+        renderMarkdown(log.querySelector('.say'), 'An update on screen');
+        return [replayChecks, checks];
+      }} finally {{ window.getSelection = original; }}
+    }})()""") == [0, 1]
 
 
 def work_history():

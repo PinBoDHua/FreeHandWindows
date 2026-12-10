@@ -68,17 +68,34 @@ def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path
     assert json.loads(get(client, "state")[1]["freehand.drafts"]) == {"b": "second"}
 
 
-def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path):
+@pytest.mark.parametrize("link", ["symlink", pytest.param("junction", marks=pytest.mark.skipif(
+    os.name != "nt", reason="junctions are Windows directory links"))])
+def test_explorer_independent_of_replies_and_symlink_boundaries(client, tmp_path, link):
     sid = create(client, True)
     cwd = client.hub.controller(sid).cwd
-    (cwd / "notes").mkdir()
-    (cwd / "notes" / "report.csv").write_text('name,value\n"A,B","<script>"\n', encoding="utf-8")
-    try:
-        (cwd / "outside").symlink_to(tmp_path)
-    except OSError:
-        pytest.skip("creating a symlink needs Developer Mode or SeCreateSymbolicLinkPrivilege on Windows")
+    notes = cwd / "notes"
+    notes.mkdir()
+    (notes / "report.csv").write_text('name,value\n"A,B","<script>"\n', encoding="utf-8")
+    (cwd / ".git").mkdir()
+    (cwd / "a.txt").write_bytes(b"12345")
+    outside = tmp_path / "external"
+    outside.mkdir()
+    for alias, target in [(cwd / "inside", notes), (cwd / "outside", outside)]:
+        if link == "junction":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(target)],
+                           check=True, capture_output=True)
+        else:
+            try:
+                alias.symlink_to(target, target_is_directory=True)
+            except OSError:
+                pytest.skip("creating a symlink needs Developer Mode or SeCreateSymbolicLinkPrivilege on Windows")
     status, data = get(client, "files", sid)
-    assert status == 200 and [f["name"] for f in data["items"]] == ["notes"]
+    assert status == 200 and [f["name"] for f in data["items"]] == ["inside", "notes", "a.txt"]
+    inside, directory, file = data["items"]
+    assert inside["directory"] and inside["symlink"] == (link == "symlink")
+    assert (inside["bytes"], inside["modified"]) == (directory["bytes"], directory["modified"])
+    assert not file["directory"] and file["bytes"] == 5 and file["modified"] == (cwd / "a.txt").stat().st_mtime
+    assert [f["name"] for f in get(client, "files", sid, path="inside")[1]["items"]] == ["report.csv"]
     assert get(client, "files", sid, path="outside")[0] == 403
     assert get(client, "files", sid, path="../")[0] == 403
     info = client.request(f"/api/sessions/{sid}/file-preview?path=notes/report.csv")[1]

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -413,16 +414,22 @@ class Workbench:
             base = c.dir.resolve() if data.get("root") == "session" else cwd
             folder = inside(base, data.get("path") or ".")
             require(folder.is_dir(), "Select a directory.")
+            with os.scandir(folder) as entries:
+                ordered = sorted(entries, key=lambda entry: (not entry.is_dir(), entry.name.lower()))
             rows = []
-            for path in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            for entry in ordered:
                 if len(rows) >= 2000:
                     break
-                if path.name == ".git" or not path.resolve().is_relative_to(base):
+                path = Path(entry.path)
+                if entry.name == ".git" or not path.resolve().is_relative_to(base):
                     continue
                 try:
-                    stat = path.stat()
-                    rows.append({"name": path.name, "path": path.as_posix(), "directory": path.is_dir(),
-                                 "bytes": stat.st_size, "modified": stat.st_mtime, "symlink": path.is_symlink()})
+                    info = entry.stat()  # reuse the directory entry's metadata when the filesystem provides it
+                    # DirEntry.stat can describe the junction itself on Windows; the panel shows its target.
+                    if getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                        info = path.stat()
+                    rows.append({"name": entry.name, "path": path.as_posix(), "directory": S_ISDIR(info.st_mode),
+                                 "bytes": info.st_size, "modified": info.st_mtime, "symlink": entry.is_symlink()})
                 except OSError:
                     pass
             return {"root": base.as_posix(), "folder": folder.as_posix(), "items": rows, "cut": len(rows) == 2000}

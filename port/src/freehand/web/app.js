@@ -1161,6 +1161,7 @@ function setWorking(on) {
 }
 
 function tick() {
+  if (view.replaying) return;
   const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
   const title = titles[titles.length - 1];
   const label = liveLabel();
@@ -1598,11 +1599,12 @@ function fillSay(node, text) {
 }
 const sayNode = (text, cls = "say") => fillSay(el("div", cls), text);
 
-function clockTime(ms) {
-  const d = new Date(ms);
-  const options = { hour: "2-digit", minute: "2-digit" };
-  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], options)
-    : d.toLocaleString([], { month: "short", day: "numeric", ...options });
+const clockHours = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const clockDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric",
+  hour: "2-digit", minute: "2-digit" });
+
+function clockTime(date) {
+  return (date.toDateString() === new Date().toDateString() ? clockHours : clockDate).format(date);
 }
 
 // Under a turn's answer: copy it, branch the conversation from here into a new chat, and when the turn ended.
@@ -1621,9 +1623,10 @@ function answerFoot(node, n, ended) {
   button("copy", "Copy", (e) => copy(node.dataset.raw || "", "reply copied", e.currentTarget));
   if (Number.isInteger(n) && n >= 0) button("branch", "Branch in new chat", () => branch(n));
   if (ended > 0) {
-    const time = el("time", "", clockTime(ended));
-    time.dateTime = new Date(ended).toISOString();
-    time.title = new Date(ended).toLocaleString();
+    const date = new Date(ended);
+    const time = el("time", "", clockTime(date));
+    time.dateTime = date.toISOString();
+    time.title = date.toLocaleString();
     foot.append(time);
   }
   node.append(foot);
@@ -2059,13 +2062,20 @@ function drawHistory(history, busy = false) {
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
 function renderMarkdown(node, text) {
-  const selected = getSelection();
-  if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
-    clearTimeout(node._renderTimer);
-    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
+  clearTimeout(node._renderTimer);
+  // Checking the document selection can lay out the transcript again during replay of detached replies.
+  if (node.isConnected) {
+    const selected = getSelection();
+    if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
+      node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
+      return;
+    }
+  }
+  if (!node.hasChildNodes()) {
+    node.innerHTML = markdown(text);
+    bindReplyImages(node);
     return;
   }
-  clearTimeout(node._renderTimer);
   const template = document.createElement("template");
   template.innerHTML = markdown(text);
   // Moving a live image into a template's inert document restarts its load, even if its src is unchanged.
