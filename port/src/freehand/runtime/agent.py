@@ -588,8 +588,9 @@ class ModelError(Exception):
         if self.status == 422:
             # Only content-schema diagnostics identify the edited history, not tool definitions or model settings.
             message = error_detail(self.body)
-            return bool(re.search(r"\b(?:messages|input)(?:\[\d+\]|\.\d+)\.content\b", message, re.I)
-                        and re.search(r"\b(?:missing field|invalid type|unknown variant|unknown field)\b", message, re.I))
+            return bool(re.search(r"\b(?:messages|input)(?:\[\d+\]|\.\d+)(?:\.content)?(?=\s|:|$)", message, re.I)
+                        and re.search(r"\b(?:missing field|invalid type|unknown variant|unknown field)\b",
+                                      message, re.I))
         # A gateway can accept the HTTP request and reject its tool history inside the stream.
         if self.status != 200 or self.code not in ("validation_error", "invalid_request_error"):
             return False
@@ -608,6 +609,8 @@ def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
     if isinstance(exc, StreamInterrupted):
         return "the connection was cut before the reply was finished"
+    if isinstance(exc, _providers.StreamStalled):
+        return f"the service did not answer in time ({exc})"
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return "the service did not answer in time"
     if isinstance(exc, urllib.error.URLError):
@@ -1790,9 +1793,11 @@ class Agent:
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
-                if (((exc.status in (400, 422) and re.search(r"image|vision|multimodal", exc.body, re.I))
-                     or (exc.status == 200 and image_input_error(exc.body)))
-                        and self.provider.strip_images(self.items)):
+                image_rejected = ((exc.status in (400, 422)
+                                   and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
+                                        or image_input_error(exc.body)))
+                                  or (exc.status == 200 and image_input_error(exc.body)))
+                if image_rejected and self.provider.strip_images(self.items):
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.
                     # strip_images already leaves the existing rejection marker in place of each image.

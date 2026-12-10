@@ -73,6 +73,10 @@ class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
 
 
+class StreamStalled(TimeoutError):
+    """The connection stayed alive on keep-alives, but no part of the reply came within the idle limit."""
+
+
 def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
     """(event, data) pairs from a server-sent-events byte stream."""
     event: str | None = None
@@ -127,10 +131,10 @@ def _call_with_cancel(agent: Any, call: Any) -> Any:
 
 
 class _CancelableIterator:
-    """Iterate a blocking stream on a helper thread, so cancel is seen between chunks (see _call_with_cancel)."""
+    """Keep SDK streams interruptible on Windows while their reader waits for the next reply event."""
 
-    def __init__(self, agent: Any, iterable: Any) -> None:
-        self.agent, self.iterable = agent, iterable
+    def __init__(self, agent: Any, iterable: Any, watch: _StallWatch) -> None:
+        self.agent, self.iterable, self.watch = agent, iterable, watch
         self.queue: queue.Queue[Any] = queue.Queue()
         if os.name == "nt":
             threading.Thread(target=self._read, name="freehand-stream-reader", daemon=True).start()
@@ -138,6 +142,8 @@ class _CancelableIterator:
     def _read(self) -> None:
         try:
             for item in self.iterable:
+                if self.watch.fired:
+                    return
                 self.queue.put(item)
         except BaseException as exc:          # noqa: BLE001
             self.queue.put(exc)
@@ -152,6 +158,7 @@ class _CancelableIterator:
             cancel = getattr(self.agent, "_cancel", None)
             if cancel is not None and cancel.is_set():
                 raise OSError("cancelled")
+            self.watch.ended()
             try:
                 item = self.queue.get(timeout=.1)
             except queue.Empty:
@@ -170,13 +177,16 @@ class _CancelableLines:
     with a timeout lets the agent's thread notice its cancellation and leave the reader to the socket timeout.
     """
 
-    def __init__(self, agent: Any, lines: Any, aborted: threading.Event) -> None:
-        self.agent, self.lines, self.queue, self.aborted = agent, lines, queue.Queue(), aborted
+    def __init__(self, agent: Any, lines: Any, aborted: threading.Event, watch: _StallWatch) -> None:
+        self.agent, self.lines, self.aborted, self.watch = agent, lines, aborted, watch
+        self.queue: queue.Queue[Any] = queue.Queue()
         threading.Thread(target=self._read, name="freehand-stream-reader", daemon=True).start()
 
     def _read(self) -> None:
         try:
             for line in self.lines:
+                if self.aborted.is_set():
+                    return
                 self.queue.put(line)
         except BaseException as exc:          # noqa: BLE001  (handed to the reading thread)
             self.queue.put(exc)
@@ -189,6 +199,9 @@ class _CancelableLines:
             if cancel is not None and cancel.is_set():
                 self.aborted.set()
                 raise StreamInterrupted("the turn was cancelled")
+            if self.watch.fired:
+                self.aborted.set()
+                raise self.watch.error()
             try:
                 item = self.queue.get(timeout=.1)
             except queue.Empty:
@@ -272,6 +285,16 @@ def _retry_after(headers: Any) -> float | None:
 def response_timeout(agent: Any) -> float:
     value = agent.cfg.get("stream_idle_timeout_ms")
     return max(0.001, float(300000 if value is None else value) / 1000)
+
+
+# Providers can send keep-alives for minutes while generating long tool arguments or omitting thinking text.
+# Give those connections extra time to make progress.
+KEEPALIVE_GRACE = 4
+
+
+def stall_timeout(agent: Any) -> float:
+    """Seconds a stream may carry keep-alives without any part of the reply."""
+    return response_timeout(agent) * KEEPALIVE_GRACE
 
 
 def image_mime(data: bytes) -> str:
@@ -519,14 +542,19 @@ class Responses:
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
+            watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
                 ws.send_json(request)
+                watch.start()
                 while True:
                     try:
                         d = ws.recv_json()
                     except (ws_mod.Closed, OSError) as exc:
+                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                            raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
+                    watch.data()
                     if not isinstance(d, dict):
                         continue
                     kind = str(d.get("type") or "")
@@ -577,6 +605,7 @@ class Responses:
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
             finally:
+                watch.stop()
                 with lock:
                     state["open"] = False
                 agent._steer = None
@@ -662,14 +691,15 @@ class _SocketTracker:
                 self._threads.add(thread_id)
         return sock
 
-    def abort(self) -> None:
+    def abort(self, *, cancel_io: bool = True) -> None:
         with self._lock:
             self._aborted = True
             live, threads = list(self._socks), list(self._threads)
         for sock in live:
             _abort_socket(sock)
-        for thread_id in threads:
-            _cancel_windows_io(thread_id)
+        if cancel_io:
+            for thread_id in threads:
+                _cancel_windows_io(thread_id)
 
     def __enter__(self) -> _SocketTracker:
         setter = getattr(self.agent, "_set_abort", None)
@@ -681,6 +711,75 @@ class _SocketTracker:
         setter = getattr(self.agent, "_set_abort", None)
         if setter is not None:
             setter(None)
+
+
+_KEEPALIVE_DATA = re.compile(rb'data:\s*\{\s*"type"\s*:\s*"(?:ping|keepalive)"')
+
+
+class _StallWatch:
+    """Close the request's sockets when the deadline for reply data expires.
+
+    Each byte of a keep-alive resets the socket timeout. Only reply data renews this deadline.
+    """
+
+    def __init__(self, tracker: _SocketTracker, limit: float) -> None:
+        self._tracker, self._limit = tracker, limit
+        self._seen = time.monotonic()
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self.fired = False
+
+    def data(self) -> None:
+        with self._lock:
+            self._seen = time.monotonic()
+
+    def lines(self, lines: Any) -> Iterator[bytes]:
+        """The lines of an SSE body, counting as data the `data:` lines of everything but a ping or keepalive event."""
+        for raw in lines:
+            if raw.startswith(b"data:") and not _KEEPALIVE_DATA.match(raw):
+                self.data()
+            yield raw
+        self.ended()
+
+    def ended(self) -> None:
+        """The stream ended without an error: a socket cut here can read as a clean end of the body."""
+        if self.fired:
+            raise self.error()
+
+    def error(self) -> StreamStalled:
+        return StreamStalled(f"only keep-alives and no reply data for {self._limit:g} s")
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                if self._done.is_set():
+                    return
+                left = self._seen + self._limit - time.monotonic()
+                if left <= 0:
+                    self.fired = True
+                    break
+            if self._done.wait(left):
+                return
+        # The Windows connection setup thread may have exited and its thread ID may have been reused.
+        self._tracker.abort(cancel_io=False)
+
+    def start(self) -> _StallWatch:
+        self.data()
+        threading.Thread(target=self._run, name="stream-stall-watch", daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._done.set()
+
+    def __enter__(self) -> _StallWatch:
+        return self.start()
+
+    def __exit__(self, _kind: Any, exc: Any, _tb: Any) -> None:
+        self.stop()
+        # A failure the service reported is kept; anything else after the cut is the cut itself.
+        if self.fired and isinstance(exc, Exception) and not isinstance(exc, (StreamFailure, HTTPStatusError)):
+            raise self.error() from None
 
 
 def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
@@ -807,7 +906,8 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     aborted = threading.Event()
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
-                            return read_stream(_CancelableLines(agent, resp, aborted))
+                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                                return read_stream(watch.lines(_CancelableLines(agent, resp, aborted, watch)))
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)
@@ -815,8 +915,7 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                         finally:
                             if aborted.is_set() and os.name == "nt":
                                 # HTTPResponse.close() waits for the reader thread's buffered-read lock, which is
-                                # still blocked in recv(); a daemon close lets the turn return (the reader ends with
-                                # the server's own socket timeout).
+                                # still blocked in recv(). A daemon close lets the turn return while the read ends.
                                 closer = resp.close
                                 resp.close = lambda: None           # type: ignore[method-assign]
                                 threading.Thread(target=closer, name="freehand-stream-close", daemon=True).start()
@@ -1060,17 +1159,22 @@ class Chat:
                                                   "parameters": t["parameters"]}} for t in specs]
 
     @staticmethod
-    def normalize_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Repair known image wrappers on send; the editable transcript keeps the original attachments."""
-        def image(block: Any) -> Any:
-            if not isinstance(block, dict) or block.get("type") not in ("image_url", "input_image", "image"):
+    def normalize_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Repair known content-part wrappers on send; the editable transcript keeps the original attachments
+        and block names."""
+        def part(block: Any) -> Any:
+            if not isinstance(block, dict):
                 return block
-            kind = block["type"]
+            kind = block.get("type")
+            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+            if kind in ("input_text", "output_text") and isinstance(block.get("text"), str):
+                return {"type": "text", "text": block["text"], **cache}
+            if kind not in ("image_url", "input_image", "image"):
+                return block
             raw = block.get("image_url")
             if (kind == "image_url" and isinstance(raw, dict)
                     and isinstance(raw.get("url"), str) and raw["url"]):
                 return block
-            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
             detail = block.get("detail")
             if kind == "image":
                 source = block.get("source")
@@ -1090,9 +1194,10 @@ class Chat:
                 if detail in ("auto", "low", "high"):
                     url["detail"] = detail
                 return {"type": "image_url", "image_url": url, **cache}
-            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.", **cache}
+            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.",
+                    **cache}
 
-        return [{**m, "content": [image(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
+        return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
     def body(self, agent: Any) -> dict[str, Any]:
@@ -1102,7 +1207,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_images(agent.items):
+        for it in self.normalize_parts(agent.items):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1637,29 +1742,44 @@ class Anthropic:
         points = self.cache_points(agent.request_ends, params["messages"])
         agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
         wire = {**params, "messages": mark_cache_points(params["messages"], points)} if points else params
+        abandoned = False
+
+        def close_client() -> None:
+            with contextlib.suppress(Exception):
+                client.close()
+
         try:
             with _SocketTracker(agent) as tracker:
                 _hook_httpx_sockets(client, tracker)
                 stream_cm = client.beta.messages.stream(**wire)
                 stream = _call_with_cancel(agent, stream_cm.__enter__)
-                abandoned = False
+                watch = _StallWatch(tracker, stall_timeout(agent))
                 try:
                     agent._response_started = True
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
-                        for event in _CancelableIterator(agent, stream):
-                            self.relay(agent, event, kinds)
+                        # The SDK consumes ping events and SSE comments before yielding reply events.
+                        with watch:
+                            for event in _CancelableIterator(agent, stream, watch):
+                                watch.data()
+                                self.relay(agent, event, kinds)
+                            watch.ended()
                         msg = stream.get_final_message()
                     finally:
                         agent._resp = None
                 except BaseException:
-                    abandoned = bool(getattr(agent, "_cancel", None) and agent._cancel.is_set())
+                    cancel = getattr(agent, "_cancel", None)
+                    abandoned = (os.name == "nt" and watch.fired) or (cancel is not None and cancel.is_set())
                     raise
                 finally:
                     if abandoned:
-                        threading.Thread(target=lambda: stream_cm.__exit__(None, None, None),
-                                         name="freehand-anthropic-close", daemon=True).start()
+                        def close_stream() -> None:
+                            with contextlib.suppress(Exception):
+                                stream_cm.__exit__(None, None, None)
+                            close_client()
+
+                        threading.Thread(target=close_stream, name="freehand-anthropic-close", daemon=True).start()
                     else:
                         stream_cm.__exit__(None, None, None)
         except anthropic.APIStatusError as exc:
@@ -1676,10 +1796,8 @@ class Anthropic:
             agent._check_cancel()                 # a stream closed by cancel() surfaces as some transport error
             raise
         finally:
-            try:
-                client.close()
-            except Exception:  # noqa: BLE001
-                pass
+            if not abandoned:
+                close_client()
         data = msg.to_dict()
         if not data.get("stop_reason"):
             # The SDK assembles whatever arrived: a stream cut before message_delta/message_stop (a dropped connection,
