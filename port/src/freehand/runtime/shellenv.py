@@ -1,7 +1,7 @@
 """The environment bash commands get (`shell_environment_policy`). Standard library only.
 
-Freehand does not sandbox commands, so this is not a security boundary; it keeps API keys and tokens out of commands
-for people who ask for that, so the model does not see them in a command's output by accident.
+Filtering environment variables keeps credential values out of command output by default. Host filesystem
+permissions stay those of the process running the command.
 """
 from __future__ import annotations
 
@@ -15,17 +15,16 @@ CORE_ENV = {"HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "T
             "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
             "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)",
             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}
-DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*")
+DEFAULT_ENV_EXCLUDES = ("*KEY*", "*SECRET*", "*TOKEN*", "*PASSWORD*", "*CREDENTIAL*")
 
 
 def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) -> dict[str, str]:
     """Subprocess environment filtering according to `shell_environment_policy`.
 
-    Defaults to inherit="all" with ignore_default_excludes=True so user workflows keep working out of the box;
-    setting ignore_default_excludes=False drops variables matching *KEY*, *SECRET*, *TOKEN* (case-insensitive).
+    Inherit the normal development environment, filtering credential names unless explicitly opted out.
     """
-    if not isinstance(env_policy, dict) or not env_policy:
-        return dict(env)
+    if not isinstance(env_policy, dict):
+        env_policy = {}
     inherit = str(env_policy.get("inherit") or "all").lower()
     if inherit == "none":
         out: dict[str, str] = {}
@@ -33,7 +32,7 @@ def filter_env(env: dict[str, str], env_policy: dict[str, Any] | None = None) ->
         out = {k: v for k, v in env.items() if k.upper() in CORE_ENV}      # Windows spells Path/SystemRoot as it likes
     else:
         out = dict(env)
-    ignore_defaults = env_policy.get("ignore_default_excludes", True)
+    ignore_defaults = env_policy.get("ignore_default_excludes", False)
     excludes = list(DEFAULT_ENV_EXCLUDES) if ignore_defaults is False else []
     excludes += [str(p) for p in (env_policy.get("exclude") or []) if isinstance(p, str)]
     if excludes:

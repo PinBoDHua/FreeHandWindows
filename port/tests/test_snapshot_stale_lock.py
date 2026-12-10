@@ -101,7 +101,7 @@ def test_timeout_cleans_up_lock_and_recovers_on_next_checkpoint(tmp_path, monkey
     assert (work / "a.txt").read_text() == "v3\n"
 
 
-def test_repeated_timeouts_disable_snapshots_permanently(tmp_path, monkeypatch):
+def test_snapshots_can_recover_after_repeated_timeouts(tmp_path, monkeypatch):
     _, snaps = _setup(tmp_path)
     assert snaps.checkpoint("initial")
 
@@ -109,7 +109,7 @@ def test_repeated_timeouts_disable_snapshots_permanently(tmp_path, monkeypatch):
     real_run = subprocess.run
 
     def always_timeout(cmd, *args, **kwargs):
-        if "add" in cmd:
+        if "add" in cmd and calls["count"] < 2:
             calls["count"] += 1
             raise subprocess.TimeoutExpired(cmd, snapshots.TIMEOUT_S)
         return real_run(cmd, *args, **kwargs)
@@ -118,9 +118,10 @@ def test_repeated_timeouts_disable_snapshots_permanently(tmp_path, monkeypatch):
     assert snaps.checkpoint("slow 1") is None
     assert snaps.disabled and "until the next checkpoint succeeds" in snaps.disabled
     assert snaps.checkpoint("slow 2") is None
-    assert snaps.disabled and "for this session" in snaps.disabled
+    assert snaps.disabled and "until the next checkpoint succeeds" in snaps.disabled
     assert calls["count"] == 2
-    assert snaps.checkpoint("slow 3") is None
+    assert snaps.checkpoint("recovered")
+    assert snaps.disabled is None
     assert calls["count"] == 2
 
 

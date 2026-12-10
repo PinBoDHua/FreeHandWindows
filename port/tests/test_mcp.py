@@ -230,7 +230,8 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     assert "<mcp_servers>" in first and "\n- files\n" in first
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]          # no tool was added
     output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
-    assert output.startswith("from the model | roots: -32601 | token: secret-1\n[exit 0")
+    assert output.startswith("from the model | roots: -32601 | token: \n[exit 0")
+    assert "secret-1" not in output
 
 
 def test_persistent_server_timeout_reports_mcp_error(tmp_path, capsys):

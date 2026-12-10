@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from freehand.runtime import host
 from freehand.runtime.agent import write_json
@@ -100,7 +100,6 @@ class Snapshots:
         self.workdir = workdir
         self.disabled: str | None = None
         self._permanent_disabled = False
-        self._consecutive_timeouts = 0
         self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
@@ -137,7 +136,7 @@ class Snapshots:
                 finally:
                     self._held = 0
 
-    def _git(self, *args: str, check: bool = True) -> str:
+    def _git(self, *args: str, check: bool = True, stream: BinaryIO | None = None) -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
         # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
@@ -146,12 +145,14 @@ class Snapshots:
         if self._ignore_case is None:
             self._ignore_case = ignores_case(self.workdir)
         case = ["-c", "core.ignorecase=true"] if self._ignore_case else []
+        storage = ["-c", "core.looseCompression=1", "-c", "core.fsyncMethod=batch"] if host.IS_WINDOWS else []
         with self._locked():
             try:
                 out = subprocess.run(
-                    [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
+                    [*GIT, *case, *storage, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}",
+                     *IDENTITY, *args],
                     cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
-                    env=env, stdin=subprocess.DEVNULL)
+                    env=env, stdin=stream if stream is not None else subprocess.DEVNULL)
             except FileNotFoundError:
                 self._permanent_disabled = True
                 raise SnapshotError("git is not installed") from None
@@ -173,7 +174,8 @@ class Snapshots:
 
     def _commit(self, message: str) -> str:
         with self._locked():
-            if not (self.git_dir / "HEAD").exists():
+            initial = not (self.git_dir / "HEAD").exists()
+            if initial:
                 self._git("init", "-q")
                 (self.git_dir / "info").mkdir(exist_ok=True)
                 with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
@@ -184,10 +186,54 @@ class Snapshots:
             self._exclude_freehand_files()
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
-            unborn = [p for p in self._leave_out_large() if not self._has_commit(p)]
+            nested, files = self._leave_out_large()
+            unborn = [p for p in nested if not self._has_commit(p)]
+            if (initial and host.IS_WINDOWS and not nested and len(files) >= 128
+                and not (self.git_dir / "objects" / "info" / "alternates").exists()
+                and all(Path(p).name.lower() != ".gitattributes" for p in files)
+                and self._pack_first_snapshot(message, files)):
+                return self._git("rev-parse", "HEAD").strip()
             self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn))
             self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
             return self._git("rev-parse", "HEAD").strip()
+
+    def _pack_first_snapshot(self, message: str, files: list[str]) -> bool:
+        """Import ordinary files in one pack instead of creating a loose object per file on Windows."""
+        branch = self._git("symbolic-ref", "HEAD").strip()
+        body = message.encode("utf-8")
+        checked_directories = {self.workdir}
+        with tempfile.TemporaryFile() as stream:
+            stream.write(f"commit {branch}\ncommitter freehand <freehand@localhost> {int(time.time())} +0000\n"
+                         f"data {len(body)}\n".encode())
+            stream.write(body + b"\n")
+            for path in files:
+                file = self.workdir / path
+                try:
+                    for parent in file.parents:
+                        if parent in checked_directories:
+                            break
+                        if parent.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            return False
+                        checked_directories.add(parent)
+                    mode = file.lstat()
+                    if not stat.S_ISREG(mode.st_mode) or mode.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        return False
+                    with file.open("rb") as source:
+                        content = source.read(MAX_FILE_BYTES + 1)
+                except OSError:
+                    return False
+                if len(content) > MAX_FILE_BYTES:
+                    return False
+                quoted = json.dumps(path, ensure_ascii=False)
+                stream.write(f"M 100644 inline {quoted}\ndata {len(content)}\n".encode())
+                stream.write(content + b"\n")
+            stream.write(b"\ndone\n")
+            stream.seek(0)
+            # Preserve the exact bytes subsequent checkpoints will see in this private repository.
+            self._git("config", "core.autocrlf", "false")
+            self._git("-c", "fastimport.unpackLimit=0", "fast-import", "--quiet", "--done", stream=stream)
+            self._git("read-tree", "HEAD")
+        return True
 
     def _freehand_paths_in_workdir(self) -> list[str]:
         """Freehand's own folders when they are inside the working directory, as gitignore-style patterns.
@@ -254,24 +300,42 @@ class Snapshots:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _leave_out_large(self) -> list[str]:
+    def _leave_out_large(self) -> tuple[list[str], list[str]]:
         """Files not in the snapshots yet that are larger than MAX_FILE_BYTES: excluded for good (see above).
-        Returns the nested git repositories not in the snapshots yet (listed as "name/")."""
+        Returns untracked nested repositories (listed as "name/") and the remaining small-file paths."""
         big, nested = [], []
+        files: dict[Path, list[str]] = {}
         for path in self._git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
             if path.endswith("/"):
                 nested.append(path)
-                continue
-            try:
-                if path and (self.workdir / path).stat().st_size > MAX_FILE_BYTES:
-                    big.append(path)
-            except OSError:
-                continue
+            elif path:
+                files.setdefault(Path(path).parent, []).append(path)
+        for parent, paths in files.items():
+            if host.IS_WINDOWS and len(paths) >= 8:
+                # On Windows the directory enumeration has size information for ordinary files.
+                wanted = {Path(path).name: path for path in paths}
+                try:
+                    with os.scandir(self.workdir / parent) as items:
+                        for item in items:
+                            path = wanted.get(item.name)
+                            if path and item.stat().st_size > MAX_FILE_BYTES:
+                                big.append(path)
+                except OSError:
+                    pass
+                else:
+                    continue
+            for path in paths:
+                try:
+                    if (self.workdir / path).stat().st_size > MAX_FILE_BYTES and path not in big:
+                        big.append(path)
+                except OSError:
+                    continue
         if big:
             with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
                 f.write("".join("/" + _literal(p) + "\n" for p in big))
         self.left_out = getattr(self, "left_out", 0) + len(big)
-        return nested
+        large = set(big)
+        return nested, [path for paths in files.values() for path in paths if path not in large]
 
     def checkpoint_async(self, label: str, then: Any, lock: Any = None) -> threading.Event:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
@@ -305,20 +369,10 @@ class Snapshots:
                 entries.append({"commit": commit, "label": label[:200], "time": time.time(),
                                 "owner": self.index.parent.name})
                 self._save(entries)
-        except SnapshotTimeout as exc:
-            self._consecutive_timeouts += 1
-            if self._consecutive_timeouts >= 2:
-                self._permanent_disabled = True
-                self.disabled = f"undo is off for this session: {exc}"
-            else:
-                self.disabled = f"undo is off until the next checkpoint succeeds: {exc}"
-            return None
         except (OSError, SnapshotError) as exc:
-            self._consecutive_timeouts = 0
             reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
             self.disabled = f"undo is off {reason}: {exc}"
             return None
-        self._consecutive_timeouts = 0
         self.disabled = None
         return commit
 

@@ -27,6 +27,66 @@ def test_the_shell_is_posix_bash_when_git_is_installed():
     assert "bash" in host.shell_label().lower()
 
 
+def test_find_git_bash_next_to_git_on_path(tmp_path, monkeypatch):
+    root = tmp_path / "Git with spaces"
+    (root / "cmd").mkdir(parents=True)
+    (root / "bin").mkdir()
+    (root / "cmd" / "git.exe").touch()
+    bash = root / "bin" / "bash.exe"
+    bash.touch()
+    monkeypatch.delenv("FREEHAND_BASH", raising=False)
+    monkeypatch.setenv("PATH", str(root / "cmd"))
+    assert Path(host.bash_path()) == bash
+
+
+def test_explicit_bash_does_not_switch_to_powershell(monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    monkeypatch.setattr(host, "bash_path", lambda: None)
+    assert host.shell() == ("bash", "")
+    with pytest.raises(FileNotFoundError, match="Bash was selected"):
+        host.shell_command("echo hello")
+
+
+def test_windows_first_snapshot_packs_ordinary_files_and_leaves_ignored_content_out(tmp_path):
+    from freehand.snapshots import Snapshots
+
+    project, state = tmp_path / "project", tmp_path / "session"
+    project.mkdir()
+    state.mkdir()
+    for n in range(130):
+        (project / f"{n}.txt").write_bytes(f"entry {n}\r\n".encode())
+    (project / ".gitignore").write_text("ignored.txt\n")
+    (project / "ignored.txt").write_text("ignore me")
+    snapshots = Snapshots(state, project)
+    first = snapshots.checkpoint("first")
+    assert first and list((snapshots.git_dir / "objects" / "pack").glob("*.pack"))
+    assert "ignored.txt" not in snapshots._git("ls-tree", "-r", "--name-only", first).splitlines()
+    assert snapshots._git("cat-file", "-s", first + ":0.txt").strip() == "9"
+    (project / "0.txt").write_bytes(b"changed\r\n")
+    assert snapshots.checkpoint("second")
+
+
+def test_isolated_command_creates_and_removes_a_local_container(tmp_path, monkeypatch):
+    docker = tmp_path / "docker.exe"
+    docker.touch()
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("FREEHAND_SANDBOX_IMAGE", "freehand-tools:local")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    commands = []
+    monkeypatch.setattr(host.subprocess, "run", lambda argv, **kwargs: commands.append(argv))
+    with host.command_runner("echo hello", project, (tmp_path / "private",)) as argv:
+        assert argv[-3:-1] == ["start", "--attach"]
+    assert {"--network=none", "--cap-drop=ALL", "--user=65534:65534", "--read-only"} <= set(commands[0])
+    assert next(x for x in commands[0] if x.startswith("type=bind,")) == (
+        f"type=bind,source={project},target={host.to_posix_path(project)}"
+    )
+    assert commands[-1][-3:] == ["rm", "-f", argv[-1]]
+    with pytest.raises(host.IsolationError, match="outside Freehand's state"):
+        with host.command_runner("echo hello", tmp_path, (tmp_path / "private",)):
+            pytest.fail("A parent of the credential directory must never be mounted")
+
+
 def test_windows_paths_are_translated_for_bash():
     native = str(Path.home() / "My Files")
     posix = host.to_posix_path(native)

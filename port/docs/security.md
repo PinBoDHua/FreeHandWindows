@@ -1,9 +1,9 @@
 # Security model
 
-Freehand is a local tool that acts with your permissions. It has no sandbox and no approval prompt: you draw the
-boundary around Freehand, and inside it every decision is the model's.
+Freehand is a local tool. By default it acts with your permissions. Windows users can opt into
+[isolated model commands](windows.md#isolated-model-commands).
 
-- **Commands run as you.** Every command the model runs can read and write any file your account can, use the
+- **Host commands run as you.** A model command run directly on the host can read and write files your account can, use the
   network, and use your credentials (SSH keys, git, cloud CLIs). Nothing asks first, in the terminal, the browser or a
   headless run or an ACP client. A `pre_bash` hook in `~/.freehand/config.json` sees each command first and can
   refuse it.
@@ -16,16 +16,17 @@ boundary around Freehand, and inside it every decision is the model's.
   can.
 - **Opening a folder runs nothing from it.** Freehand reads a folder (git's file list for `@` mentions, the snapshots
   `/undo` uses) without running hooks or commands a repository's own `.git/config` names.
-- **Your environment is passed on.** Commands inherit your environment variables, API keys among them, unless
-  `shell_environment_policy` in `config.json` leaves them out (`{"ignore_default_excludes": false}` drops every
-  `*KEY*`, `*SECRET*` and `*TOKEN*` variable).
+- **Command environment.** By default the model's shell drops names matching `*KEY*`, `*SECRET*`, `*TOKEN*`,
+  `*PASSWORD*` or `*CREDENTIAL*`. `shell_environment_policy` can restrict what is inherited further or explicitly
+  opt into passing those variables.
 - **Undo is a convenience, not a backup.** `/undo` restores files in the working directory from per-turn snapshots.
   Files your `.gitignore` excludes, files over 1 MB, dependency and cache folders (`node_modules`, `.venv`, ...),
   anything outside the working directory and anything sent over the network are not covered.
 - **Local files.** On macOS and Linux, Freehand uses mode 0700 for `~/.freehand` and mode 0600 for
-  `~/.freehand/auth.json`, which holds sign-in credentials and saved API keys. On Windows, access follows the
-  directory's ACLs, inherited from your profile by default. Commands run as you and can read these files. Sessions
-  in `~/.freehand/sessions/` store conversation history in plain text, including any secret a command printed.
+  `~/.freehand/auth.json`, which holds sign-in credentials and saved API keys. Windows encrypts that store with
+  current-user DPAPI and migrates older stores on access. A process running as that Windows user can decrypt it.
+  `freehand doctor` checks the ACL of the state directory and local credential files. Session histories remain
+  readable as files and can include secrets that entered the conversation.
 - **The browser interface is local.** `freehand web` listens on 127.0.0.1 and answers only requests that carry the
   token in the address it prints. Whoever has that address while it runs can run commands as you.
 - **MCP servers are yours.** They come from your own `config.json` or, in ACP sessions, from the connected client,

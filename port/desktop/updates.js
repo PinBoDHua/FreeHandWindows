@@ -1,10 +1,12 @@
 // Release discovery is separate from installation: preview releases need not have a prerelease SemVer suffix.
 const semver = require("semver");
-const RELEASES = "https://github.com/microsoft/FreeHand/releases";
-const API = "https://api.github.com/repos/microsoft/FreeHand/releases";
+const UPSTREAM = "microsoft/FreeHand";
+const WINDOWS_PORT = "PinBoDHua/FreeHandWindows";
+const releaseRoot = (platform) => `https://github.com/${platform === "win32" ? WINDOWS_PORT : UPSTREAM}/releases`;
 
-async function publishedReleases(channel, request = fetch) {
+async function publishedReleases(channel, request = fetch, platform = process.platform) {
   if (!["preview", "stable"].includes(channel)) throw new Error("Invalid update channel");
+  const API = `https://api.github.com/repos/${platform === "win32" ? WINDOWS_PORT : UPSTREAM}/releases`;
   const response = await request(channel === "stable" ? `${API}/latest` : `${API}?per_page=100`, {
     headers: { Accept: "application/vnd.github+json", "User-Agent": "Freehand-desktop" },
     signal: AbortSignal.timeout(20000),
@@ -31,7 +33,9 @@ function installerNames(version, platform, arch, packageType) {
   if (platform === "darwin" && arch === "arm64") return [`Freehand-${version}-arm64.dmg`];
   if (platform === "darwin" && arch === "x64") return [`Freehand-${version}.dmg`];
   // The NSIS installer; a portable build cannot replace itself, so only its download link is offered.
-  if (platform === "win32" && arch === "x64") return [`Freehand-${version}-x64.exe`];
+  if (platform === "win32" && ["x64", "arm64"].includes(arch)) {
+    return [`Freehand-${version}-${arch}${packageType === "portable" ? "-portable" : ""}.exe`];
+  }
   if (platform === "linux" && arch === "x64") {
     if (packageType === "deb") return [`freehand-desktop_${version}_amd64.deb`];
     if (packageType === "rpm") return [`freehand-desktop-${version}.x86_64.rpm`];
@@ -43,7 +47,7 @@ function installerNames(version, platform, arch, packageType) {
 function installerURL(release, platform, arch, packageType) {
   const names = installerNames(release.tag_name.slice(1), platform, arch, packageType);
   for (const name of names) {
-    const url = `${RELEASES}/download/${release.tag_name}/${encodeURIComponent(name)}`;
+    const url = `${releaseRoot(platform)}/download/${release.tag_name}/${encodeURIComponent(name)}`;
     if (release.assets?.some((asset) => asset.name === name && asset.browser_download_url === url)) return url;
   }
   return null;
@@ -67,12 +71,13 @@ function prepareMacInstall(nativeUpdater, timeoutMs = 120000) {
   });
 }
 
-function createUpdates({ currentVersion, channel, platform, arch, packageType, macSigned,
+function createUpdates({ currentVersion, channel, platform, arch, packageType, macSigned, windowsSigned,
   getUpdater, showDialog, openExternal, callService, saveDrafts, prepareInstall, recoverService,
   releases = publishedReleases, text = (en) => en, isPostponed = () => false, postpone = () => {} }) {
 
   // "Later" means until the next version: remembering it keeps the startup check from asking on every launch.
   const postponed = (version) => !version ? false : isPostponed(version);
+  const updateChannel = platform === "win32" ? `latest-${arch}` : "latest";
   let pending = null, ready = null, autoUpdater = null, failed = false, prepared = false;
 
   function updater() {
@@ -82,7 +87,8 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       autoUpdater.autoDownload = false;
       autoUpdater.autoInstallOnAppQuit = false;
       autoUpdater.allowPrerelease = channel === "preview";
-      autoUpdater.channel = "latest";
+      autoUpdater.channel = updateChannel;
+      if (platform === "win32") autoUpdater.disableWebInstaller = true;
       // Setting channel enables downgrades in electron-updater, so override it afterwards.
       autoUpdater.allowDowngrade = false;
       autoUpdater.on("error", () => { failed = true; ready = null; });
@@ -105,7 +111,7 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       postpone(version);
       return { message: text("Update postponed.", "已推迟更新。") };
     }
-    await openExternal(url || `${RELEASES}/tag/${release.tag_name}`);
+    await openExternal(url || `${releaseRoot(platform)}/tag/${release.tag_name}`);
     return { message: text("Opened the official download. Finish tasks and close Freehand before replacing the app.",
       "已打开官方下载。更新前请等待任务完成并退出 Freehand。") };
   }
@@ -152,19 +158,23 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
 
   async function check(force = false) {
     if (ready) return install();
-    const release = latestRelease(await releases(channel), currentVersion, channel);
+    const release = latestRelease(await releases(channel, undefined, platform), currentVersion, channel);
     if (!release) return { message: text(`You're up to date on the ${channel} channel.`,
       `当前已是${channel === "preview" ? "预览" : "稳定"}渠道的最新版本。`) };
     if (!force && postponed(release.tag_name.slice(1))) {
       return { message: text("A newer Freehand is ready. Use Check for Updates when you are ready.",
         "有新版本可用。准备好后请使用“检查更新”。") };
     }
-    if ((platform === "darwin" && !macSigned) || platform === "win32"
+    const windowsManual = platform === "win32" && (!windowsSigned || packageType === "portable");
+    if ((platform === "darwin" && !macSigned) || windowsManual
       || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"
         ? text("This Mac build cannot install updates in place: a Developer ID signature is required.",
           "此 macOS 构建需要 Developer ID 签名才能直接安装更新。")
+        : platform === "win32" && packageType === "portable"
+          ? text("Download and replace the portable executable after closing Freehand.",
+            "请退出 Freehand 后下载并替换便携版可执行文件。")
         : platform === "win32"
           ? text("This Windows preview is not signed, so it updates from the official installer.",
             "此 Windows 预览版未签名，需通过官方安装包更新。")
@@ -174,8 +184,8 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       failed = false;
       const engine = updater();
       // Pin the metadata and downloads to the selected release, not GitHub's stable-only /latest redirect.
-      engine.setFeedURL({ provider: "generic", url: `${RELEASES}/download/${release.tag_name}/`,
-        channel: "latest", useMultipleRangeRequest: false });
+      engine.setFeedURL({ provider: "generic", url: `${releaseRoot(platform)}/download/${release.tag_name}/`,
+        channel: updateChannel, useMultipleRangeRequest: false });
       const found = await engine.checkForUpdates();
       if (!found || found.updateInfo.version !== release.tag_name.slice(1)) throw new Error("Missing update metadata");
       if (platform === "darwin" && found.updateInfo.freehandMacSigned !== true) {
@@ -187,6 +197,10 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
       const expected = platform === "darwin"
         ? `Freehand-${version}${arch === "arm64" ? "-arm64" : ""}-mac.zip`
         : installerNames(version, platform, arch, packageType)[0];
+      if (platform === "win32" && (found.updateInfo.files?.length !== 1
+        || !installerURL(release, platform, arch, packageType))) {
+        throw new Error("Windows release metadata does not identify the matching installer.");
+      }
       // MacUpdater otherwise permits an Intel fallback when a broken feed omits the Apple Silicon ZIP.
       if (!found.updateInfo.files?.some((file) => file.url === expected && typeof file.sha512 === "string")) {
         throw new Error("Missing update for this architecture and package");

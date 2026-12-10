@@ -341,17 +341,33 @@ def read_json(path: Path, default: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+    with _publish_file(path) as tmp:
+        tmp.write_bytes(raw)
+    return raw
+
+
+@contextlib.contextmanager
+def _publish_file(path: Path) -> Iterator[Path]:
     # Several threads or processes can save one session file, and Windows refuses a rename over a file another
     # handle has open: a temporary name of its own and host.replace_file keep the write atomic there too.
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_bytes(raw)
     try:
+        yield tmp
         _host.replace_file(tmp, path)
-    except BaseException:
+    finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
-        raise
-    return raw
+
+
+_TRANSCRIPT_END = b"\n ]\n}\n"
+
+
+def _revision(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def src_hash(src: Path) -> str:
@@ -724,6 +740,10 @@ class Agent:
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
+        self._transcript_version: tuple[int, int, int, int] | None = None
+        self._transcript_owner: list[dict[str, Any]] | None = None
+        self._transcript_prefix: Any = None
+        self._backup_sha = ""
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
@@ -1000,21 +1020,48 @@ class Agent:
         return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
                 + "; nothing from that response was kept or run")
 
-    def save_transcript(self, good: bool = True) -> None:
+    def save_transcript(self, good: bool = True, *, appended: bool = False) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
-        self.saved_bytes = len(raw)
-        self.transcript_sha = sha(raw)
+        path = self.h / "transcript.json"
+        can_append = (appended and self._transcript_owner is self.items and self._transcript_prefix is not None
+                      and len(self.items) >= self.saved_len and _revision(path) == self._transcript_version)
+        if can_append and len(self.items) > self.saved_len:
+            # The user can edit this JSON directly. Copy its unchanged prefix to a new file, then publish atomically.
+            tail = json.dumps(self.items[self.saved_len:], indent=1, ensure_ascii=False)
+            tail = (",\n" + "\n".join(" " + line for line in tail.split("\n")[1:-1])).encode("utf-8")
+            with _publish_file(path) as tmp:
+                shutil.copyfile(path, tmp)
+                with tmp.open("r+b") as stream:
+                    stream.seek(-len(_TRANSCRIPT_END), os.SEEK_END)
+                    stream.write(tail + _TRANSCRIPT_END)
+            self._transcript_prefix.update(tail)
+            digest = self._transcript_prefix.copy()
+            digest.update(_TRANSCRIPT_END)
+            self.saved_bytes += len(tail)
+            self.transcript_sha = digest.hexdigest()
+        elif not can_append:
+            raw = write_json(path, {"items": self.items})
+            self.saved_bytes = len(raw)
+            self.transcript_sha = sha(raw)
+            self._transcript_prefix = hashlib.sha256(memoryview(raw)[:-len(_TRANSCRIPT_END)]) if self.items else None
+        self._transcript_version = _revision(path)
+        self._transcript_owner = self.items
         self.saved_len = len(self.items)
         self.meta["transcript_sha"] = self.transcript_sha
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
-            shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
+            backup = self.state_dir / "transcript.last_good.json"
+            if self.transcript_sha != self._backup_sha or not backup.exists():
+                with _publish_file(backup) as tmp:
+                    shutil.copyfile(path, tmp)
+                self._backup_sha = self.transcript_sha
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
         results, when the edit happened mid-turn through bash) are kept after the edited items."""
         p = self.h / "transcript.json"
+        if self._transcript_version is not None and _revision(p) == self._transcript_version:
+            return
         try:
             raw = p.read_bytes()
         except FileNotFoundError:
@@ -1512,18 +1559,24 @@ class Agent:
         cwd = self.cfg.get("workdir") or _host.default_workdir()
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
-        env = _host.shell_env(_shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy")))
-        env["FREEHAND_SESSION"] = str(self.h)
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
+        env = _host.shell_env(_shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy")))
+        env["FREEHAND_SESSION"] = str(self.h)
         t1 = now()
-        encoding = _host.shell_output_encoding()
-        with open(outfile, "wb") as f:
+        encoding = "utf-8" if _host.sandbox_image() else _host.shell_output_encoding()
+        with contextlib.ExitStack() as stack:
+            try:
+                private = (_auth.home().resolve(), self.h.resolve()) if _host.sandbox_image() else ()
+                argv = stack.enter_context(_host.command_runner(cmd, Path(cwd), private))
+            except (FileNotFoundError, _host.IsolationError) as exc:
+                return f"bash: {exc}"
+            self._check_cancel()
+            f = stack.enter_context(open(outfile, "wb"))
             f.write(f"$ {cmd}\n".encode(encoding, "replace"))
             f.flush()
-            argv = _host.shell_command(cmd)
             p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, env=env, **_host.group_kwargs())
             with self._cancel_lock:
@@ -1640,7 +1693,7 @@ class Agent:
         self.load_transcript_if_edited(when="between turns")
         self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
         self.journal("user", text=text, context_only=True)
-        self.save_transcript()
+        self.save_transcript(appended=True)
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None,
                clear_cancel: bool = True) -> tuple[str, str]:
@@ -1656,7 +1709,7 @@ class Agent:
             self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
             self.journal("user", text=text, images=len(images or []))
             self.meta["status"] = "running"
-            self.save_transcript()
+            self.save_transcript(appended=True)
             status, summary = self.run_turn(interactive=True)
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
@@ -1843,7 +1896,7 @@ class Agent:
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
-            self.save_transcript()
+            self.save_transcript(appended=True)
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.

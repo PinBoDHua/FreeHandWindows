@@ -23,6 +23,20 @@ def start(page, client, sid):
     page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)")
 
 
+def test_long_session_loads_recent_history_then_earlier_turns(client, chrome_page):
+    sid = create(client)
+    controller = client.hub.controller(sid)
+    for n in range(30):
+        controller.agent.journal("user", text=f"fixture message {n:03d}")
+        controller.agent.journal("assistant", text=f"fixture response {n:03d}")
+    start(chrome_page, client, sid)
+    assert chrome_page.eval("log.textContent.includes('fixture message 029')")
+    assert not chrome_page.eval("log.textContent.includes('fixture message 000')")
+    chrome_page.eval("log.querySelector('.older-history').click()")
+    chrome_page.wait_for("log.textContent.includes('fixture message 000')")
+    assert not chrome_page.eval("Boolean(log.querySelector('.older-history'))")
+
+
 def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
     sid = create(client)
     cwd = client.hub.cwd

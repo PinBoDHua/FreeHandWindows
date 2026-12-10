@@ -89,11 +89,12 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+def history(d: Path, *, start: int = 0, entries: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
-    asked = 0
+    entries = list(export.timeline(d)) if entries is None else entries
+    asked = sum(e["kind"] == "user" and not e.get("queued") for e in entries[:start])
     # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
     # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
     stored = iter(export.stored_images(d))
@@ -101,7 +102,7 @@ def history(d: Path) -> list[dict[str, Any]]:
     for ev in export.journal(d):
         if ev.get("kind") == "user" and int(ev.get("images") or 0):
             pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
-    for e in export.timeline(d):
+    for e in entries[start:]:
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -148,6 +149,14 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
     return out
+
+
+def recent_history(d: Path, turns: int) -> dict[str, Any]:
+    entries = list(export.timeline(d))
+    # Keep the immediately preceding model events with their own user message.
+    starts = [i for i, e in enumerate(entries) if e["kind"] == "user" and not e.get("queued")]
+    start = starts[-turns] if len(starts) > turns else 0
+    return {"history": history(d, start=start, entries=entries), "older_history": start > 0}
 
 
 def item_summary(item: Any) -> dict[str, Any]:

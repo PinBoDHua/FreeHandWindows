@@ -57,10 +57,13 @@ function browser(render = false) {
     const end = app.indexOf("// ---- state: the header");
     assert.ok(end > 0, "the end of the rendering code is not where it was");   // a slice to -1 ran the whole file
     vm.runInContext(app.slice(app.indexOf("const FOLDS_LIVE ="), end), context);
+  } else {
+    vm.runInContext(app.slice(app.indexOf("const historyPageSize ="), app.indexOf("// Toolbars and images")), context);
   }
 
   function request(url) {
-    const r = requests.find((entry) => entry.url === url && !entry.done);
+    const paths = /^\/api\/sessions\/[^/?]+$/.test(url) ? [`${url}?history_turns=24`, url] : [url];
+    const r = requests.find((entry) => paths.includes(entry.url) && !entry.done);
     assert.ok(r, `missing request: ${url}`);
     r.done = true;
     return r;

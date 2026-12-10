@@ -8,8 +8,7 @@ import threading
 import pytest
 
 from browser_ui import key
-from freehand import session
-from freehand.control import Controller
+from freehand import server, session
 from test_web_images import assert_fitted
 import test_web_timeline as timeline
 
@@ -24,13 +23,13 @@ def reply_images(page, tmp_path, monkeypatch):
     for name in (IMAGE, "second.png"):
         (tmp_path / name).write_bytes(png)
     requests = []
-    original = Controller.image_file
+    original = server.linked_file
 
     def read_image(controller, path):
         requests.append(path)
         return original(controller, path)
 
-    monkeypatch.setattr(Controller, "image_file", read_image)
+    monkeypatch.setattr(server, "linked_file", read_image)
     session.set_trust(tmp_path, True)
     page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
     page.wait_for("Boolean(view.session && view.state)")
@@ -102,14 +101,14 @@ def test_multiple_and_repeated_images_keep_their_own_nodes(page, reply_images):
 
 def test_pending_image_request_survives_more_streamed_text(page, reply_images, monkeypatch):
     started, release = threading.Event(), threading.Event()
-    original = Controller.image_file
+    original = server.linked_file
 
     def delayed(controller, path):
         started.set()
         assert release.wait(10), "test did not release the image request"
         return original(controller, path)
 
-    monkeypatch.setattr(Controller, "image_file", delayed)
+    monkeypatch.setattr(server, "linked_file", delayed)
     try:
         stream(page, f"![Chart]({IMAGE})")
         assert started.wait(3), "image was not requested during streaming"

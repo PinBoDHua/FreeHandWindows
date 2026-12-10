@@ -15,6 +15,8 @@
     "Collapse queued message": "收起排队消息",
     "Waiting messages": "待发送消息", "Queued for after this turn": "排队中，当前轮结束后发送",
     "Waiting to be sent": "等待发送",
+    "Load earlier messages": "加载更早的消息",
+    "Earlier messages can be loaded when the current turn finishes.": "当前轮结束后即可加载更早的消息。",
     ["This running service cannot queue a separate turn. Your message has not been sent. "
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough."]:
       "当前本地服务不支持排队到下一轮，消息尚未发送。请等待正在运行的任务结束后重启本地服务；仅刷新窗口不够。",

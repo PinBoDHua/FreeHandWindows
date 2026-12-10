@@ -605,11 +605,10 @@ def editor_command(path: str, text: str) -> list[str]:
         argv = [host.bash_path() or "bash", *argv]      # Git Bash scripts are not executable by CreateProcess
     lines = text.split("\n")
     line, col = len(lines), len(lines[-1]) + 1
-    found = shutil.which(argv[0])
+    found = host.resolve_program(argv[0])
     # by what it is: macOS's nano is pico under another name, and takes a line but no column
-    name = os.path.basename(os.path.realpath(found) if found else argv[0]).split(".")[0]   # vim.basic is vim
-    if found:
-        argv[0] = found                          # Windows: `code`/`cursor`/`zed` are .cmd shims, not startable by name
+    name = os.path.basename(os.path.realpath(found)).split(".")[0]   # vim.basic is vim
+    argv[0] = found
     if name in ("vim", "nvim", "gvim", "mvim"):
         argv.append("+normal! G$")
     elif name in ("vi", "nvi", "pico"):

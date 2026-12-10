@@ -1,0 +1,62 @@
+name: Signed Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Tag of the previous signed Windows release for the upgrade check
+        type: string
+        default: ''
+      draft:
+        description: Create a GitHub draft after both signed packages pass acceptance
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  packages:
+    uses: ./.github/workflows/windows-desktop.yml
+    with:
+      signed: true
+      baseline: ${{ inputs.baseline }}
+    secrets:
+      certificate: ${{ secrets.WIN_CSC_LINK }}
+      certificate_password: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+  draft:
+    if: inputs.draft && github.repository == 'PinBoDHua/FreeHandWindows'
+    needs: [ci, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: windows-signed-*
+          path: release
+          merge-multiple: true
+      - name: Draft signed packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: release
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("../port/desktop/package.json").version')
+          for arch in x64 arm64; do
+            test -s "Freehand-${version}-${arch}.exe"
+            test -s "Freehand-${version}-${arch}-portable.exe"
+            test -s "Freehand-${version}-${arch}.exe.blockmap"
+            test -s "latest-${arch}.yml"
+          done
+          tag="v$version"
+          existing=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
+          test -z "$existing" || test "$existing" = "$GITHUB_SHA"
+          sha256sum ./*.exe ./*.blockmap ./*.yml > SHA256SUMS-windows.txt
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Freehand Windows $version" \
+            ./*.exe ./*.blockmap ./*.yml SHA256SUMS-windows.txt

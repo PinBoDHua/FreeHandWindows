@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import freehand
+from freehand.runtime.agent import Agent, sha
 from fakes import (FakeResponses, call, developer_texts, expected_prompt, load_runtime, make_session, meta, run_runner,
                    say, send_sse, transcript)
 
@@ -33,6 +34,27 @@ def reply(handler, status, payload):
     handler.send_header("Content-Length", str(len(data)))
     handler.end_headers()
     handler.wfile.write(data)
+
+
+def test_incremental_transcript_preserves_json_edits_and_recovery(tmp_path):
+    agent = Agent(tmp_path)
+    agent.items = [{"role": "user", "content": "第一条"}]
+    agent.save_transcript()
+    path = tmp_path / "transcript.json"
+    agent.items.extend([{"role": "assistant", "content": "second\nline"}, {"role": "user", "content": "third"}])
+    agent.save_transcript(appended=True)
+    raw = path.read_bytes()
+    assert json.loads(raw)["items"] == agent.items
+    assert agent.transcript_sha == sha(raw)
+    backup = tmp_path / ".state" / "transcript.last_good.json"
+    assert backup.read_bytes() == raw
+    edit = [{"role": "user", "content": "external edit"}]
+    path.write_text(json.dumps({"items": edit}), encoding="utf-8")
+    agent.load_transcript_if_edited()
+    assert agent.items == edit
+    agent.save_transcript(appended=True)
+    assert json.loads(path.read_bytes())["items"] == edit
+    assert backup.read_bytes() == raw
 
 
 # ---- basics --------------------------------------------------------------------------------------------------------- #

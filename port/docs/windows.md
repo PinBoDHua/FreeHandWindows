@@ -1,7 +1,7 @@
 # Freehand on Windows
 
-Freehand runs natively on Windows 10 1809 (build 17763) or later, on x64. The CLI, the web interface and the desktop
-app are the same code as on macOS and Linux; this page describes what changes on Windows and what to do when a
+Freehand targets Windows 10 1809 (build 17763) or later on x64, and Windows 11 on ARM64. The CLI, web and desktop
+app use the same code as on macOS and Linux. This page describes what changes on Windows and what to do when a
 terminal or a command does not behave as expected.
 
 ## Install
@@ -43,12 +43,13 @@ native ones on this side of the VM boundary.
 
 1. `FREEHAND_BASH` (an explicit path to `bash.exe`);
 2. `bash` on `PATH`, except the WSL launcher in `System32`/`WindowsApps`;
-3. Git for Windows' installer locations (`%ProgramFiles%\Git`, `%LOCALAPPDATA%\Programs\Git`, Scoop, Chocolatey) and
-   its registry entry.
+3. Git for Windows registry entries, Bash alongside a `git.exe` on `PATH`, standard installer locations, and a
+   `Git` folder at the root of a fixed drive.
 
 If no bash is found, the tool runs **PowerShell** (`pwsh` when installed, else Windows PowerShell) and the runtime
 description tells the model so. Install Git for Windows for POSIX commands (`ls`, `grep`, `sed`, `&&`, heredocs,
-nohup, …). `FREEHAND_SHELL=bash|powershell|cmd` chooses explicitly.
+nohup, …). `FREEHAND_SHELL=bash|powershell|cmd` chooses explicitly. When Bash is explicitly selected, commands
+report missing Bash and point to `FREEHAND_BASH`.
 
 Command output is decoded in the shell's own encoding: Git Bash and PowerShell 7 write UTF-8, while Windows
 PowerShell 5.1 and cmd.exe use the console OEM code page. Non-ASCII output, localised error messages and file names
@@ -61,6 +62,24 @@ child it started (`taskkill /T /F`). The session's environment is filtered as on
 Paths the model sees are Windows paths (`D:\work`); inside bash `pwd` is the MSYS form (`/d/work`). Both name the same
 place, and the first message says `os: Windows ...` and `shell: bash (Git for Windows)` so the model knows which
 conventions to use.
+
+## Isolated model commands
+
+Set `FREEHAND_SANDBOX_IMAGE` before starting Freehand to run model shell commands with Docker Desktop's local Linux
+engine. Supply a locally installed image with `/bin/bash` and the project's tools. For example:
+
+```powershell
+docker pull debian:bookworm-slim
+$env:FREEHAND_SANDBOX_IMAGE = 'debian:bookworm-slim'
+freehand
+```
+
+Each command gets an unprivileged container, an ephemeral writable temporary directory and one writable bind mount
+of the session's workspace. The network and container root writes are disabled. Host model credentials, shell
+environment and Freehand state stay outside the container. Use the `/d/...` form of Windows paths in the container.
+Avoid workspace links to other host data, and review workspace changes before running them outside isolation.
+If the engine, image or mount cannot be used, the command fails. Finish existing desktop or background tasks before
+switching modes. The integrated terminal, external console and user-installed hooks are local user actions.
 
 ## Interactive terminal
 
@@ -108,8 +127,8 @@ emulation reparents out of the process tree, and the job also cleans them up whe
   (WinError 5/32) where other platforms replace it at once, so a save waits for the reader instead of failing; each
   writer uses a temporary name of its own, so two saves of one session cannot publish each other's bytes.
 - File lists shown to the page and `@` completion use `/` separators on every platform.
-- A Windows account protects `~/.freehand` with its profile ACLs; `stat` mode bits (`0600`) are a POSIX concept and
-  `freehand doctor` reports the ACL situation instead.
+- Windows encrypts `auth.json` using current-user DPAPI and migrates older stores on access. `freehand doctor`
+  verifies the ACL of the state directory and local credential files, including a custom `FREEHAND_HOME`.
 - Windows still limits a path to 260 characters unless `LongPathsEnabled` is on (registry
   `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, or the Group Policy for long paths) and the program is
   long-path aware. `freehand doctor` reports the setting, so a deep project that fails in Git or Python has a visible
@@ -132,7 +151,7 @@ for the editors the file actions open (`code`, `cursor`, `windsurf`, `zed`).
 
 ## Desktop app
 
-`desktop/package.json` builds all three platforms. The Windows target is an NSIS installer and a portable executable:
+The Windows targets are an NSIS installer and a portable executable:
 
 ```powershell
 cd desktop
@@ -140,6 +159,9 @@ npm install
 npm run bundle:cli     # PyInstaller CLI into desktop/runtime/freehand/freehand.exe (needs uv; Python 3.12)
 npm run dist -- --win --x64 --publish never
 ```
+
+On a native ARM64 runner, use ARM64 Node and `--arm64`. The CLI build uses ARM64 Python 3.13 there, and the packaging
+hook checks that the CLI's PE architecture matches Electron's.
 
 `desktop/main.js` looks for `resources\freehand\freehand.exe` in a packaged build and for `.venv\Scripts\freehand.exe`
 in a development checkout. The bundled CLI is the same program the terminal runs; sessions and credentials are shared.
@@ -150,12 +172,15 @@ The desktop and `freehand web --background` share one background service per Fre
 terminal keeps that service running during an update. If startup fails, the launcher reports the exit status and
 points to `~/.freehand/web.log`.
 
-Code signing is not configured for the preview builds: Windows SmartScreen may show an "unrecognized app" warning, as
-with the unsigned macOS and Linux previews.
+Windows update discovery uses the [Windows port's releases](https://github.com/PinBoDHua/FreeHandWindows/releases).
+Signed NSIS installations verify package integrity and the publisher's Authenticode signature before updating.
+Unsigned previews and portable packages open the download for their own architecture and package type. Install a
+build from this repository once when moving from an older build that used the upstream feed.
 
-Because a preview build is unsigned, an update is installed from the official NSIS download: the update dialog links
-the matching `Freehand-<version>-x64.exe` (or the release page when that asset is missing) instead of promising an
-in-place update. The portable build keeps one staged CLI runtime per build; older copies are removed after a week.
+The root **Signed Windows release** workflow requires the repository's `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`
+secrets for signed packages. It verifies the timestamped signatures and runs install, launch, upgrade and uninstall
+on both architectures before an optional draft. Supply the preceding signed tag as `baseline` for a cross-version
+upgrade test. The regular Windows CI job runs installer acceptance with unsigned packages on clean runners.
 
 Choosing **Later** remembers that version: the startup check stays quiet until you choose Check for Updates yourself
 or a newer release appears.
@@ -167,8 +192,8 @@ or a newer release appears.
 - Git cannot create a worktree whose folder name contains a double quote on Windows; Freehand's own worktrees use
   sanitised names and are unaffected.
 - The pipe fallback for a broken ConPTY does not give full-screen programs a terminal; commands and their output work.
-  Each line-mode tab keeps its unsent command while you switch tabs. When the shell stops reading, input is queued
-  within a fixed limit so other terminals stay responsive.
+  Choose **Open console** in a line-mode tab to run full-screen programs in a separate Windows console. Each line-mode
+  tab keeps unsent input while you switch tabs and bounds queued input when the shell stops reading.
 - Ctrl-C in an interactive Git Bash works through winpty; `Ctrl-Break` is mapped to an interrupt for the local web
   server.
 

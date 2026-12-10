@@ -227,10 +227,15 @@ jobs:
       - run: npm run test:updates
         working-directory: port/desktop
 
+  windows-desktop:
+    needs: [scope, quality]
+    if: needs.scope.outputs.full == 'true'
+    uses: ./.github/workflows/windows-desktop.yml
+
   result:
     name: CI result
     if: always()
-    needs: [scope, quality, core, browser, runtime-python39, install-script, desktop-dependencies]
+    needs: [scope, quality, core, browser, runtime-python39, install-script, desktop-dependencies, windows-desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

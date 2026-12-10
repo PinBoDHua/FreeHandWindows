@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Build the CLI that ships inside the desktop app, on any platform. PyInstaller needs a Python that it supports, so
-// uv provisions 3.12; the application itself stays stdlib-only and runs on that interpreter.
+// Use a native interpreter for each packaged target, including Windows ARM64.
 const { spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -8,6 +8,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const root = path.resolve(__dirname, "..", "..");
+const python = process.platform === "win32" && process.arch === "arm64" ? "3.13" : "3.12";
 const dist = path.join(root, "desktop", "runtime");
 const work = path.join(root, "desktop", ".pyinstaller");
 fs.rmSync(dist, { recursive: true, force: true });
@@ -15,7 +16,7 @@ fs.rmSync(work, { recursive: true, force: true });
 
 // A wheel cached for this directory can predate source edits without a version bump.
 const args = [
-  "run", "--no-project", "--python", "3.12", "--with-editable", ".", "--with", "pyinstaller", "pyinstaller",
+  "run", "--no-project", "--python", python, "--with-editable", ".", "--with", "pyinstaller", "pyinstaller",
   "--noconfirm", "--clean", "--onedir", "--name", "freehand",
   "--distpath", dist, "--workpath", work, "--specpath", work,
   "--collect-all", "freehand", "--collect-all", "anthropic",

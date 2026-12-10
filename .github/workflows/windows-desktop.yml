@@ -1,0 +1,92 @@
+name: Windows desktop packages
+
+on:
+  workflow_call:
+    inputs:
+      signed:
+        type: boolean
+        default: false
+      baseline:
+        type: string
+        default: ''
+    secrets:
+      certificate:
+        required: false
+      certificate_password:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package and test Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    defaults:
+      run:
+        working-directory: port/desktop
+    env:
+      WINDOWS_ARCH: ${{ matrix.arch }}
+      WINDOWS_BASELINE: ${{ inputs.baseline }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          architecture: ${{ matrix.arch }}
+          cache: npm
+          cache-dependency-path: port/desktop/package-lock.json
+      - run: npm ci
+      - run: python ../.github/scripts/npm_audit.py
+      - name: Build unsigned CI packages
+        if: ${{ !inputs.signed }}
+        run: |
+          npm run dist -- --win "--$env:WINDOWS_ARCH" --publish never
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build signed release packages
+        if: inputs.signed
+        env:
+          WIN_CSC_LINK: ${{ secrets.certificate }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.certificate_password }}
+        run: |
+          if (-not $env:WIN_CSC_LINK) { throw 'Windows signing certificate is missing' }
+          $buildOptions = @('--win', "--$env:WINDOWS_ARCH", '--publish', 'never',
+            '--config.forceCodeSigning=true', '--config.extraMetadata.freehandWindowsSigned=true')
+          npm run dist -- @buildOptions
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify installation, upgrade, uninstall and portable launch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = node -p 'require("./package.json").version'
+          $parameters = @{ Architecture = $env:WINDOWS_ARCH; Version = $version }
+          if ('${{ inputs.signed }}' -eq 'true') { $parameters.RequireSignature = $true }
+          if ($env:WINDOWS_BASELINE) {
+            if ($env:WINDOWS_BASELINE -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$') {
+              throw 'Invalid Windows baseline tag'
+            }
+            $previous = "Freehand-$($env:WINDOWS_BASELINE.Substring(1))-$env:WINDOWS_ARCH.exe"
+            gh release download $env:WINDOWS_BASELINE --repo PinBoDHua/FreeHandWindows --pattern $previous --dir .
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $parameters.BaselineInstaller = $previous
+          }
+          .\scripts\verify-windows-install.ps1 @parameters
+          Move-Item -LiteralPath 'dist/latest.yml' -Destination "dist/latest-$env:WINDOWS_ARCH.yml"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-${{ inputs.signed && 'signed' || 'ci' }}-${{ matrix.arch }}
+          path: |
+            port/desktop/dist/Freehand-*.exe
+            port/desktop/dist/Freehand-*.exe.blockmap
+            port/desktop/dist/latest-${{ matrix.arch }}.yml
+          if-no-files-found: error

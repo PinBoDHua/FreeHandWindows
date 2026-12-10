@@ -131,13 +131,18 @@ def ensure(cwd: Path) -> dict[str, Any]:
 def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
     from freehand import __version__
     build = build_id()
+    sandbox = host.sandbox_image()
+    wrong_mode = "The local service is still using a different command isolation mode. Finish its work and retry."
     state = read_state()
     answer = ping(state) if state else None
     if answer is not None:
         reused = {"url": state["url"], "version": answer.get("version"), "reused": True, "stale": True}
-        if answer.get("build") == build:
+        same_mode = answer.get("sandbox", "") == sandbox
+        if answer.get("build") == build and same_mode:
             return {**reused, "version": __version__, "stale": False}
         if answer.get("busy"):
+            if not same_mode:
+                raise RuntimeError(wrong_mode)
             return reused
         # Older servers can exit before the shutdown response finishes arriving.
         try:                                              # idle and out of date: replaced
@@ -146,12 +151,16 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
             if exc.code != 409:
                 raise
             # A task started after the ping: keep tracking this server rather than starting a second one.
+            if not same_mode:
+                raise RuntimeError(wrong_mode) from exc
             return reused
         except (OSError, ValueError, RecursionError, http.client.HTTPException):
             pass
         end = min(deadline, time.monotonic() + STOP_TIMEOUT_S)
         while ping(state) is not None:
             if time.monotonic() >= end:
+                if not same_mode:
+                    raise RuntimeError(wrong_mode)
                 return reused
             time.sleep(0.1)
     # The previous socket may close just before its owner removes web.json and releases the lifetime lock.
@@ -160,6 +169,8 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
         if current and (answer is None or current != state):
             reply = ping(current)
             if reply is not None:
+                if reply.get("sandbox", "") != sandbox:
+                    raise RuntimeError(wrong_mode)
                 return {"url": current["url"], "version": reply.get("version"), "reused": True,
                         "stale": reply.get("build") != build}
         if time.monotonic() >= deadline:
@@ -181,7 +192,8 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
                                    stdout=log, stderr=log, **host.group_kwargs())
     while time.monotonic() < deadline:
         state = read_state()
-        if state and state.get("build") == build and ping(state) is not None:
+        reply = ping(state) if state and state.get("build") == build else None
+        if reply is not None and reply.get("sandbox", "") == sandbox:
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
         result = process.poll()
         if result is not None and (result != 0 or not host.is_locked(service_lock_path())):

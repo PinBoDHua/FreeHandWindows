@@ -5,8 +5,8 @@ The first sign-in registers this app with `client_id=dynamic_agent_client`; Open
 the user and workspace, which every later sign-in and refresh uses. The access token is a Bearer token for the normal
 `api.openai.com/v1/responses` endpoint and draws on the user's ChatGPT plan usage.
 
-Credentials live in $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600. Tokens are never
-logged or printed. Standard library only, Python 3.9+.
+Credentials live in $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600 and protected
+by the current user's DPAPI on Windows. Standard library only, Python 3.9+.
 """
 from __future__ import annotations
 
@@ -128,6 +128,35 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+_DPAPI_KEY = "windows_dpapi_v1"
+
+
+def _dpapi(data: bytes, *, decrypt: bool = False) -> bytes:
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buffer = ctypes.create_string_buffer(data)
+    source, result = Blob(len(data), ctypes.addressof(buffer)), Blob()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    transform = crypt32.CryptUnprotectData if decrypt else crypt32.CryptProtectData
+    transform.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    transform.restype = wintypes.BOOL
+    free = ctypes.WinDLL("kernel32").LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    if not transform(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise AuthError("Windows could not unlock this Freehand credential store. Use the Windows account that "
+                        "created it.") if decrypt else AuthError("Windows could not protect Freehand credentials.")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free(result.data)
+
+
 class Store:
     """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
 
@@ -137,12 +166,33 @@ class Store:
 
     def load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(_host.read_text_retry(self.path))
         except FileNotFoundError:
             data = {}
+        if _DPAPI_KEY in data:
+            if not _host.IS_WINDOWS:
+                raise AuthError("This Freehand credential store is protected by a Windows account. Sign in separately.")
+            data = json.loads(_dpapi(base64.b64decode(data[_DPAPI_KEY], validate=True), decrypt=True))
+        elif _host.IS_WINDOWS and data:
+            self._migrate_legacy()
         data.setdefault("active", None)
         data.setdefault("accounts", {})
         return data
+
+    def _migrate_legacy(self) -> None:
+        # A caller holding the credential lock will encrypt the store on its next write.
+        lock = _host.FileLock(self.root / "auth.lock", blocking=False)
+        if not lock.acquire():
+            return
+        try:
+            try:
+                current = json.loads(_host.read_text_retry(self.path))
+            except FileNotFoundError:
+                return
+            if current and _DPAPI_KEY not in current:
+                self.save(current)
+        finally:
+            lock.release()
 
     def _write_private(self, path: Path, text: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -164,7 +214,11 @@ class Store:
         os.chmod(path, 0o600)
 
     def save(self, data: dict[str, Any]) -> None:
-        self._write_private(self.path, json.dumps(data, indent=1) + "\n")
+        text = json.dumps(data, indent=1) + "\n"
+        if _host.IS_WINDOWS:
+            protected = base64.b64encode(_dpapi(text.encode("utf-8"))).decode("ascii")
+            text = json.dumps({_DPAPI_KEY: protected}) + "\n"
+        self._write_private(self.path, text)
 
     def host_id(self) -> str:
         """Opaque, stable, per-install ID (urn:uuid form), created once before the first sign-in."""

@@ -351,7 +351,7 @@ def test_safe_discovery_errors_keep_manual_model_entry(
     if not existing:
         page.eval("newConversation()")
     assert picker(page) == []
-    assert detail in page.eval("document.querySelector('.model-list .empty').textContent")
+    page.wait_for(f"document.querySelector('.model-list .empty')?.textContent.includes({json.dumps(detail)})")
     assert discovery.PRIVATE not in page.eval("document.body.textContent")
     page.eval("document.querySelector('.models input').value = 'private-model'; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")

@@ -4,11 +4,14 @@ const { EventEmitter } = require("node:events");
 const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMacInstall }
   = require("../desktop/updates");
 const base = "https://github.com/microsoft/FreeHand/releases";
+const windows = "https://github.com/PinBoDHua/FreeHandWindows/releases";
 function release(version = "0.2.0", changes = {}) {
   const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
     `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`, `Freehand-${version}-x64.exe`];
   return { tag_name: `v${version}`, draft: false, prerelease: true,
-    assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })), ...changes };
+    assets: [...names, `Freehand-${version}-arm64.exe`, `Freehand-${version}-x64-portable.exe`].map((name) => ({
+      name, browser_download_url: `${name.endsWith(".exe") ? windows : base}/download/v${version}/${name}`,
+    })), ...changes };
 }
 function fixture(options = {}) {
   const calls = [], answers = [], engine = new EventEmitter();
@@ -57,7 +60,11 @@ test("release requests are bounded and unauthenticated, with stable-only 404 han
     assert.equal(options.headers.Authorization, undefined);
     return { ok: true, json: async () => [release()] };
   };
-  assert.equal((await publishedReleases("preview", request))[0].tag_name, "v0.2.0");
+  assert.equal((await publishedReleases("preview", request, "linux"))[0].tag_name, "v0.2.0");
+  await publishedReleases("preview", async (url) => {
+    assert.equal(url, "https://api.github.com/repos/PinBoDHua/FreeHandWindows/releases?per_page=100");
+    return { ok: true, json: async () => [] };
+  }, "win32");
   assert.deepEqual(await publishedReleases("stable", async (url) => {
     assert.ok(url.endsWith("/latest")); return { status: 404 };
   }), []);
@@ -76,7 +83,8 @@ test("manual links select the exact architecture and package, never arbitrary as
   assert.ok(installerURL(release(), "linux", "x64", "rpm").endsWith(".x86_64.rpm"));
   assert.ok(installerURL(release(), "win32", "x64").endsWith("-x64.exe"));
   assert.equal(installerURL(release(), "linux", "arm64"), null);
-  assert.equal(installerURL(release(), "win32", "arm64"), null);
+  assert.ok(installerURL(release(), "win32", "arm64").endsWith("-arm64.exe"));
+  assert.ok(installerURL(release(), "win32", "x64", "portable").endsWith("-x64-portable.exe"));
   const malicious = release();
   malicious.assets.forEach((asset) => { asset.browser_download_url = "https://example.invalid/installer"; });
   assert.equal(installerURL(malicious, "darwin", "arm64"), null);
@@ -111,6 +119,19 @@ test("Windows opens the official installer download when the person accepts", as
   assert.match((await f.check()).message, /已打开官方下载/);
   assert.ok(f.calls.find(([name]) => name === "open")[1].endsWith("/Freehand-0.2.0-x64.exe"));
   assert.equal(f.count("updater"), 0);
+});
+
+test("a signed Windows ARM64 install uses only the port's matching NSIS update", async () => {
+  const f = fixture({ platform: "win32", arch: "arm64", windowsSigned: true });
+  f.engine.checkForUpdates = async () => ({
+    updateInfo: { version: "0.2.0", files: [{ url: "Freehand-0.2.0-arm64.exe", sha512: "fixture" }] },
+  });
+  f.answers.push(0, 0);
+  assert.match((await f.check()).message, /Restarting/);
+  assert.equal(f.engine.channel, "latest-arm64");
+  assert.equal(f.engine.disableWebInstaller, true);
+  assert.equal(f.calls.find(([name]) => name === "feed")[1].url, `${windows}/download/v0.2.0/`);
+  assert.equal(f.count("download"), 1);
 });
 
 test("a postponed version is not asked again at startup until the person checks", async () => {

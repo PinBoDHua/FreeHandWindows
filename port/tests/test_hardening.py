@@ -28,8 +28,8 @@ from freehand.snapshots import Snapshots
 def test_shell_environment_policy_filtering():
     base = {"PATH": "/usr/bin", "HOME": "/tmp/u", "OPENAI_API_KEY": "sk-1", "MY_TOKEN": "t",
             "AWS_SECRET_ACCESS_KEY": "s", "NORMAL_VAR": "ok"}
-    # default: inherit all
-    assert shellenv.filter_env(base, None) == base
+    assert shellenv.filter_env(base, None) == {"PATH": "/usr/bin", "HOME": "/tmp/u", "NORMAL_VAR": "ok"}
+    assert shellenv.filter_env(base, {"ignore_default_excludes": True}) == base
     # ignore_default_excludes=False scrubs *KEY*, *SECRET*, *TOKEN*
     scrubbed = shellenv.filter_env(base, {"inherit": "all", "ignore_default_excludes": False})
     assert "NORMAL_VAR" in scrubbed and "PATH" in scrubbed

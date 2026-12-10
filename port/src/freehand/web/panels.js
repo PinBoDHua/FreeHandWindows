@@ -492,9 +492,12 @@
   const bar = el("div", "term-bar"), termTabs = el("div", "term-tabs");
   const add = button("icon", tr("New terminal", "新建终端"), icon("plus"));
   const interrupt = button("quiet", tr("Send Ctrl-C", "发送 Ctrl-C"), "^C");
+  const external = button("quiet", tr("Open a separate Windows console", "打开独立 Windows 控制台"),
+    tr("Open console", "打开控制台"));
+  external.hidden = true;
   const clear = button("quiet", tr("Clear the screen", "清屏"), tr("Clear", "清屏"));
   const hide = button("icon", tr("Hide the terminal", "隐藏终端"), icon("down"));
-  bar.append(termTabs, add, el("span", "grow"), interrupt, clear, hide);
+  bar.append(termTabs, add, el("span", "grow"), external, interrupt, clear, hide);
   const screenNode = el("div", "terminal-screen");
   screenNode.setAttribute("role", "log");
   screenNode.setAttribute("aria-live", "off");
@@ -514,6 +517,9 @@
     const lineDrafts = new Map();
     const sending = new Map();
     const live = (version, sid) => version === revision && sid === view.session && !dock.hidden;
+    external.addEventListener("click", guard(async () => {
+      if (current?.mode === "line" && owner === view.session) await post("terminal-external", { session: owner });
+    }));
     const screen = new T.Screen(24, 80, (reply) => { if (current?.mode !== "line") send(reply); });
     function send(text) {
       if (!current || owner !== view.session) return Promise.resolve(false);
@@ -535,6 +541,7 @@
     }
     const name = (t, i) => t.name || `${tr("Terminal", "终端")} ${i + 1}`;
     function drawTermTabs() {
+      external.hidden = current?.mode !== "line";
       termTabs.replaceChildren(...list.map((t, i) => {
         const tab = el("span", `term-tab${t.id === current?.id ? " on" : ""}`);
         const pick = button("", "", name(t, i));

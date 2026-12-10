@@ -816,6 +816,12 @@ class Workbench:
             else:
                 run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
             return {"ok": True}
+        if action == "terminal-external":
+            require(sys.platform == "win32", "This action is available on Windows.", 409)
+            require(not self.closing, "The local service is closing.", 409)
+            subprocess.Popen(host.interactive_shell_command(), cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                             env=host.shell_env(dict(os.environ)), close_fds=True)
+            return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")

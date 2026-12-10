@@ -10,10 +10,12 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,8 +30,18 @@ _DRIVE_PATH = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
 
 # ---- shells -------------------------------------------------------------------------------------------------------- #
 def _git_bash_candidates() -> Iterator[Path]:
-    """Git for Windows' bash, in the places its installer, Scoop and Chocolatey put it."""
+    """Git for Windows installations registered on the machine or discoverable from PATH."""
     roots: list[Path] = []
+    import winreg
+
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            with contextlib.suppress(OSError):
+                with winreg.OpenKey(hive, r"SOFTWARE\GitForWindows", access=winreg.KEY_READ | view) as key:
+                    roots.append(Path(winreg.QueryValueEx(key, "InstallPath")[0]))
+    for directory in _windows_path():
+        if (directory / "git.exe").is_file():
+            roots.append(directory.parent if directory.name.lower() in ("cmd", "bin") else directory)
     for name in ("ProgramFiles", "ProgramFiles(x86)"):
         if os.environ.get(name):
             roots.append(Path(os.environ[name]) / "Git")
@@ -39,31 +51,51 @@ def _git_bash_candidates() -> Iterator[Path]:
         roots.append(Path(os.environ["USERPROFILE"]) / "scoop" / "apps" / "git" / "current")
     if os.environ.get("ProgramData"):
         roots.append(Path(os.environ["ProgramData"]) / "chocolatey" / "lib" / "git" / "tools" / "Git")
-    with contextlib.suppress(Exception):        # the installer's registry entry is authoritative when present
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GitForWindows") as key:
-            roots.insert(0, Path(winreg.QueryValueEx(key, "InstallPath")[0]))
-    for root in roots:
+    for root in dict.fromkeys(roots):
+        if not root.is_absolute():
+            continue
         for relative in (Path("bin") / "bash.exe", Path("usr") / "bin" / "bash.exe"):
             candidate = root / relative
             if candidate.is_file():
                 yield candidate
+    # Portable installs commonly live at Git on a secondary fixed drive without a registry entry.
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    drives = kernel.GetLogicalDrives()
+    for i in range(26):
+        drive = chr(ord("A") + i) + ":\\"
+        if drives & (1 << i) and kernel.GetDriveTypeW(drive) == 3:
+            for relative in ("Git/bin/bash.exe", "Git/usr/bin/bash.exe"):
+                candidate = Path(drive) / relative
+                if candidate.is_file():
+                    yield candidate
+
+
+def _windows_path() -> Iterator[Path]:
+    for entry in os.get_exec_path():
+        path = Path(entry.strip('"'))
+        if path.is_absolute() and not str(path).startswith("\\\\"):
+            yield path
 
 
 def bash_path() -> str | None:
     """The POSIX bash the tool should use, or None. WSL's launcher is not one: its paths are the VM's, not these."""
     explicit = os.environ.get("FREEHAND_BASH")
     if explicit:
-        return explicit if Path(explicit).is_file() or shutil.which(explicit) else None
-    found = shutil.which("bash")
-    if found and not _WSL_BASH.search(found):
-        return found
+        found = explicit if Path(explicit).is_file() else shutil.which(explicit)
+        return found if found and not _WSL_BASH.search(found) else None
     if IS_WINDOWS:
+        for directory in _windows_path():
+            candidate = directory / "bash.exe"
+            if not _WSL_BASH.search(str(candidate)) and candidate.is_file():
+                return str(candidate)
         for candidate in _git_bash_candidates():
             return str(candidate)
     # A POSIX host with no bash still has sh, whose -l and -c flags suffice for the tool.
     if not IS_WINDOWS:
-        return shutil.which("sh") or "/bin/sh"
+        return shutil.which("bash") or shutil.which("sh") or "/bin/sh"
     return None
 
 
@@ -186,6 +218,7 @@ def shell() -> tuple[str, str]:
         found = bash_path()
         if found:
             return ("bash" if not _is_plain_sh(found) else "sh"), found
+        return "bash", ""
     elif choice in ("powershell", "pwsh"):
         found = powershell_path()
         if found:
@@ -211,7 +244,7 @@ def _is_plain_sh(path: str) -> bool:
 def shell_command(command: str, *, login: bool = True) -> list[str]:
     """argv that runs *command* in the host's shell. bash gets `-lc` (the login profile supplies the user's PATH);
     PowerShell gets its non-interactive flags and the command as one argument."""
-    kind, executable = shell()
+    kind, executable = _required_shell()
     if kind in ("bash", "sh"):
         return [executable, "-lc" if login else "-c", command]
     if kind == "powershell":
@@ -223,7 +256,7 @@ def shell_command(command: str, *, login: bool = True) -> list[str]:
 def interactive_shell_command() -> list[str]:
     """The argv of an interactive shell for the web terminal: a login bash (its profile supplies PATH and the
     prompt), PowerShell with the user's profile, or cmd.exe."""
-    kind, executable = shell()
+    kind, executable = _required_shell()
     if kind in ("bash", "sh"):
         return [executable, "-li"]
     if kind == "powershell":
@@ -231,8 +264,17 @@ def interactive_shell_command() -> list[str]:
     return [executable]
 
 
+def _required_shell() -> tuple[str, str]:
+    kind, executable = shell()
+    if not executable:
+        raise FileNotFoundError("Bash was selected but could not be found. Set FREEHAND_BASH to Git Bash's bash.exe.")
+    return kind, executable
+
+
 def shell_label() -> str:
     """A short name for the runtime description and `freehand doctor`."""
+    if sandbox_image():
+        return "isolated Linux bash"
     kind, executable = shell()
     if kind in ("bash", "sh"):
         if IS_WINDOWS:
@@ -254,6 +296,8 @@ def shell_output_encoding() -> str:
 def shell_invocation() -> str:
     """How commands are run, for the line the model reads in its environment description."""
     kind, _ = shell()
+    if sandbox_image():
+        return "isolated Linux bash -c"
     return {"bash": "bash -lc", "sh": "sh -lc", "powershell": "PowerShell -Command",
             "cmd": "cmd.exe /c"}[kind]
 
@@ -263,7 +307,7 @@ def shell_executable() -> str | None:
     a POSIX script behaves like the tool's own commands; None keeps the platform's default shell."""
     if not IS_WINDOWS:
         return None
-    kind, executable = shell()
+    kind, executable = _required_shell()
     return executable if kind in ("bash", "sh") else None
 
 
@@ -299,13 +343,62 @@ def quote_path(path: str | os.PathLike[str]) -> str:
     """A path as one shell word, in the shell's own quoting: a Windows path becomes /c/... for Git Bash."""
     text = str(path)
     kind, _ = shell()
-    if IS_WINDOWS and kind in ("bash", "sh"):
+    if IS_WINDOWS and (kind in ("bash", "sh") or sandbox_image()):
         return shlex.quote(to_posix_path(text))
     if kind == "powershell":
         return "'" + text.replace("'", "''") + "'"
     if kind == "cmd":
         return '"' + text.replace('"', '""') + '"'
     return shlex.quote(text)
+
+
+class IsolationError(OSError):
+    pass
+
+
+def sandbox_image() -> str:
+    return os.environ.get("FREEHAND_SANDBOX_IMAGE", "").strip() if IS_WINDOWS else ""
+
+
+@contextlib.contextmanager
+def command_runner(command: str, cwd: Path, private: tuple[Path, ...]) -> Iterator[list[str]]:
+    """Keep Docker credentials, host networking and host profile files outside isolated model commands."""
+    image = sandbox_image()
+    if not image:
+        yield shell_command(command)
+        return
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]*", image):
+        raise IsolationError("FREEHAND_SANDBOX_IMAGE must name a local Linux image containing Bash.")
+    project = cwd.resolve()
+    source = str(project)
+    if project == project.parent or "," in source or source.startswith("\\\\") or any(
+        project == path or project in path.parents or path in project.parents for path in private
+    ):
+        raise IsolationError("Select a local workspace outside Freehand's state directory for isolated commands.")
+    docker = next((p / "docker.exe" for p in _windows_path() if (p / "docker.exe").is_file()), None)
+    if docker is None:
+        raise IsolationError("Isolated commands require Docker Desktop's Linux engine and docker.exe on PATH.")
+    target = to_posix_path(project)
+    name = "freehand-command-" + secrets.token_hex(16)
+    with tempfile.TemporaryDirectory(prefix="freehand-docker-") as config:
+        base = [str(docker), "--config", config, "--host", "npipe:////./pipe/dockerDesktopLinuxEngine"]
+        create = [*base, "create", "--name", name, "--pull=never", "--network=none", "--read-only",
+                  "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--user=65534:65534",
+                  "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp", "--workdir", target,
+                  "--mount", f"type=bind,source={source},target={target}", "--entrypoint=/bin/bash",
+                  image, "-c", command]
+        try:
+            try:
+                subprocess.run(create, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15, **group_kwargs())
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise IsolationError("Could not create the isolated command. Check Docker Desktop and its local "
+                                     "image.") from exc
+            yield [*base, "start", "--attach", name]
+        finally:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([*base, "rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15, **group_kwargs())
 
 
 def split_command(line: str) -> list[str]:
@@ -603,7 +696,16 @@ def read_text_retry(path: Path | str, encoding: str = "utf-8", *, timeout: float
 def resolve_program(command: str) -> str:
     """A program name as the OS will start it. On Windows `code`, `npx` and an editor on PATH are often a .cmd shim,
     which CreateProcess cannot start by name: shutil.which finds the shim (and the PATH entry, as before, elsewhere)."""
-    return shutil.which(command) or command
+    found = shutil.which(command)
+    if found or not IS_WINDOWS or command.lower() not in ("bash", "bash.exe", "sh", "sh.exe"):
+        return found or command
+    bash = bash_path()
+    if not bash:
+        return command
+    if command.lower().startswith("bash"):
+        return bash
+    alternate = Path(bash).with_name("sh.exe")
+    return str(alternate) if alternate.is_file() else command
 
 
 def set_clipboard_text(text: str) -> bool:

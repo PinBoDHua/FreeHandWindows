@@ -2066,6 +2066,37 @@ function drawHistory(history, busy = false) {
   view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
 }
 
+const historyPageSize = 24;
+
+function drawHistoryPage(data, turns, id, current) {
+  drawHistory(data.history, atWork(data.state));
+  if (!data.older_history) return;
+  const older = el("button", "btn older-history", "Load earlier messages");
+  older.type = "button";
+  older.onclick = guard(async () => {
+    if (atWork(view.state)) {
+      toast("Earlier messages can be loaded when the current turn finishes.");
+      return;
+    }
+    older.disabled = true;
+    try {
+      const next = turns + historyPageSize;
+      const state = view.state;
+      const page = await api(`/api/sessions/${id}?history_turns=${next}`);
+      if (!current() || view.session !== id || !older.isConnected || view.state !== state || atWork(page.state)) return;
+      const distance = log.scrollHeight - log.scrollTop;
+      drawHistoryPage(page, next, id, current);
+      view.stuck = false;
+      log.scrollTop = Math.max(0, log.scrollHeight - distance);
+      syncLatest();
+      log.querySelector(".older-history")?.focus({ preventScroll: true });
+    } finally {
+      older.disabled = false;
+    }
+  });
+  log.prepend(older);
+}
+
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
 function renderMarkdown(node, text) {
   clearTimeout(node._renderTimer);
@@ -3615,7 +3646,7 @@ async function openSession(id, carry = false) {
   const current = () => load === sessionLoad;
   let data;
   try {
-    data = await api(`/api/sessions/${id}`);
+    data = await api(`/api/sessions/${id}?history_turns=${historyPageSize}`);
   } catch (err) {
     if (!current()) return false;
     window.freehandSuggestions?.resume();
@@ -3645,7 +3676,7 @@ async function openSession(id, carry = false) {
   keep("freehand.lastSession", id);
   if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
   setState(null);
-  drawHistory(data.history, atWork(data.state));
+  drawHistoryPage(data, historyPageSize, id, current);
   setState(data.state);
   window.freehandSuggestions?.resume();
   // Focus the loaded conversation now, not after the stream handshake: the person may navigate while it connects.

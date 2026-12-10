@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
-from freehand.control import IMAGES_MAX, ControlError, Controller, history
+from freehand.control import IMAGES_MAX, ControlError, Controller, history, recent_history
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
@@ -1086,7 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "pdf":
             self.reply_file(linked_file(hub.controller(parts[2]), query.get("path", "")), pdf=True)
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
-            self.json({"build": hub.build, "version": __version__,
+            self.json({"build": hub.build, "version": __version__, "sandbox": host.sandbox_image(),
                        "busy": hub.has_active_work(), "pid": os.getpid()})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
@@ -1135,7 +1135,11 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            self.json({"state": c.state(), "history": history(c.dir),
+            limit = query.get("history_turns", "")
+            if limit and not re.fullmatch(r"[1-9][0-9]{0,6}", limit):
+                raise ApiError(400, "Invalid history page size.")
+            page = recent_history(c.dir, int(limit)) if limit else {"history": history(c.dir)}
+            self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):

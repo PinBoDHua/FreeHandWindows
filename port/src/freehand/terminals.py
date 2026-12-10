@@ -64,12 +64,13 @@ class Terminal:
 
     def _start_windows(self, cwd: Path) -> None:
         from freehand.runtime import host
+        command = host.interactive_shell_command()
         env = host.shell_env({**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"})
         if host.conpty_supported():
             from freehand import winpty
             if winpty.conpty_works():
                 try:
-                    self.pty = winpty.ConPty(host.interactive_shell_command(), str(cwd), env)
+                    self.pty = winpty.ConPty(command, str(cwd), env)
                 except OSError:
                     pass                           # the selected shell or workspace may fail after the host probe
                 else:

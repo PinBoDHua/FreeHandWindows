@@ -19,6 +19,16 @@ if (-not $InstallSpec) { $InstallSpec = $PSScriptRoot }
 function Find-GitBash {
     $candidates = @()
     if ($env:FREEHAND_BASH) { $candidates += $env:FREEHAND_BASH }
+    foreach ($hive in @('HKLM:', 'HKCU:')) {
+        $registry = Get-ItemProperty -LiteralPath "$hive\SOFTWARE\GitForWindows" -ErrorAction SilentlyContinue
+        if ($registry.InstallPath) { $candidates += Join-Path $registry.InstallPath 'bin\bash.exe' }
+    }
+    foreach ($git in @(Get-Command git.exe -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        $dir = Split-Path -Parent $git.Source
+        if ((Split-Path -Leaf $dir) -in @('cmd', 'bin')) {
+            $candidates += Join-Path (Split-Path -Parent $dir) 'bin\bash.exe'
+        }
+    }
     $localPrograms = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs" }
     foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $localPrograms)) {
         if ($root) {
@@ -31,6 +41,11 @@ function Find-GitBash {
     }
     $onPath = Get-Command bash -ErrorAction SilentlyContinue
     if ($onPath -and $onPath.Source -notmatch "System32|WindowsApps") { return $onPath.Source }
+    foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+        if ($drive.DriveType -ne [IO.DriveType]::Fixed) { continue }
+        $candidate = Join-Path $drive.Name 'Git\bin\bash.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
     return $null
 }
 

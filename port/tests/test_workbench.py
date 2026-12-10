@@ -47,6 +47,22 @@ def post(client, route, sid=None, **data):
     return client.request(f"/api/workbench/{route}", {"session": sid, **data})
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows external console")
+def test_the_external_console_starts_in_its_own_sessions_workspace(client, monkeypatch):
+    from freehand.runtime import host
+
+    sid = create(client)
+    calls = []
+    monkeypatch.setattr(host, "interactive_shell_command", lambda: ["cmd.exe"])
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **options: calls.append((argv, options)))
+    status, body = post(client, "terminal-external", sid)
+    assert status == 200 and body["ok"]
+    assert len(calls) == 1
+    argv, options = calls[0]
+    assert argv == ["cmd.exe"] and options["cwd"] == client.hub.cwd
+    assert options["creationflags"] == subprocess.CREATE_NEW_CONSOLE
+
+
 def git(cwd, *args):
     return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                            "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True,

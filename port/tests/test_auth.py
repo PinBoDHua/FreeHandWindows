@@ -67,8 +67,21 @@ def test_first_sign_in_registers_and_stores_credentials_privately(fake_auth, iso
 
     if os.name != "nt":  # Windows has ACLs, not POSIX permission bits
         assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
-    saved = json.loads(store.path.read_text())
+    if os.name == "nt":
+        assert "refresh-1" not in store.path.read_text()
+    saved = store.load()
     assert saved["active"] == "user-1" and saved["accounts"]["user-1"]["refresh_token"] == "refresh-1"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI")
+def test_reading_a_windows_legacy_store_migrates_it_under_the_credential_lock(tmp_path):
+    store = auth.Store(tmp_path)
+    data = {"active": None, "accounts": {}, "api_keys": {"OPENAI_API_KEY": "fixture-key"}}
+    store.path.write_text(json.dumps(data), encoding="utf-8")
+    assert store.load() == data
+    encrypted = store.path.read_text(encoding="utf-8")
+    assert "fixture-key" not in encrypted and "windows_dpapi_v1" in encrypted
+    assert auth.Store(tmp_path).load() == data
 
 
 def test_wrong_state_is_ignored_and_the_real_callback_still_completes(fake_auth):

@@ -1015,6 +1015,34 @@ def _proxy_display(value: str) -> str:
     return f"{value[:start]}***{value[at:]}" if at >= start else value
 
 
+def _private_windows_acl(path: Path) -> bool | None:
+    executable = host.powershell_path()
+    if not executable:
+        return None
+    script = """
+$ErrorActionPreference = 'Stop'
+$acl = Get-Acl -LiteralPath $env:FREEHAND_ACL_TARGET
+$type = [Security.Principal.SecurityIdentifier]
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$private = @($user, 'S-1-5-18', 'S-1-5-32-544')
+$owner = $acl.GetOwner($type).Value
+$other = $acl.GetAccessRules($true, $true, $type) | Where-Object {
+    $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $private -and
+    -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+    ($_.FileSystemRights -band 0x000d015f)
+}
+if ($owner -in $private -and -not $other) { 'private' } else { 'shared' }
+"""
+    try:
+        result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
+                                env={**os.environ, "FREEHAND_ACL_TARGET": str(path)},
+                                capture_output=True, timeout=8, **host.group_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    status = result.stdout.strip()
+    return status == b"private" if result.returncode == 0 and status in (b"private", b"shared") else None
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Offline environment and security self-check: zero API calls, zero cost."""
     import os as _os
@@ -1041,7 +1069,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         row(None, "git", "not found (/undo snapshots disabled)")
     # 2. Shell
     kind, shell_bin = host.shell()
-    if kind in ("bash", "sh"):
+    if not shell_bin:
+        row(False, "shell", "Bash selected but unavailable. Set FREEHAND_BASH to Git Bash's bash.exe.")
+    elif kind in ("bash", "sh"):
         row(True, "shell", f"{host.shell_label()} — {shell_bin}")
     elif sys.platform == "win32":
         row(None, "shell", f"{host.shell_label()} — bash not found; install Git for Windows for POSIX commands")
@@ -1053,11 +1083,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     row(prob is None, "credentials",
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
     home = auth.home()
+    if sys.platform == "win32":
+        private = _private_windows_acl(home)
+        detail = {True: "private Windows ACL", False: "Windows ACL allows additional principals",
+                  None: "could not verify Windows ACL"}
+        row(private, "Freehand home", detail[private])
     for fname in ("auth.json", "web.json"):
         fp = home / fname
         if fp.exists():
             if sys.platform == "win32":
-                row(True, fname, f"in {home} (Windows ACLs protect it)")
+                private = _private_windows_acl(fp)
+                row(private, fname, detail[private])
             else:
                 mode = stat.S_IMODE(fp.stat().st_mode)
                 safe = (mode & 0o077) == 0

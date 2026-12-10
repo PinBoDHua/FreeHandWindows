@@ -336,20 +336,24 @@ tool description, or status-line format is changed by this setting.
 
 A key is looked up by the name in `api_key_env`: first in the environment, then among the keys saved with
 `freehand login openai`, `freehand login anthropic` or `freehand login --key-env NAME`. A saved key sits in
-`auth.json`, which only your account can read; a key in the environment is passed on to every command the model
-runs (unless `shell_environment_policy` leaves it out). `freehand status` shows which credentials are there without showing them.
+`auth.json`. Windows encrypts that store for the current user. Commands inherit an environment with credential
+names filtered by default. `freehand status` lists configured credentials without printing their values.
 
 ### Commands, trust and hooks
 
-Freehand has no sandbox: commands run with your account's permissions. See the
-[security model](security.md).
+Commands run with your account's permissions by default. The [security model](security.md) describes the boundary
+and the Windows option for isolated model commands.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
+| `shell_environment_policy` | object | filter credential names | Controls variables inherited by model commands |
 | `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+
+The environment policy supports `inherit` (`all`, `core` or `none`), `exclude`, `include_only` and `set`.
+`ignore_default_excludes: true` restores the credential variables filtered by default. MCP servers launched from
+the model's shell inherit that policy. Run a server outside the model's shell when it needs its own credentials.
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a

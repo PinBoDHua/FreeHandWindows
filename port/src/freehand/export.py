@@ -110,7 +110,7 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
 
 def _timeline(d: Path) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
-    known = _known_calls(d)
+    known = None
     for ev in journal(d):
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
@@ -126,13 +126,19 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                        "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
+            if len(text) == OLD_TEXT_CUT and known is None:
+                known = _known_calls(d)
             whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
         elif kind == "tool_call":
             if pending:
                 yield pending
-            args = _args(str(ev.get("args") or ""), known)
+            raw = str(ev.get("args") or "")
+            args = _args(raw, known)
+            if len(raw) == 3000 and known is None and ("_partial" in args or "_truncated" in args):
+                known = _known_calls(d)
+                args = _args(raw, known)
             if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 pending = None
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),

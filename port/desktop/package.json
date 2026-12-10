@@ -23,6 +23,7 @@
   },
   "build": {
     "appId": "com.microsoft.freehand",
+    "afterPack": "./scripts/verify-windows-runtime.js",
     "files": [
       "main.js",
       "preload.js",
@@ -78,21 +79,19 @@
     ],
     "win": {
       "icon": "build/icon.ico",
-      "target": [
+      "publish": [
         {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
+          "provider": "github",
+          "owner": "PinBoDHua",
+          "repo": "FreeHandWindows",
+          "releaseType": "draft",
+          "channel": "latest"
         }
       ],
-      "signExecutable": false
+      "target": [
+        { "target": "nsis" },
+        { "target": "portable" }
+      ]
     },
     "nsis": {
       "artifactName": "${productName}-${version}-${arch}.${ext}",

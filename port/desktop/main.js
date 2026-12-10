@@ -356,11 +356,12 @@ function createWindow(url) {
   });
   if (SMOKE) {
     win.webContents.once("did-finish-load", async () => {
+      let report;
       try {
         await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
           "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
           "? resolve() : setTimeout(check, 100); check();})");
-        const report = await win.webContents.executeJavaScript(
+        report = await win.webContents.executeJavaScript(
           "({title: document.title, page: Boolean(document.getElementById('app')), " +
           "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
           "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
@@ -386,6 +387,9 @@ function createWindow(url) {
       } finally {
         try {
           await callService("/api/shutdown", {});
+          if (process.exitCode === 0 && process.env.FREEHAND_DESKTOP_SMOKE_REPORT) {
+            fs.writeFileSync(process.env.FREEHAND_DESKTOP_SMOKE_REPORT, JSON.stringify(report));
+          }
         } catch (error) {
           console.error(error.message);
           process.exitCode = 1;
@@ -637,6 +641,7 @@ async function checkUpdates(force = false) {
     require("electron").autoUpdater?.on("before-quit-for-update", () => { quittingForUpdate = true; });
     const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
+    if (process.platform === "win32" && process.env.PORTABLE_EXECUTABLE_FILE) packageType = "portable";
     if (process.platform === "linux" && !packageType) {
       try { packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim(); }
       catch { /* unpacked Linux builds use manual downloads */ }
@@ -645,6 +650,7 @@ async function checkUpdates(force = false) {
     installedUpdates = createUpdates({ currentVersion: app.getVersion(),
       text: menuText,
       channel: metadata.freehandUpdateChannel, macSigned: metadata.freehandMacSigned === true,
+      windowsSigned: metadata.freehandWindowsSigned === true || metadata.freehandWindowsSigned === "true",
       platform: process.platform, arch: app.runningUnderARM64Translation ? "arm64" : process.arch, packageType,
       getUpdater: () => require("electron-updater").autoUpdater,
       showDialog: (options) => dialog.showMessageBox(win, options), openExternal: (url) => shell.openExternal(url),
