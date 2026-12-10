@@ -237,6 +237,13 @@ def test_image_and_embedded_context_survive_reload(peers, tmp_path):
         peer.initialize()
         peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert any(u["content"].get("data") == png for u in updates(peer, "user_message_chunk"))
+        peer.close()
+        (session.sessions_dir() / sid / "images" / "0001.png").write_bytes(b"damaged attachment")
+        peer = peers()
+        peer.initialize()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert any(u["content"].get("type") == "text" for u in updates(peer, "user_message_chunk"))
+        assert not any(u["content"].get("type") == "image" for u in updates(peer, "user_message_chunk"))
     finally:
         srv.close()
 

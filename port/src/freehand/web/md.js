@@ -808,21 +808,18 @@ function inline(source) {
   s = esc(s);
   const links = [];
   const hold = (html) => { links.push(html); return `\u0001${links.length - 1}\u0001`; };
-  // an image of the machine's own (a path) is shown, fetched through the session; one on the web stays a link
-  s = s.replace(/!\[([^\]\n]*)\]\(([^\s)]+)\)/g, (_, alt, src) => hold(/^https?:\/\//.test(src)
-    ? webLink(src, alt || src)
-    : `<img class="md-img" alt="${alt}" data-path="${src}">`));
   // an address may hold parentheses of its own (Wikipedia's do): a pair inside it is part of it
   const link = (href, text) => hold(webLink(href, text));
-  const destination = new RegExp(/\[([^\]\n]+)\]\([ \t]*/.source
+  const destination = new RegExp(/(!?)\[([^\]\n]*)\]\([ \t]*/.source
     + /(&lt;[^\n]*?&gt;|(?:[^\s()\u0000-\u0003]|\([^\s()\u0000-\u0003]*\))+)/.source
     + /(?:\s+&quot;[^\n]*?&quot;)?[ \t]*\)/.source, "g");
-  s = s.replace(destination, (whole, text, raw) => {
+  s = s.replace(destination, (whole, image, text, raw) => {
     const href = raw.startsWith("&lt;") ? raw.slice(4, -4) : raw;
-    if (!href || /[\u0000-\u0003]/.test(href)) return whole;
-    if (/^https?:\/\//i.test(href)) return link(href, text);
+    if (!href || (!image && !text) || /[\u0000-\u0003]/.test(href)) return whole;
+    if (/^https?:\/\//i.test(href)) return link(href, text || href);
     if (/^(?:[a-z][a-z0-9+.-]*:|[?#]|\/\/|\\)/i.test(href)
         && !/^file:\/\//i.test(href) && !/^[a-z]:[/\\]/i.test(href)) return whole;
+    if (image) return hold(`<img class="md-img" alt="${text}" data-path="${href}">`);
     return hold(`<span class="file-link"><button type="button" class="file-open" data-file="${href}"`
       + ` title="Preview ${href}">${fileIcon(href)}${text}</button>`
       + `<button type="button" class="file-more" data-file="${href}"`

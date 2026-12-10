@@ -23,6 +23,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   PDFs fit the panel width with the native toolbar and thumbnails hidden. **… → Show PDF controls** brings back
   the browser's page/zoom/print controls. The folder icon returns to the file browser.
 - PDF previews and media in HTML previews support byte-range requests, so the browser can fetch the part it needs.
+- Images in replies support local `file:///` URLs and angle-bracketed paths with spaces, such as
+  `![Chart](<figures/Sales chart.png>)`. Reply images and saved attachments are served in chunks up to a 20 MB limit.
 - Text/code use escaped source; Markdown can switch between
   **Source** and **Rendered**; PNG, JPEG, GIF and WebP use the existing image endpoint. HTML and SVG never run.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads

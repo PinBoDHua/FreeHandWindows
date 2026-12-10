@@ -527,6 +527,8 @@ def test_a_message_carries_images_and_thinking_comes_back_with_the_history(proje
         project.events(sid, seen)
         bad = {"text": "look", "images": [{"name": "x.png", "data": "not base64!"}]}
         assert project.request(at + "/message", bad)[0] == 400
+        bad["images"][0]["data"] = base64.b64encode(b"not an image").decode()
+        assert project.request(at + "/message", bad)[0] == 415 and not srv.requests
         sent = {"text": "what is this?", "images": [{"name": "dot.png", "data": base64.b64encode(png).decode()}]}
         assert project.request(at + "/message", sent) == (200, {"result": "started"})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn")
@@ -959,6 +961,61 @@ def test_an_image_the_model_shows_is_read_only_from_the_work_or_temp_folders(pro
     assert project.request(at + "notes.txt")[0] == 404                        # not an image
     assert project.request(at + urllib.parse.quote("/etc/hosts"))[0] == 404   # anywhere else: nothing
     assert project.request(at + "../../../etc/hosts")[0] == 404
+
+
+def test_reply_images_accept_file_urls_encoded_links_and_literal_percent_names(project):
+    session.set_trust(project.hub.cwd, True)
+    sid = project.request("/api/sessions", {})[1]["id"]
+    cwd = project.hub.cwd
+    uri_path = cwd / "图表 (4) #2.png"
+    literal = cwd / "100%20done.png"
+    escaped = cwd / "100 done.png"
+    png = b"\x89PNG\r\n\x1a\n"
+    for file in (uri_path, literal, escaped):
+        file.write_bytes(png + file.name.encode())
+    endpoint = f"/api/sessions/{sid}/file?path="
+    for raw in (str(uri_path), uri_path.as_uri(), uri_path.as_uri().replace("file:///", "file://LOCALHOST/"),
+                urllib.parse.quote(uri_path.name)):
+        assert project.raw(endpoint + urllib.parse.quote(raw, safe=""))[1] == uri_path.read_bytes()
+    assert project.raw(endpoint + urllib.parse.quote(literal.name, safe=""))[1] == literal.read_bytes()
+    assert project.request(endpoint + urllib.parse.quote("file://remote.invalid/chart.png", safe=""))[0] == 400
+    if os.name == "nt":
+        assert project.request(endpoint + urllib.parse.quote(str(uri_path) + ":metadata", safe=""))[0] == 400
+
+
+def test_saved_images_use_the_same_verified_bytes_for_preview_and_resend(project, monkeypatch):
+    from freehand import export
+
+    session.set_trust(project.hub.cwd, True)
+    sid = project.request("/api/sessions", {})[1]["id"]
+    c = project.hub.controller(sid)
+    folder = export.picture_folder(c.dir)
+    folder.mkdir()
+    png = b"\x89PNG\r\n\x1a\n" + b"a" * 300_000
+    (folder / "9999.png").write_bytes(png)
+    saved = export.store_image(c.dir, png)
+    assert saved.name == "10000.png"
+    queued = export.store_image(c.dir, png, queued=True)
+    at = f"/api/sessions/{sid}"
+    for suffix in ("/images/10000.png", f"/queued-images/{queued.name}"):
+        req = urllib.request.Request(project.base + at + suffix, headers={
+            "Authorization": f"Bearer {project.hub.token}", "Range": "bytes=1-16",
+        })
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 206 and resp.read() == png[1:17] and resp.headers["Content-Type"] == "image/png"
+            assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    sent = []
+    monkeypatch.setattr(c, "send", lambda _text, images, **_kw: sent.extend(images) or "started")
+    monkeypatch.setattr(server, "IMAGE_MAX", len(png) - 1)
+    message = {"text": "again", "pictures": [saved.name]}
+    assert project.request(at + "/message", message)[0] == 200 and sent == [(saved.name, png)]
+    assert project.raw(at + "/images/10000.png")[1] == png
+    monkeypatch.setattr(server.Controller, "IMAGE_FILE_MAX", len(png) - 1)
+    assert project.request(at + "/images/10000.png")[0] == 413
+    assert project.request(at + "/message", message)[0] == 413
+    saved.write_bytes(b"other data")
+    assert project.request(at + "/images/10000.png")[0] == 404
+    assert project.request(at + "/message", message)[0] == 404 and len(sent) == 1
 
 
 def test_markdown_shows_a_local_image_and_leaves_one_on_the_web_a_link(tmp_path):

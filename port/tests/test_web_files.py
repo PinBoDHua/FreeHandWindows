@@ -1,6 +1,8 @@
 """Reply links use the session's cwd and open only after a click. Native launchers are always mocked."""
 from __future__ import annotations
 
+import base64
+import json
 import os
 
 from pathlib import Path
@@ -328,6 +330,47 @@ def test_file_endpoints_require_a_regular_windows_filename(client):
     (client.hub.cwd / "note.txt").touch()
     raw = str(client.hub.cwd / "note.txt") + ":metadata"
     assert client.request(f"/api/sessions/{sid}/download?path={quote(raw, safe='')}")[0] == 400
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_saved_image_directories_do_not_follow_links(client, tmp_path, queued):
+    from freehand import export
+
+    sid = client.request("/api/sessions", {})[1]["id"]
+    c = client.hub.controller(sid)
+    folder = export.picture_folder(c.dir, queued=queued)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "fixture-images"
+    outside.mkdir()
+    png = b"\x89PNG\r\n\x1a\n" + b"fixture"
+    (outside / "0001.png").write_bytes(png)
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(folder), str(outside)],
+                       check=True, capture_output=True)
+    else:
+        folder.symlink_to(outside, target_is_directory=True)
+    route = "queued-images" if queued else "images"
+    assert client.request(f"/api/sessions/{sid}/{route}/0001.png")[0] == 404
+    with pytest.raises(OSError, match="linked to another location"):
+        export.store_image(c.dir, png, queued=queued)
+    if not queued:
+        assert export.stored_images(c.dir) == []
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "again", "pictures": ["0001.png"]})[0] == 404
+    assert sorted(p.name for p in outside.iterdir()) == ["0001.png"]
+
+
+def test_reply_image_with_a_native_path_and_spaces_renders_in_the_browser(client, chrome_page):
+    sid = client.request("/api/sessions", {})[1]["id"]
+    path = client.hub.cwd / "图表 (6) 100%.png"
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    path.write_bytes(base64.b64decode(png))
+    c = client.hub.controller(sid)
+    c.agent.journal("assistant", text=f"![Chart](<{path}>)\n\n![File URL]({path.as_uri()})")
+    c.mine()
+    chrome_page.navigate(server.address(client.httpd, client.hub) + "#" + sid)
+    chrome_page.wait_for(f"view.session === {json.dumps(sid)} && document.querySelectorAll('img.md-img').length === 2")
+    chrome_page.wait_for("[...document.querySelectorAll('img.md-img')].every(img => img.naturalWidth === 1)")
+    assert not chrome_page.eval("document.querySelector('.md-img-error')") and not chrome_page.exceptions
 
 
 def test_reveal_on_windows_accepts_explorers_exit_code(client, monkeypatch):

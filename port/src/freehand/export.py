@@ -15,9 +15,12 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
+from freehand.file_response import open_regular_file
 from freehand.runtime.agent import image_mime
 
 MAX_OUTPUT_LINES = 400
+PICTURE_NAME = re.compile(r"[0-9]{4,}\.(?:png|jpg|gif|webp|bin)")
+EXPORT_IMAGE_MAX = 8_000_000
 
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
@@ -175,13 +178,26 @@ def bash_output(entry: dict[str, Any]) -> str:
     return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
 
 
+def picture_folder(d: Path, *, queued: bool = False) -> Path:
+    root = d.resolve()
+    return (root / ".state" / "queue" if queued else root) / "images"
+
+
 def stored_images(d: Path) -> list[Path]:
-    folder = d / "images"
-    return sorted(folder.iterdir()) if folder.is_dir() else []
+    try:
+        folder = picture_folder(d)
+        if folder.resolve() != folder:
+            return []
+        return sorted((p for p in folder.iterdir() if PICTURE_NAME.fullmatch(p.name)),
+                      key=lambda p: (int(p.stem), p.name))
+    except (OSError, RuntimeError):
+        return []
 
 
-def store_image(d: Path, data: bytes) -> Path:
-    folder = d / "images"
+def store_image(d: Path, data: bytes, *, queued: bool = False) -> Path:
+    folder = picture_folder(d, queued=queued)
+    if folder.resolve() != folder:
+        raise OSError("The conversation's image folder is linked to another location.")
     folder.mkdir(parents=True, exist_ok=True)
     ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
     number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
@@ -246,13 +262,16 @@ def _md(text: str) -> str:
     return MarkdownIt("commonmark", {"html": False, "linkify": False}).enable("table").enable("strikethrough").render(text)
 
 
-def _img(path: Path) -> str:
+def _img(path: Path, *, stored: bool = False) -> str:
     try:
-        data = path.read_bytes()
-    except OSError:
+        with open_regular_file(path if stored else path.resolve()) as (stream, size):
+            if size > EXPORT_IMAGE_MAX:
+                return ""
+            data = stream.read(size + 1)
+    except (OSError, ValueError, RuntimeError):
         return ""
     mime = image_mime(data)
-    if not mime or len(data) > 8_000_000:
+    if not mime or len(data) != size:
         return ""
     return f'<img class="att" alt="{html.escape(path.name)}" src="data:{mime};base64,{base64.b64encode(data).decode()}">'
 
@@ -293,7 +312,7 @@ def export_html(d: Path) -> str:
     for e in timeline(d):
         k = e["kind"]
         if k == "user":
-            pics = "".join(_img(p) for p in [next(images, None) for _ in range(e["images"])] if p)
+            pics = "".join(_img(p, stored=True) for p in [next(images, None) for _ in range(e["images"])] if p)
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
             out.append(f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}'
                        f'</div>{pics}</div>')

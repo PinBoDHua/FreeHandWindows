@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter
+from collections.abc import Iterator
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +44,7 @@ from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.file_response import open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
-from freehand.runtime.agent import plan_signs
+from freehand.runtime.agent import image_mime, plan_signs
 from freehand.workbench import TEXT_PREVIEW_MAX
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -74,7 +75,6 @@ FILES_MAX = 20000              # files looked through for an @ mention
 FILES_TTL = 3.0                # reuse a project scan while the person is typing a file name
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
-PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
                  "skills", "login", "settings", "help", "pin", "archive")
@@ -116,33 +116,65 @@ def linked_file(c: Controller, raw: str) -> Path:
             url = urllib.parse.urlsplit(raw)
         except ValueError:
             raise ApiError(400, "That is not a local file path.") from None
-        if url.netloc not in ("", "localhost") or not url.path.startswith("/"):
+        if url.netloc.lower() not in ("", "localhost") or not url.path.startswith("/"):
             raise ApiError(400, "That is not a local file path.")
-        raw = url.path
+        raw = urllib.parse.unquote(url.path)
         if os.name == "nt" and re.match(r"^/[a-zA-Z]:/", raw):
             raw = raw[1:]
-    elif (re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw)
-          and not (os.name == "nt" and re.match(r"^[a-zA-Z]:[/\\]", raw))):
-        raise ApiError(400, "That is not a local file path.")
-    raw = urllib.parse.unquote(raw)
-    if raw.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in raw):
-        raise ApiError(400, "That is not a local file path.")
-    if os.name == "nt" and ":" in re.sub(r"^[a-zA-Z]:(?=[/\\])", "", raw):
-        raise ApiError(400, "That is not a local file path.")
-    workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
-    roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+        candidates = (raw,)
+    else:
+        # Native filenames can contain a literal %XX. An encoded relative link still works when it names a file.
+        decoded = urllib.parse.unquote(raw)
+        candidates = (raw, decoded) if decoded != raw else (raw,)
     try:
-        path = Path(raw).expanduser()
-        path = (path if path.is_absolute() else workdir / path).resolve()
-        if (not any(path == r or r in path.parents for r in roots)
-                and not workbench.in_related_worktree(workdir, path)):
-            raise ApiError(404, "This file is outside the session's working directory, its Git worktrees, "
-                           "and the session or temporary directories.")
-        if not path.is_file():
-            raise ApiError(404, "This file no longer exists, or is not a regular file.")
-        return path
+        workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
+        roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+        for name in candidates:
+            drive = os.name == "nt" and bool(re.match(r"^[a-zA-Z]:[/\\]", name))
+            if (name.startswith(("//", "\\")) or any(ord(ch) < 32 for ch in name)
+                    or (not drive and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", name))
+                    or (os.name == "nt" and ":" in name[2 if drive else 0:])):
+                raise ApiError(400, "That is not a local file path.")
+            path = Path(name).expanduser()
+            path = (path if path.is_absolute() else workdir / path).resolve()
+            if (not any(path == r or r in path.parents for r in roots)
+                    and not workbench.in_related_worktree(workdir, path)):
+                raise ApiError(404, "This file is outside the session's working directory, its Git worktrees, "
+                               "and the session or temporary directories.")
+            if path.is_file():
+                return path
     except (OSError, ValueError, RuntimeError):
         raise ApiError(404, "This file could not be found or read.") from None
+    raise ApiError(404, "This file no longer exists, or is not a regular file.")
+
+
+def picture_path(d: Path, name: str, *, queued: bool = False) -> Path:
+    if not export.PICTURE_NAME.fullmatch(name):
+        raise ApiError(404, "No such image.")
+    return export.picture_folder(d, queued=queued) / name
+
+
+@contextlib.contextmanager
+def open_image(path: Path, limit: int) -> Iterator[tuple[BinaryIO, int, str]]:
+    try:
+        with open_regular_file(path) as (stream, size):
+            if size > limit:
+                raise ApiError(413, f"The image is larger than {limit // 1_000_000} MB.")
+            kind = image_mime(stream.read(12))
+            if not kind:
+                raise ApiError(404, "That is not a supported image.")
+            stream.seek(0)
+            yield stream, size, kind
+    except (OSError, RuntimeError):
+        raise ApiError(404, "This image could not be found or read.") from None
+
+
+def read_image(path: Path, limit: int) -> tuple[bytes, str]:
+    with open_image(path, limit) as (stream, size, kind):
+        data = stream.read(size + 1)
+        if len(data) != size:
+            raise ApiError(409, "This image changed while it was being read. Try again.")
+        return data, kind
 
 
 def linked_file_info(path: Path) -> dict[str, Any]:
@@ -784,14 +816,13 @@ class Hub:
         project = c.agent.cfg.get("project_instructions", True) is not False
         return usercommands.expand(c.cwd, text, project, PAGE_COMMANDS) or text
 
-    def pictures(self, c: Controller, names: Any) -> list[tuple[str, bytes]]:
+    def pictures(self, c: Controller, names: Any, limit: int) -> list[tuple[str, bytes]]:
         """Images kept with the session, by name, to send again (a message tried again or edited)."""
         found = []
-        for name in (names if isinstance(names, list) else [])[:IMAGES_MAX]:
-            path = c.dir / "images" / str(name)
-            if not PICTURE.fullmatch(str(name)) or not path.is_file():
-                raise ApiError(404, "An image of that message is no longer there.")
-            found.append((str(name), path.read_bytes()))
+        for raw in (names if isinstance(names, list) else [])[:limit]:
+            name = str(raw)
+            data, _ = read_image(picture_path(c.dir, name), Controller.IMAGE_FILE_MAX)
+            found.append((name, data))
         return found
 
     def create(self, cwd: Path | None, worktree: Any = None) -> Controller:
@@ -927,6 +958,11 @@ class Handler(BaseHTTPRequestHandler):
                           self.reply_headers(status, length, kind, {**headers, **ranges}))
         except (OSError, RuntimeError):
             raise ApiError(404, "This file could not be found or read.") from None
+
+    def reply_image(self, path: Path) -> None:
+        with open_image(path, Controller.IMAGE_FILE_MAX) as (stream, size, kind):
+            send_file(self, stream, size, lambda status, length, headers:
+                      self.reply_headers(status, length, kind, headers))
 
     def json(self, payload: Any, status: int = 200) -> None:
         self.reply(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
@@ -1072,19 +1108,9 @@ class Handler(BaseHTTPRequestHandler):
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
         elif len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3] in ("images", "queued-images"):
-            if not PICTURE.fullmatch(parts[4]):
-                raise ApiError(404, "No such image.")
-            folder = hub.controller(parts[2]).dir
-            if parts[3] == "queued-images":
-                folder = folder / ".state" / "queue"
-            path = folder / "images" / parts[4]
-            if not path.is_file():
-                raise ApiError(404, "No such image.")
-            kind = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-            self.reply(200, path.read_bytes(), kind[path.suffix[1:]], {"Cache-Control": "private, max-age=86400"})
+            self.reply_image(picture_path(hub.controller(parts[2]).dir, parts[4], queued=parts[3] == "queued-images"))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "file":
-            data, kind = hub.controller(parts[2]).image_file(query.get("path", ""))
-            self.reply(200, data, kind, {"Cache-Control": "no-store"})
+            self.reply_image(linked_file(hub.controller(parts[2]), query.get("path", "")))
         elif (len(parts) == 4 and parts[:2] == ["api", "sessions"]
               and parts[3] in ("file-info", "file-preview", "download")):
             path = linked_file(hub.controller(parts[2]), query.get("path", ""))
@@ -1292,20 +1318,30 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if action == "message":
                 images = []
-                for img in (data.get("images") or [])[:IMAGES_MAX]:
+                uploads = data.get("images") or []
+                if not isinstance(uploads, list):
+                    raise ApiError(400, "Images must be a list of attachments.")
+                for img in uploads[:IMAGES_MAX]:
+                    if not isinstance(img, dict):
+                        raise ApiError(400, "An image could not be read.")
+                    name = str(img.get("name") or "image")
+                    encoded = str(img.get("data") or "")
+                    if len(encoded) > ((IMAGE_MAX + 2) // 3) * 4:
+                        raise ApiError(413, f"{name} is larger than 4 MB.")
                     try:
-                        raw = base64.b64decode(str(img.get("data") or ""), validate=True)
-                    except (binascii.Error, ValueError, AttributeError):
+                        raw = base64.b64decode(encoded, validate=True)
+                    except (binascii.Error, ValueError):
                         raise ApiError(400, "An image could not be read.") from None
                     if len(raw) > IMAGE_MAX:
-                        raise ApiError(413, f"{img.get('name') or 'An image'} is larger than 4 MB.")
-                    images.append((str(img.get("name") or "image"), raw))
-                images += hub.pictures(c, data.get("pictures"))       # kept with the session: sent once more
+                        raise ApiError(413, f"{name} is larger than 4 MB.")
+                    if not image_mime(raw):
+                        raise ApiError(415, f"{name} is not a supported image.")
+                    images.append((name, raw))
+                images += hub.pictures(c, data.get("pictures"), IMAGES_MAX - len(images))
                 mode = data.get("mode", "steer")
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
-                return {"result": c.send(hub.expand(c, str(data.get("text") or "")),
-                                         images[:IMAGES_MAX], mode=mode)}
+                return {"result": c.send(hub.expand(c, str(data.get("text") or "")), images, mode=mode)}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

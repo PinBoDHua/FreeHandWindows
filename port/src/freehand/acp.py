@@ -207,7 +207,11 @@ class Conversation:
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
                            "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
                 for name in event.get("pictures", []):
-                    data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
+                    from freehand.server import ApiError, picture_path, read_image
+                    try:
+                        data, mime = read_image(picture_path(self.ctl.dir, name), self.ctl.IMAGE_FILE_MAX)
+                    except ApiError:
+                        continue  # A missing or damaged attachment must not prevent reloading the conversation.
                     self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
                                                                             "data": base64.b64encode(data).decode()})
             elif kind == "tool":

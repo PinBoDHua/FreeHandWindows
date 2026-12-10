@@ -26,3 +26,14 @@ def test_numbering_continues_across_image_formats(tmp_path):
     image = export.store_image(tmp_path, PNG)
     assert image.name == "0008.png"
     assert (folder / "0007.jpg").read_bytes() == b"saved jpeg"
+
+
+def test_old_and_new_attachment_numbers_stay_in_capture_order(tmp_path):
+    folder = tmp_path / "images"
+    folder.mkdir()
+    (folder / "9998.gif").write_bytes(b"GIF89a")
+    (folder / "9999.png").write_bytes(PNG)
+    (folder / "unrelated.txt").write_text("not a message attachment", encoding="utf-8")
+    latest = export.store_image(tmp_path, PNG)
+    assert latest.name == "10000.png"
+    assert [p.name for p in export.stored_images(tmp_path)] == ["9998.gif", "9999.png", "10000.png"]
