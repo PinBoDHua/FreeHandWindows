@@ -167,6 +167,8 @@ or a newer release appears.
 - Git cannot create a worktree whose folder name contains a double quote on Windows; Freehand's own worktrees use
   sanitised names and are unaffected.
 - The pipe fallback for a broken ConPTY does not give full-screen programs a terminal; commands and their output work.
+  Each line-mode tab keeps its unsent command while you switch tabs. When the shell stops reading, input is queued
+  within a fixed limit so other terminals stay responsive.
 - Ctrl-C in an interactive Git Bash works through winpty; `Ctrl-Break` is mapped to an interrupt for the local web
   server.
 

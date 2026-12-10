@@ -170,6 +170,70 @@ def test_line_terminal_edits_locally_and_submits_with_enter(client, chrome_page,
     assert not chrome_page.exceptions
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows line terminal")
+def test_line_terminal_keeps_each_unsent_command_when_switching_tabs(client, chrome_page, monkeypatch):
+    from freehand.runtime import host
+
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    start(chrome_page, client, create(client))
+    chrome_page.eval("freehandWorkbench.open('terminal')")
+    chrome_page.wait_for("Boolean(document.querySelector('.term-input.line'))")
+
+    def enter_draft(value):
+        chrome_page.eval("(() => { const box = document.querySelector('.term-input'); "
+                         f"box.value = {json.dumps(value)}; "
+                         "box.dispatchEvent(new InputEvent('input', {bubbles:true})); })()")
+
+    enter_draft("printf '第一个命令'")
+    chrome_page.eval("document.querySelector('button[aria-label=\"New terminal\"]').click()")
+    chrome_page.wait_for("document.querySelectorAll('.term-tab').length === 2")
+    assert chrome_page.eval("document.querySelector('.term-input').value") == ""
+    enter_draft("printf '第二个命令'")
+    chrome_page.eval("document.querySelector('.term-tab:first-child button').click()")
+    assert chrome_page.eval("document.querySelector('.term-input').value") == "printf '第一个命令'"
+    chrome_page.eval("document.querySelector('.term-tab:last-child button').click()")
+    assert chrome_page.eval("document.querySelector('.term-input').value") == "printf '第二个命令'"
+    assert not chrome_page.exceptions
+
+
+def test_terminal_input_order_and_quiet_polling_in_the_browser(client, chrome_page):
+    start(chrome_page, client, create(client))
+    chrome_page.eval("freehandWorkbench.open('terminal')")
+    chrome_page.wait_for("Boolean(document.querySelector('.term-tab'))")
+    chrome_page.eval("""(() => {
+      const realApi = api, schedule = setTimeout, now = Date.now;
+      window.terminalPolls = 0; window.inputsSent = 0; window.terminalHidden = false; window.terminalOffset = 0;
+      Object.defineProperty(document, 'hidden', { get: () => window.terminalHidden });
+      Date.now = () => now() + window.terminalOffset;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (fn.name === 'poll') window.lastTerminalDelay = delay;
+        return schedule(fn, delay, ...args);
+      };
+      api = (path, body) => {
+        if (path.startsWith('/api/workbench/terminals?')) window.terminalPolls += 1;
+        if (path === '/api/workbench/terminal' && body?.action === 'input') {
+          if (++window.inputsSent === 1) return new Promise(resolve => { window.finishInput = resolve; });
+          return Promise.resolve({ok:true});
+        }
+        return realApi(path, body);
+      };
+      const control = document.querySelector('[aria-label="Send Ctrl-C"]');
+      control.click(); control.click();
+    })()""")
+    assert chrome_page.eval("inputsSent") == 1
+    chrome_page.eval("finishInput({ok:true})")
+    chrome_page.wait_for("inputsSent === 2")
+    chrome_page.eval("window.terminalOffset = 20000; document.dispatchEvent(new Event('visibilitychange'))")
+    chrome_page.wait_for("lastTerminalDelay === 1000")
+    chrome_page.eval("window.terminalHidden = true; window.beforeHide = terminalPolls; "
+                     "document.dispatchEvent(new Event('visibilitychange'))")
+    assert chrome_page.eval("new Promise(resolve => setTimeout(() => resolve(terminalPolls === beforeHide), 1150))")
+    chrome_page.eval("window.terminalHidden = false; document.dispatchEvent(new Event('visibilitychange'))")
+    chrome_page.wait_for("terminalPolls > beforeHide")
+    assert not chrome_page.exceptions
+
+
 def test_terminal_keeps_retained_rows_when_scrollback_rolls_over(client, chrome_page):
     start(chrome_page, client, create(client))
     assert chrome_page.eval(r"""(() => {

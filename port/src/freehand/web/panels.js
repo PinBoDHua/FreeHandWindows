@@ -511,20 +511,27 @@
     let revision = 0, selection = 0, loading = null, creating = null;
     const starting = new Map();
     const submitting = new Set();
+    const lineDrafts = new Map();
+    const sending = new Map();
     const live = (version, sid) => version === revision && sid === view.session && !dock.hidden;
     const screen = new T.Screen(24, 80, (reply) => { if (current?.mode !== "line") send(reply); });
     function send(text) {
-      if (!current || owner !== view.session) return;
-      const sid = owner, version = revision, chosen = selection;
+      if (!current || owner !== view.session) return Promise.resolve(false);
+      const id = current.id, sid = owner, version = revision, chosen = selection;
       const active = () => live(version, sid) && selection === chosen;
-      return post("terminal", { action: "input", session: sid, id: current.id, text }).then(() => {
+      const submit = () => post("terminal", { action: "input", session: sid, id, text }).then(() => {
         if (active()) {
           const now = Date.now(), idle = now - lastActivity >= 2000;
           lastActivity = now;
           if (idle) poll();   // a keystroke wakes the idle loop; active terminals already poll quickly
         }
         return true;
-      }, (err) => { if (active()) status.textContent = err.message; return false; });
+      }, (err) => { if (active()) toast(err.message); return false; });
+      const previous = sending.get(id);
+      const pending = previous ? previous.then(submit) : submit();
+      sending.set(id, pending);
+      void pending.then(() => { if (sending.get(id) === pending) sending.delete(id); });
+      return pending;
     }
     const name = (t, i) => t.name || `${tr("Terminal", "终端")} ${i + 1}`;
     function drawTermTabs() {
@@ -541,7 +548,7 @@
     function draw() { T.render(screen, screenNode); }
     function choose(t) {
       current = t; cursor = 0; selection += 1;
-      keys.value = "";
+      keys.value = lineDrafts.get(t.id) || "";
       keys.classList.toggle("line", t.mode === "line");
       keys.placeholder = t.mode === "line" ? tr("Type a command and press Enter", "输入命令后按回车") : "";
       screen.reset(); draw(); drawTermTabs(); fit(true); poll();
@@ -549,7 +556,7 @@
     }
     async function poll() {
       clearTimeout(timer);
-      if (!current || dock.hidden || owner !== view.session) return;
+      if (!current || dock.hidden || document.hidden || owner !== view.session) return;
       const id = current.id, sid = owner, version = revision, chosen = selection;
       const active = () => live(version, sid) && current?.id === id && selection === chosen;
       const request = `${version}:${chosen}`;
@@ -568,9 +575,13 @@
       } catch (err) { if (active()) status.textContent = err.message; }
       finally {
         if (polling === request) polling = null;
-        if (active()) timer = setTimeout(poll, Date.now() - lastActivity < 2000 ? 60 : 250);
+        if (active() && !document.hidden) {
+          const idle = Date.now() - lastActivity;
+          timer = setTimeout(poll, idle < 2000 ? 60 : idle < 15000 ? 250 : 1000);
+        }
       }
     }
+    document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(timer); else poll(); });
     let cell = null;
     function fit(force = false) {
       if (dock.hidden) return;
@@ -639,6 +650,7 @@
     async function closeTerminal(t) {
       const sid = owner, version = revision;
       await post("terminal", { action: "close", session: sid, id: t.id });
+      lineDrafts.delete(t.id);
       if (!live(version, sid)) return;
       list = list.filter((x) => x.id !== t.id);
       if (current?.id === t.id) { current = null; if (list.length) choose(list[0]); else { screen.reset(); draw(); } }
@@ -676,9 +688,12 @@
         event.preventDefault(); event.stopPropagation();
         const term = current, text = keys.value;
         if (!text || submitting.has(term.id)) return;
-        submitting.add(term.id);
+        submitting.add(term.id); lineDrafts.set(term.id, text);
         try {
-          if (await send(text + "\n") && current === term && keys.value === text) keys.value = "";
+          if (await send(text + "\n") && lineDrafts.get(term.id) === text) {
+            lineDrafts.delete(term.id);
+            if (current?.id === term.id && keys.value === text) keys.value = "";
+          }
         } finally { submitting.delete(term.id); }
         return;
       }
@@ -690,7 +705,11 @@
       if (value) { event.preventDefault(); event.stopPropagation(); send(value); }
     });
     keys.addEventListener("input", (event) => {
-      if (event.isComposing || current?.mode === "line") return;
+      if (current?.mode === "line") {
+        if (keys.value) lineDrafts.set(current.id, keys.value); else lineDrafts.delete(current.id);
+        return;
+      }
+      if (event.isComposing) return;
       if (keys.value) { send(keys.value); keys.value = ""; }
     });
     keys.addEventListener("compositionend", () => {
@@ -731,7 +750,7 @@
     return { show, hide: hideDock, toggle: () => (dock.hidden ? show() : hideDock()), start,
       sessionChanged: () => {
         revision += 1;
-        list = []; current = null; owner = ""; drawTermTabs(); screen.reset(); draw();
+        list = []; current = null; owner = ""; keys.value = ""; drawTermTabs(); screen.reset(); draw();
         if (!dock.hidden) show();
       }, screen };
   })();

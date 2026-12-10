@@ -430,11 +430,17 @@ class Workbench:
         self.started = time.time()
         self.terminals: dict[str, Terminal] = {}
         self.lock = threading.RLock()
+        self.closing = False
 
-    def context(self, data: dict) -> tuple[Any, Path]:
+    def conversation(self, data: dict) -> Any:
         sid = data.get("session")
         require(isinstance(sid, str) and sid, "Open or create a conversation first.", 409)
         c = self.hub.controller(sid)
+        require(not c.closed, "No such session.", 404)
+        return c
+
+    def context(self, data: dict) -> tuple[Any, Path]:
+        c = self.conversation(data)
         cwd = Path(c.agent.cfg.get("workdir") or c.cwd).resolve()
         require(cwd.is_dir(),
           "The working folder is missing. Restore it or start a conversation in another folder.", 409)
@@ -560,6 +566,16 @@ class Workbench:
                 return {"items": scripts(project), "project": project}
             from freehand import gitflow
             return gitflow.summary(cwd, pr=data.get("pr") != "0")
+        if action == "terminals":
+            c = self.conversation(data)
+            tid = data.get("id")
+            terms = (self.terminals.get(tid),) if tid else list(self.terminals.values())
+            try:
+                after = int(data.get("after") or 0)
+            except (ValueError, TypeError):
+                raise WorkbenchError("Invalid terminal output position.") from None
+            return {"items": [t.read(after, include_output=data.get("summary") != "1") for t in terms
+                              if t is not None and t.owner == c.dir.name]}
         c, cwd = self.context(data)
         if action == "files":
             base = c.dir.resolve() if data.get("root") == "session" else cwd
@@ -607,12 +623,6 @@ class Workbench:
                 patch = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
                             *(["--cached"] if staged else []), "--", path)
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
-        if action == "terminals":
-            tid = data.get("id")
-            terms = (self.terminals.get(tid),) if tid else list(self.terminals.values())
-            after, include_output = int(data.get("after") or 0), data.get("summary") != "1"
-            return {"items": [t.read(after, include_output=include_output) for t in terms
-                              if t is not None and t.owner == c.dir.name]}
         if action == "csv":
             path = inside(cwd, data.get("path", ""))
             require(path.is_file() and path.stat().st_size <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")
@@ -641,10 +651,34 @@ class Workbench:
         return None
 
     def post(self, action: str, data: dict) -> dict:
+        if action == "terminal" and data.get("action") != "start":
+            return self.terminal_control(data)
         if action in ("state", "endpoint-key", "advanced", "connection", "connection-models", "limits-install"):
             return self._post(action, data)
         with self.lock:
             return self._post(action, data)
+
+    def terminal_control(self, data: dict) -> dict:
+        c = self.conversation(data)
+        tid, operation = data.get("id"), data.get("action")
+        term = self.terminals.get(tid) if isinstance(tid, str) else None
+        require(term and term.owner == c.dir.name, "No such terminal in this session.", 404)
+        # Console writes, resizing and shutdown never hold the workbench's shared mutation lock.
+        if operation == "input":
+            require(isinstance(data.get("text"), str), "Terminal input must be text.")
+            term.write(data["text"])
+        elif operation == "resize":
+            try:
+                rows, cols = int(data.get("rows", 30)), int(data.get("cols", 100))
+            except (ValueError, TypeError, OverflowError):
+                raise WorkbenchError("Invalid terminal size.") from None
+            term.resize(rows, cols)
+        elif operation == "close":
+            term.close()
+            self.terminals.pop(term.id, None)
+        else:
+            raise WorkbenchError("Unknown terminal operation.")
+        return {"ok": True}
 
     def _post(self, action: str, data: dict) -> dict:
         if action in ("connection", "connection-models"):
@@ -741,32 +775,23 @@ class Workbench:
             return {"items": save_scripts(project, data.get("items"))}
         c, cwd = self.context(data)
         if action == "terminal":
-            operation = data.get("action")
-            if operation == "start":
-                require(len(self.terminals) < 12,
-                        "Close a terminal before opening another (maximum 12).", 409)
-                command, name = data.get("command"), data.get("name")
-                require(command is None or (isinstance(command, str) and len(command) <= 4000),
-                        "A script is one command line of up to 4000 characters.")
-                term = Terminal(cwd, c.dir.name)
-                term.name = str(name)[:60] if isinstance(name, str) else ""
-                self.terminals[term.id] = term
+            require(not self.closing, "The local service is closing.", 409)
+            require(len(self.terminals) < 12, "Close a terminal before opening another (maximum 12).", 409)
+            command, name = data.get("command"), data.get("name")
+            require(command is None or (isinstance(command, str) and len(command) <= 4000),
+                    "A script is one command line of up to 4000 characters.")
+            term = Terminal(cwd, c.dir.name)
+            term.name = name[:60] if isinstance(name, str) else ""
+            try:
                 if command:
                     term.write(command.strip() + "\r")
-                return term.read()
-            term = self.terminals.get(data.get("id"))
-            require(term and term.owner == c.dir.name, "No such terminal in this session.", 404)
-            if operation == "input":
-                require(isinstance(data.get("text"), str), "Terminal input must be text.")
-                term.write(data["text"])
-            elif operation == "resize":
-                term.resize(int(data.get("rows", 30)), int(data.get("cols", 100)))
-            elif operation == "close":
-                term.close()
-                self.terminals.pop(term.id)
-            else:
-                raise WorkbenchError("Unknown terminal operation.")
-            return {"ok": True}
+                ready = term.read()
+            except (ValueError, OSError):
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    term.close()
+                raise
+            self.terminals[term.id] = term
+            return ready
         if action == "open-folder":
             if sys.platform == "win32":
                 os.startfile(str(cwd))
@@ -936,5 +961,10 @@ class Workbench:
         return any(t.process.poll() is None for t in list(self.terminals.values()))
 
     def close(self) -> None:
-        for term in list(self.terminals.values()):
-            term.close()
+        with self.lock:
+            self.closing = True
+            terms = list(self.terminals.values())
+            self.terminals.clear()
+        for term in terms:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                term.close()

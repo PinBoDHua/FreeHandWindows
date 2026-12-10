@@ -127,6 +127,8 @@ def test_line_terminal_runs_commands_terminated_by_browser_enter(tmp_path, monke
         wait_until(lambda: expected + "\r\n" in terminal.read()["output"], what="line terminal output")
         terminal.write("exit\n")
         assert terminal.process.wait(timeout=10) == 0
+        wait_until(lambda: terminal.process.stdin.closed and terminal.process.stdout.closed,
+                   what="the line terminal pipes to close")
     finally:
         terminal.close()
 
@@ -589,3 +591,34 @@ def test_an_mcp_shim_that_exits_and_leaves_the_server_behind_is_still_cleaned_up
     worker = int(pidfile.read_text())
     wait_until(lambda: not host.pid_alive(worker), what="the detached MCP server to stop")
 
+
+def test_windows_line_terminal_bounds_input_when_the_child_is_not_reading(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from freehand import terminals
+
+    popen = subprocess.Popen
+
+    def start_child(_args, **kwargs):
+        return popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    monkeypatch.setattr(host, "shell", lambda: ("bash", sys.executable))
+    monkeypatch.setattr(terminals, "subprocess", SimpleNamespace(Popen=start_child, PIPE=subprocess.PIPE,
+                        STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired))
+    terminal = terminals.Terminal(tmp_path, "owner")
+    try:
+        started = time.monotonic()
+        with pytest.raises(ValueError, match="Terminal input is busy"):
+            for _ in range(64):
+                terminal.write("x" * terminals.INPUT_LIMIT)
+        assert time.monotonic() - started < 2
+        with pytest.raises(ValueError, match="limited to 64 KB"):
+            terminal.write("\n" * terminals.INPUT_LIMIT)  # CRLF expansion must also fit the limit
+        terminal.write("\x03")
+        assert terminal._line_input.empty()
+    finally:
+        terminal.close()
+    assert terminal.process.poll() is not None and not terminal._line_writer.is_alive()
+    assert terminal.process.stdin.closed

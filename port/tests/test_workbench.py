@@ -5,9 +5,12 @@ import os
 
 import json
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF8
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
+import threading
 import time
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -409,8 +412,6 @@ def test_terminal_interaction_interrupt_and_owner_isolation(client):
 
 
 def test_terminal_reads_return_only_retained_output_after_the_cursor(client, monkeypatch):
-    from types import SimpleNamespace
-
     from freehand import terminals
 
     def start(term, cwd):
@@ -439,6 +440,57 @@ def test_terminal_reads_return_only_retained_output_after_the_cursor(client, mon
     assert retained["reset"] and retained["output"] == old[3:] + "新🪴了"
     assert term.read(after=retained["cursor"] + 1)["output"] == ""
     assert not get(client, "terminals", other, id=term.id)[1]["items"]
+
+
+def test_blocked_terminal_input_does_not_hold_up_other_workbench_operations(client):
+    sid, other = create(client), create(client, True)
+    entered, release = threading.Event(), threading.Event()
+
+    def wait_for_input(_):
+        entered.set()
+        assert release.wait(10)
+
+    terminals = client.hub.workbench.terminals
+    terminals["busy"] = SimpleNamespace(id="busy", owner=sid, write=wait_for_input, close=lambda: None)
+    terminals["other"] = SimpleNamespace(id="other", owner=other, close=lambda: None)
+    with ThreadPoolExecutor(3) as pool:
+        pending = pool.submit(post, client, "terminal", sid, action="input", id="busy", text="fixture")
+        try:
+            assert entered.wait(5)
+            assert post(client, "terminal", sid, action="close", id="other")[0] == 404
+            close = pool.submit(post, client, "terminal", other, action="close", id="other")
+            settings = pool.submit(post, client, "skill", name="fixture", text="# Test")
+            assert close.result(timeout=3)[0] == 200 and settings.result(timeout=3)[0] == 200
+        finally:
+            release.set()
+        assert pending.result(timeout=5)[0] == 200
+
+
+def test_terminal_can_be_read_and_closed_after_the_working_folder_disappears(client, tmp_path):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    closed = []
+    term = SimpleNamespace(id="term", owner=sid, read=lambda *_a, **_k: {"output": "retained"},
+                           close=lambda: closed.append(True))
+    client.hub.workbench.terminals[term.id] = term
+    c.agent.cfg["workdir"] = str(tmp_path / "missing")
+    assert get(client, "files", sid)[0] == 409
+    assert get(client, "terminals", sid, id=term.id) == (200, {"items": [{"output": "retained"}]})
+    assert post(client, "terminal", sid, action="resize", id=term.id, rows=[])[0] == 400
+    assert post(client, "terminal", sid, action="close", id=term.id)[0] == 200 and closed == [True]
+
+
+def test_rejected_startup_input_closes_the_new_terminal_and_releases_its_slot(client, monkeypatch):
+    sid = create(client)
+    closed = []
+
+    def cannot_write(_):
+        raise ValueError("The shell cannot accept the startup command.")
+
+    term = SimpleNamespace(id="term", write=cannot_write, close=lambda: closed.append(True))
+    monkeypatch.setattr(workbench, "Terminal", lambda *_: term)
+    assert post(client, "terminal", sid, action="start", command="test script")[0] == 400
+    assert closed == [True] and not client.hub.workbench.terminals
 
 
 def test_safe_undo_preserves_other_files_and_refuses_same_file_edit(client):

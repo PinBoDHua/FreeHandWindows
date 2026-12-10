@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import os
+import queue
 import re
 import select
 import signal
@@ -17,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 OUTPUT_LIMIT = 1_000_000
+INPUT_LIMIT = 65_536
 
 
 class Terminal:
@@ -30,7 +33,10 @@ class Terminal:
         self.job = None
         self._pipe_mode = False
         self._encoding = "utf-8"
-        self._pipe_lock = threading.Lock()
+        self._close_lock = threading.Lock()
+        self._posix_io_lock = threading.Lock()
+        self._closing = threading.Event()
+        self._closed = False
         if os.name == "nt":
             self._start_windows(cwd)
         else:
@@ -85,10 +91,37 @@ class Terminal:
         self.process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=env,
                                         **host.group_kwargs())
-        self.job = host.ProcessJob()
-        self.job.assign(self.process)
+        job = host.ProcessJob()
+        if job.assign(self.process):
+            self.job = job
+        else:
+            job.close()
+        self._line_input: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
+        self._line_lock = threading.Lock()
+        self._line_stopped = threading.Event()
+        self._line_writer = threading.Thread(target=self._write_pipe, daemon=True, name="freehand-line-input")
+        self._line_writer.start()
         self._append_output("[Freehand] This Windows session does not provide a working pseudo console; "
                             "this terminal is line-based.\r\n")
+
+    def _write_pipe(self) -> None:
+        # Only this thread touches stdin. A program may stop consuming its pipe until interrupted or closed.
+        with self.process.stdin as stream:
+            try:
+                while not self._line_stopped.is_set():
+                    data = self._line_input.get()
+                    if data is None:
+                        break
+                    pending = memoryview(data)
+                    while pending and not self._line_stopped.is_set():
+                        written = stream.write(pending)
+                        if not written:
+                            return
+                        pending = pending[written:]
+            except OSError:
+                pass
+            finally:
+                self._line_stopped.set()
 
     def _read(self) -> None:
         decoder = codecs.getincrementaldecoder(self._encoding)("replace")
@@ -122,11 +155,12 @@ class Terminal:
             if self._pipe_mode:
                 self.process.stdout.close()
                 self.process.wait()
-                with self._pipe_lock:
-                    self.process.stdin.close()
+                self.close()
             elif self.pty is None:
                 self.process.wait()
-                os.close(self.fd)
+                with self._posix_io_lock:
+                    os.close(self.fd)
+                    self.fd = -1
 
     def _append_output(self, text: str) -> None:
         if not text:
@@ -162,44 +196,56 @@ class Terminal:
                     "mode": "line" if self._pipe_mode else "pty"}
 
     def write(self, text: str) -> None:
-        if self.process.poll() is not None:
+        if self._closing.is_set() or self.process.poll() is not None:
             raise ValueError("This terminal has exited. Start a new terminal.")
         data = text.encode()
-        if len(data) > 65536:
+        if len(data) > INPUT_LIMIT:
             raise ValueError("Terminal input is limited to 64 KB.")
         if self._pipe_mode:
             from freehand.runtime import host
             if data == b"\x03":                # a pipe has no console to deliver Ctrl-C to; stop the running child
-                host.interrupt_children(self.process.pid, job=self.job)
+                with self._close_lock:
+                    if self._closing.is_set():
+                        raise ValueError("This terminal has closed.")
+                    with self._line_lock:
+                        self._discard_line_input()
+                    host.interrupt_children(self.process.pid, job=self.job)
                 return
             line = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
             try:
                 data = line.encode(self._encoding)
             except UnicodeEncodeError:
                 raise ValueError("This shell's code page cannot read some characters in the command.") from None
-            with self._pipe_lock:
+            if len(data) > INPUT_LIMIT:
+                raise ValueError("Terminal input is limited to 64 KB.")
+            with self._line_lock:
+                if self._line_stopped.is_set():
+                    raise ValueError("This terminal has closed.")
                 try:
-                    while data:
-                        data = data[self.process.stdin.write(data):]
-                except (OSError, ValueError):
-                    raise ValueError("This terminal has closed.") from None
+                    self._line_input.put_nowait(data)
+                except queue.Full:
+                    raise ValueError(
+                        "Terminal input is busy. Try again once the running command reads input.") from None
             return
         if os.name == "nt":
             self.pty.write(data)
             return
-        deadline = time.monotonic() + 2
-        while data:
-            if time.monotonic() >= deadline:
-                raise ValueError("Terminal input is blocked; only part of the paste may have been accepted.")
-            try:
-                data = data[os.write(self.fd, data):]
-            except BlockingIOError:
-                select.select([], [self.fd], [], 0.1)
-            except OSError:
-                raise ValueError("This terminal has closed.") from None
+        with self._posix_io_lock:
+            if self.fd < 0 or self._closing.is_set():
+                raise ValueError("This terminal has closed.")
+            deadline = time.monotonic() + 2
+            while data:
+                if time.monotonic() >= deadline:
+                    raise ValueError("Terminal input is blocked; only part of the paste may have been accepted.")
+                try:
+                    data = data[os.write(self.fd, data):]
+                except BlockingIOError:
+                    select.select([], [self.fd], [], 0.1)
+                except OSError:
+                    raise ValueError("This terminal has closed.") from None
 
     def resize(self, rows: int, cols: int) -> None:
-        if self._pipe_mode:
+        if self._pipe_mode or self._closing.is_set():
             return
         if os.name == "nt":
             if self.process.poll() is None:
@@ -207,17 +253,38 @@ class Terminal:
             return
         import fcntl
         import termios
-        if self.process.poll() is None:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
-                        struct.pack("HHHH", max(2, min(rows, 200)), max(10, min(cols, 500)), 0, 0))
-            os.killpg(self.process.pid, signal.SIGWINCH)
+        with self._posix_io_lock:
+            if self.fd >= 0 and self.process.poll() is None and not self._closing.is_set():
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ,
+                            struct.pack("HHHH", max(2, min(rows, 200)), max(10, min(cols, 500)), 0, 0))
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(self.process.pid, signal.SIGWINCH)
 
     def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closing.set()
+            self._close()
+            self._closed = True
+
+    def _discard_line_input(self) -> None:
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self._line_input.get_nowait()
+
+    def _close(self) -> None:
         if self._pipe_mode:
             from freehand.runtime import host
+            with self._line_lock:
+                self._line_stopped.set()
+                # Keep scrollback in closed tabs without retaining any pending input.
+                self._discard_line_input()
+                self._line_input.put_nowait(None)
             if self.job is not None:
                 self.job.close()                 # kills a command that fork-reparented itself out of the tree
             host.terminate_tree(self.process)
+            self._line_writer.join(timeout=1)
             return
         if os.name == "nt":
             if self.pty is not None:

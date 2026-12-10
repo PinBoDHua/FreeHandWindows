@@ -771,6 +771,10 @@ class Hub:
 
     def remove(self, sid: str) -> None:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
+        with self.workbench.lock:
+            self._remove(sid)
+
+    def _remove(self, sid: str) -> None:
         c = self.controller(sid)
         c.idle()
         if c.locked_elsewhere():
@@ -779,6 +783,7 @@ class Hub:
         if any(t.process.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
         for terminal in owned:
+            terminal.close()
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
         c.closed = True
