@@ -255,6 +255,30 @@ def test_overview_only_builds_sidebar_rows_for_requested_sessions(tmp_path, monk
     assert all(f"{label}-{i}" in built for label in ("project", "loose") for i in (1, 2))
 
 
+def test_sidebar_search_reads_saved_sessions_once(tmp_path, monkeypatch):
+    client = Client(tmp_path / "search-notes")
+    try:
+        d = session.create(client.hub.cwd, interactive=True)
+        _listed(d, "Project notes", 1000.0)
+        original = session.all_sessions
+        reads = []
+
+        def all_sessions():
+            reads.append(True)
+            return original()
+
+        monkeypatch.setattr(session, "all_sessions", all_sessions)
+        status, found = client.request("/api/search?q=notes")
+        assert status == 200
+        assert [r["id"] for r in found["hits"]] == [d.name]
+        assert [(p["name"], p["count"]) for p in found["projects"]] == [("search-notes", 1)]
+        assert len(reads) == 1
+        assert client.request("/api/search?q=%20")[1] == {"hits": [], "projects": []}
+        assert len(reads) == 1
+    finally:
+        client.close()
+
+
 def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are_listed_before_a_session(
         tmp_path, isolated_home, monkeypatch):
     srv = FakeResponses([])

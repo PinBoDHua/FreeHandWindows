@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,7 @@ TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
 IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one image
 FILES_MAX = 20000              # files looked through for an @ mention
+FILES_TTL = 3.0                # reuse a project scan while the person is typing a file name
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
@@ -235,6 +237,48 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
         raise ApiError(409, "The system could not open this file. Use Download or Copy path instead.") from None
 
 
+class _MentionIndex:
+    def __init__(self, cwd: Path) -> None:
+        self.cwd = cwd
+        self._lock = threading.Lock()
+        self._cached: tuple[float, list[tuple[str, str, str]]] | None = None
+
+    def _entries(self) -> list[tuple[str, str, str]]:
+        # Overlapping keystrokes in this folder can share a scan without holding up other folders.
+        with self._lock:
+            if self._cached is not None and time.monotonic() < self._cached[0]:
+                return self._cached[1]
+            names = [n.replace(os.sep, "/") for n in self._scan()[:FILES_MAX]]
+            entries = [(n, n.lower(), os.path.basename(n).lower()) for n in names]
+            self._cached = time.monotonic() + FILES_TTL, entries
+            return entries
+
+    def _scan(self) -> list[str]:
+        try:
+            # NUL delimiters preserve names that Git otherwise quotes and escapes.
+            out = subprocess.run([*session.GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                                 stdin=subprocess.DEVNULL, cwd=self.cwd, capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=10)
+            if out.returncode == 0:
+                return [n for n in out.stdout.split("\0") if n]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        names: list[str] = []
+        for root, dirs, found in os.walk(self.cwd):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
+            relative = os.path.relpath(root, self.cwd)
+            names.extend(found if relative == "." else (os.path.join(relative, f) for f in found))
+            if len(names) >= FILES_MAX:
+                break
+        return names
+
+    def matches(self, q: str) -> list[str]:
+        q = q.lower()
+        hits = [entry for entry in self._entries() if q in entry[1]]
+        hits.sort(key=lambda entry: (q not in entry[2], not entry[2].startswith(q), len(entry[0])))
+        return [name for name, _, _ in hits[:30]]
+
+
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
@@ -244,6 +288,7 @@ class Hub:
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
+        self._mentions = lru_cache(maxsize=4)(_MentionIndex)
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
@@ -318,11 +363,14 @@ class Hub:
                 self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
             return self.controllers[sid]
 
-    def listed_sessions(self) -> list[dict[str, Any]]:
-        found = session.all_sessions()
+    def listed_sessions(self, found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        found = session.all_sessions() if found is None else found
         known = {s["id"] for s in found}
         with self.lock:                     # a first message being set up (snapshot, files) is not on disk yet
             starting = [c for c in self.controllers.values() if c.busy and c.dir.name not in known]
+        if not starting:
+            return found
+        found = found.copy()
         for c in starting:
             s = session.info(c.dir)
             if s:
@@ -397,21 +445,22 @@ class Hub:
         session._atomic_write_json(path, data)
         c.emit({"type": "flags", "state": c.state()})       # the other tabs
 
-    def search(self, q: str, limit: int = 40) -> list[dict[str, Any]]:
+    def search(self, q: str, limit: int = 40, *, found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         """The sessions whose name, project or conversation (the person's messages and the replies) has *q* in it,
         newest first, with the line it is in: the sidebar's search, which otherwise only sees the names it lists.
         Archived sessions are found too, and say so."""
         needle = q.strip().lower()
         if not needle:
             return []
+        found = session.all_sessions() if found is None else found
         hits: list[dict[str, Any]] = []
-        for s in session.all_sessions():
+        for s in found:
             if not (s.get("interactive") and s.get("cwd")):
                 continue
             title = s.get("title") or ""
             line = ""
-            project = self.row(s)["project"]
-            if needle not in title.lower() and needle not in project.lower():
+            row = self.row(s)
+            if needle not in title.lower() and needle not in row["project"].lower():
                 d = session.sessions_dir() / s["id"]
                 try:
                     raw = (d / "log" / "journal.jsonl").read_text(encoding="utf-8", errors="replace")
@@ -425,7 +474,7 @@ class Hub:
                     continue                                    # only in commands or their output
                 at = line.lower().index(needle)
                 line = ("…" if at > 40 else "") + line[max(0, at - 40):at + 80]
-            hits.append({**self.row(s), "line": line})
+            hits.append({**row, "line": line})
             if len(hits) >= limit:
                 break
         return hits
@@ -442,13 +491,15 @@ class Hub:
                                               "hidden": hidden if listed else hidden + [path]})
         return path
 
-    def found_projects(self, q: str, cwd: Path | None) -> list[dict[str, Any]]:
+    def found_projects(self, q: str, cwd: Path | None, *,
+                       found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         """The sidebar's projects whose folder name has *q* in it, for the search to offer them."""
         needle = q.strip().lower()
         if not needle:
             return []
+        projects = self.projects(cwd, limit=10**6, found=self.listed_sessions(found))
         return [{"path": p["path"], "name": p["name"], "count": p["count"]}
-                for p in self.projects(cwd, limit=10**6) if needle in p["name"].lower() and not p["missing"]][:10]
+                for p in projects if needle in p["name"].lower() and not p["missing"]][:10]
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
         found = self.listed_sessions()
@@ -701,27 +752,9 @@ class Hub:
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
-        try:
-            # -z: without it Git quotes and escapes a name with non-ASCII bytes, a quote, a backslash or a tab
-            out = subprocess.run([*session.GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                                 stdin=subprocess.DEVNULL,
-                                 cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", timeout=10)
-            names = [n for n in out.stdout.split("\0") if n] if out.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired):
-            names = None
-        if names is None:
-            names = []
-            for root, dirs, found in os.walk(cwd):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
-                names += [os.path.relpath(os.path.join(root, f), cwd) for f in found]
-                if len(names) > FILES_MAX:
-                    break
-        names = [n.replace(os.sep, "/") for n in names]          # the page and @ mention speak one path style
-        q = q.lower()
-        hits = [n for n in names[:FILES_MAX] if q in n.lower()]
-        hits.sort(key=lambda n: (q not in os.path.basename(n).lower(), not os.path.basename(n).lower().startswith(q),
-                                 len(n)))
-        return hits[:30]
+        with self.lock:
+            index = self._mentions(cwd)
+        return index.matches(q)
 
     def commands(self, cwd: Path | None, c: Controller | None) -> list[dict[str, str]]:
         """The slash commands that are messages (usercommands.py), for the page's `/` menu: the project's own only
@@ -985,7 +1018,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(hub.settings(hub.location(query)))
         elif parts == ["api", "search"]:
             q = str(query.get("q") or "")[:200]
-            self.json({"hits": hub.search(q), "projects": hub.found_projects(q, hub.location(query))})
+            found = session.all_sessions() if q.strip() else []
+            self.json({"hits": hub.search(q, found=found),
+                       "projects": hub.found_projects(q, hub.location(query), found=found)})
         elif parts == ["api", "files"]:
             cwd = hub.location(query)
             self.json({"files": hub.files(cwd, query.get("q", "")) if cwd else []})
