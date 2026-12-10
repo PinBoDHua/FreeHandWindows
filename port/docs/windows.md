@@ -110,6 +110,10 @@ emulation reparents out of the process tree, and the job also cleans them up whe
 - File lists shown to the page and `@` completion use `/` separators on every platform.
 - A Windows account protects `~/.freehand` with its profile ACLs; `stat` mode bits (`0600`) are a POSIX concept and
   `freehand doctor` reports the ACL situation instead.
+- Windows still limits a path to 260 characters unless `LongPathsEnabled` is on (registry
+  `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, or the Group Policy for long paths) and the program is
+  long-path aware. `freehand doctor` reports the setting, so a deep project that fails in Git or Python has a visible
+  reason instead of a mysterious `path too long`.
 
 ## ACP and MCP
 

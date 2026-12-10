@@ -101,6 +101,22 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Working/Worked summaries include failed and stopped command counts even when collapsed. A stopped command is
   not counted as failed.
 
+## Accessibility
+
+The page is usable with a keyboard and a screen reader; `tests/test_web_a11y.py` checks the parts that are easy to
+regress:
+
+- Sending a message, errors and the end of a turn are announced through two polite live regions (`#announce` and
+  `#notice`); the conversation itself is not a live region, so a streaming reply is not read word by word.
+- Dialogs take their accessible name from their heading and return focus to the control that opened them; Escape
+  closes them, and a question stacked over Settings leaves that page as it was.
+- The `/` and `@` suggestion list is a listbox controlled by the message box (`aria-expanded`, `aria-controls`,
+  `aria-activedescendant`); its options are out of the tab order and activate with a click or with Enter in the
+  message box.
+- Secondary text, hints and the placeholder meet WCAG AA contrast (4.5:1) in both themes; menus keep a visible focus
+  ring in forced-colours/high-contrast mode, and the terminal screen shows the focus that its invisible input holds.
+- The Activity button names its count and whether those conversations are working or finished since the last look.
+
 ## Composer and model picker
 
 - **Settings → General → Next question** optionally suggests your next message in grey after a reply. Off by

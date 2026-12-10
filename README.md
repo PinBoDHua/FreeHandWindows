@@ -36,6 +36,11 @@ Windows 安装包和便携版由本移植项目从该源码构建。
 - 运行时与集成审计修复：Windows 上并发刷新登录令牌现在跨进程串行，不再互相作废；行模式终端 Ctrl-C 只停止正在运行的命令、
   终端继续可用（Windows 作业对象跟踪 Git Bash fork 出来的进程）；PowerShell/cmd 输出按控制台代码页解码，中文不再乱码；
   `freehand mcp` 关闭 stdio 服务器时结束整个进程树；ACP 停止服务器改为有界等待；过大的图片在读取前按文件大小拒绝。
+- 无障碍审计修复：发送、错误与完成通过 live region 播报；对话框以标题命名并把焦点还给打开者；`/` 与 `@` 提示列表接入
+  combobox 语义与点击激活；次要文字和占位符在明暗主题下都达到 WCAG AA 对比度；强制色彩模式下菜单保留焦点环；终端输出是
+  命名 log 且焦点可见；抽屉打开时焦点移入；Activity 按钮播报数量与状态。
+- 安全与健壮性：`freehand mcp` 错误文本会脱敏服务器 stderr 中的凭据（该文本会进入模型可见的工具输出）；会话标题与 ACP
+  绑定对 `session.json` 的更新改为跨进程串行；`freehand doctor` 报告 Windows 长路径支持；失败的界面测试不再让 pytest 挂起。
 - 新增 Windows 专项测试：持久 MCP 守护进程的 token 校验与状态清理、Mintty 管道识别、DEVNULL 不触发 winpty。
 
 ## Windows 本地更新 · 2026-12-09
