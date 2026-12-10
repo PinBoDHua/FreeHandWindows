@@ -66,13 +66,15 @@ def _image_file(raw: str, cwd: Path, *, shell_escaped: bool) -> Path | None:
     path = existing(raw, cwd)
     if path is not None:
         return path
-    if shell_escaped:
+    windows_path = PureWindowsPath(raw).is_absolute()
+    # WSL needs the original drive or UNC spelling, including the backslashes.
+    if shell_escaped and (os.name == "nt" or not windows_path):
         unescaped = _unescape_shell(raw)
         if unescaped != raw:
             path = existing(unescaped, cwd)
             if path is not None:
                 return path
-    if PureWindowsPath(raw).is_absolute():
+    if windows_path:
         # Terminal can paste Windows paths into WSL unchanged; wslpath knows the actual drive and UNC mounts.
         if sys.platform != "linux":
             return None
@@ -318,33 +320,30 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     inbox: queue.Queue[bytes | None] = queue.Queue()
 
     def drain() -> None:
+        assert proc.stdout is not None
         try:
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read1(65536)
-                if not chunk:
-                    break
-                inbox.put(chunk)
+            with proc.stdout:
+                while cancel is None or not cancel.is_set():
+                    chunk = proc.stdout.read1(65536)
+                    if not chunk:
+                        break
+                    inbox.put(chunk)
         except (OSError, ValueError):
             pass
         finally:
             inbox.put(None)
 
     threading.Thread(target=drain, name="freehand-shell-reader", daemon=True).start()
-    stopped = False
     try:
-        while True:
+        while cancel is None or not cancel.is_set():
             try:
                 chunk = inbox.get(timeout=0.1)
             except queue.Empty:
-                if cancel is not None and cancel.is_set():
-                    stopped = True
-                    break
                 continue
             if chunk is None:
                 break
             chunks.append(chunk)
-        if stopped:
+        if cancel is not None and cancel.is_set():
             stop_shell(proc)
             try:
                 proc.wait(timeout=10)

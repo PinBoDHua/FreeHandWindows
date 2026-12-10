@@ -300,17 +300,17 @@ def test_an_image_path_in_a_message_is_attached(tmp_path):
 def test_stopping_a_command_does_not_wait_for_a_descendant_that_holds_its_output(tmp_path):
     """`taskkill /T` on Git Bash can leave a grandchild behind; the stop must not wait for that pipe to close."""
     result, box = {}, []
+    cancel = threading.Event()
     worker = threading.Thread(target=lambda: result.update(
-        out=inputs.run_shell("sleep 30", tmp_path, 1000, started=box.append)))
+        out=inputs.run_shell("sleep 30", tmp_path, 1000, started=box.append, cancel=cancel)))
     worker.start()
     try:
         wait_until(lambda: box, what="the command")
-        inputs.stop_shell(box[0])
+        cancel.set()
         worker.join(10)
         assert not worker.is_alive()
         code, output = result["out"]
         assert code not in (None, 0) and "never" not in output
     finally:
-        if worker.is_alive() and box:
-            inputs.stop_shell(box[0])
+        cancel.set()
         worker.join(10)

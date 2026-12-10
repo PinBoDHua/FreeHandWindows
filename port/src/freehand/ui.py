@@ -1831,7 +1831,6 @@ class Interactive:
         if not command:
             return
         limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
-        procs: list[Any] = []
         try:
             if self.prompt is None:                       # no screen to keep alive (a test, a pipe)
                 rc, output = inputs.run_shell(command, self.cwd, limit)
@@ -1839,13 +1838,12 @@ class Interactive:
                 # in a thread, with a line saying it runs: the screen froze, and Esc could not stop it
                 # (it has no keyboard: an editor or a password prompt waits until Esc)
                 chunks: list[bytes] = []
+                cancel = threading.Event()
                 done, got = self.wait(f"Running {command.splitlines()[0][:48]}",
-                                      lambda: inputs.run_shell(command, self.cwd, limit, started=procs.append,
-                                                               output=chunks),
+                                      lambda: inputs.run_shell(command, self.cwd, limit, output=chunks, cancel=cancel),
                                       tail=lambda: inputs.shown_so_far(chunks))
                 if not done:
-                    if procs:
-                        inputs.stop_shell(procs[0])
+                    cancel.set()
                     self.renderer.notice(f"stopped: {command.splitlines()[0][:60]}", "warn")
                     return
                 rc, output = got
