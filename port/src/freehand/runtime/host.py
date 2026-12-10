@@ -244,13 +244,10 @@ def shell_label() -> str:
 
 
 def shell_output_encoding() -> str:
-    """How the tool's shell writes bytes: Git Bash is UTF-8; Windows PowerShell 5.1 and cmd.exe use the console
-    (OEM) code page, while PowerShell 7 writes UTF-8."""
-    kind, executable = shell()
+    """Git Bash writes UTF-8. Native PowerShell and cmd use the OEM code page in our hidden console."""
+    kind, _ = shell()
     if not IS_WINDOWS or kind in ("bash", "sh"):
         return "utf-8"
-    if kind == "powershell":
-        return "oem" if Path(executable).stem.lower() == "powershell" else "utf-8"
     return "oem"
 
 

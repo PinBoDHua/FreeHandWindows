@@ -4,7 +4,9 @@
 Linux；本工作区中的版本让 CLI、交互式终端界面、Web 界面、ACP 编辑器集成和桌面端都能直接在 Windows 上运行，不再要求
 WSL2。
 
-源码位于 [`port/`](port/)。它基于上游 `main` 分支（v0.1.4）移植，并保留了原有的 MIT 许可证。
+源码位于 [`port/`](port/)，基于微软 FreeHand 的源码标签
+[`v0.1.5`](https://github.com/microsoft/FreeHand/releases/tag/v0.1.5)（`50ffa88`），并保留 MIT 许可证。
+Windows 安装包和便携版由本移植项目从该源码构建。
 
 ## Windows 本地更新 · 2026-12-10
 
@@ -67,7 +69,7 @@ WSL2。
   关闭窗口后后台服务仍能继续运行。
 - **文档**：新增 [`port/docs/windows.md`](port/docs/windows.md)；README 的中英文安装说明已更新。
 
-## 移植验证
+## v0.1.4 移植验证
 
 在 Windows 10 19045 / Python 3.15 上（2026-12-10，最新一次完整运行）：
 
@@ -117,7 +119,7 @@ npm install
 npm run dist -- --win --x64 --publish never
 ```
 
-默认输出目录为 `desktop/dist`，其中会生成 `Freehand-0.1.4-x64.exe` 和 `Freehand-0.1.4-x64-portable.exe`。
+默认输出目录为 `desktop/dist`，其中会生成 `Freehand-0.1.5-x64.exe` 和 `Freehand-0.1.5-x64-portable.exe`。
 
 ## 测试
 
@@ -158,14 +160,14 @@ port/                 Freehand 源码（Windows 移植）
 
 ## English summary
 
-This workspace contains a native **Windows port of microsoft/FreeHand**, based on v0.1.4. The CLI, TUI, web UI, ACP
-integration and desktop app run natively (no WSL required). The single `bash` tool uses Git for Windows' POSIX bash
+This workspace contains a native **Windows port of microsoft/FreeHand**, based on the upstream v0.1.5 source tag. The CLI, TUI,
+web UI, ACP integration and desktop app run natively (no WSL required). The single `bash` tool uses Git for Windows' POSIX bash
 (never WSL) and falls back to PowerShell when Git is absent. The port also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
 and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
 
-Verification on Windows 10: **2130 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped** in the
-real-browser suite (Chrome for Testing 159), plus 50 Windows-specific tests. The Windows desktop build produces both the
-NSIS installer and a portable executable, each with a bundled CLI.
+Previous v0.1.4 verification on Windows 10: **2130 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped**
+in the real-browser suite (Chrome for Testing 159), plus 50 Windows-specific tests. The Windows desktop build produces
+both the NSIS installer and a portable executable, each with a bundled CLI.
 
 See [`port/docs/windows.md`](port/docs/windows.md) for details.

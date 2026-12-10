@@ -519,12 +519,11 @@ def test_the_tool_decodes_powershell_output_in_its_own_encoding(monkeypatch):
     from freehand.runtime import host
 
     monkeypatch.setenv("FREEHAND_SHELL", "powershell")
-    kind, executable = host.shell()
-    expected = "oem" if Path(executable).stem.lower() == "powershell" else "utf-8"
-    assert kind == "powershell" and host.shell_output_encoding() == expected
-    result = subprocess.run(host.shell_command("Write-Output '涓枃'"), capture_output=True,
-                            stdin=subprocess.DEVNULL, **host.group_kwargs(), timeout=60)
-    assert "涓枃" in result.stdout.decode(expected, "replace")
+    assert host.shell()[0] == "powershell" and host.shell_output_encoding() == "oem"
+    result = subprocess.run(host.shell_command("Write-Output ([string][char]0x4E2D + [char]0x6587)"),
+                            capture_output=True, stdin=subprocess.DEVNULL, **host.group_kwargs(), timeout=60)
+    sample = "中文".encode("oem", "replace").decode("oem")
+    assert result.returncode == 0 and result.stdout.decode(host.shell_output_encoding()).strip() == sample
 
 
 def test_an_mcp_server_that_ignores_stdin_eof_is_killed_with_its_shim(tmp_path, monkeypatch):
