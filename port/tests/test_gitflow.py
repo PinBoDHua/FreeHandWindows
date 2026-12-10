@@ -55,6 +55,22 @@ def test_summary_lists_every_local_branch_even_beyond_two_hundred(client):
     assert summary["branches"] == branches
 
 
+def test_summary_counts_tracking_history_and_reads_rename_destinations(client, tmp_path):
+    cwd = client.hub.cwd
+    repo(cwd, tmp_path / "remote.git")
+    git(cwd, "config", "status.aheadBehind", "false")
+    git(cwd, "commit", "--allow-empty", "-m", "local change")
+    renamed = "renamed file with spaces.txt"
+    git(cwd, "mv", "a.txt", renamed)
+    (cwd / "new file.txt").write_text("untracked\n")
+
+    status, summary = get(client, "git-summary", folder=str(cwd), pr="0")
+    assert status == 200
+    assert [summary[k] for k in ("branch", "upstream", "ahead", "behind")] == ["main", "origin/main", 1, 0]
+    assert summary["changes"] == 2
+    assert summary["changed"] == [renamed, "new file.txt"]
+
+
 @pytest.mark.parametrize("state, expected", [
     ({"repo": False}, None),
     ({"branch": "", "changes": 1}, None),

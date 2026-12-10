@@ -507,15 +507,25 @@
   $("dock").after(dock);
 
   const terminal = (() => {
-    let list = [], current = null, cursor = 0, polling = null, timer = 0, owner = "", lastOutput = 0;
+    let list = [], current = null, cursor = 0, polling = null, timer = 0, owner = "", lastActivity = 0;
     let revision = 0, selection = 0, loading = null, creating = null;
     const starting = new Map();
     const submitting = new Set();
     const live = (version, sid) => version === revision && sid === view.session && !dock.hidden;
     const screen = new T.Screen(24, 80, (reply) => { if (current?.mode !== "line") send(reply); });
-    const send = (text) => current && owner === view.session
-      && post("terminal", { action: "input", session: owner, id: current.id, text })
-      .then(() => true, (err) => { status.textContent = err.message; return false; });
+    function send(text) {
+      if (!current || owner !== view.session) return;
+      const sid = owner, version = revision, chosen = selection;
+      const active = () => live(version, sid) && selection === chosen;
+      return post("terminal", { action: "input", session: sid, id: current.id, text }).then(() => {
+        if (active()) {
+          const now = Date.now(), idle = now - lastActivity >= 2000;
+          lastActivity = now;
+          if (idle) poll();   // a keystroke wakes the idle loop; active terminals already poll quickly
+        }
+        return true;
+      }, (err) => { if (active()) status.textContent = err.message; return false; });
+    }
     const name = (t, i) => t.name || `${tr("Terminal", "终端")} ${i + 1}`;
     function drawTermTabs() {
       termTabs.replaceChildren(...list.map((t, i) => {
@@ -538,7 +548,8 @@
       if (!dock.hidden && !dialog.open) keys.focus();
     }
     async function poll() {
-      if (!current || dock.hidden) return;
+      clearTimeout(timer);
+      if (!current || dock.hidden || owner !== view.session) return;
       const id = current.id, sid = owner, version = revision, chosen = selection;
       const active = () => live(version, sid) && current?.id === id && selection === chosen;
       const request = `${version}:${chosen}`;
@@ -548,25 +559,18 @@
         const found = (await get("terminals", { session: sid, id, after: cursor })).items[0];
         if (!found || !active()) return;
         if (found.reset) screen.reset();
-        if (found.output) { screen.write(found.output); lastOutput = Date.now(); draw(); }
+        if (found.output) { screen.write(found.output); lastActivity = Date.now(); draw(); }
         cursor = found.cursor;
         const location = (found.mode === "line" ? `${tr("Line mode", "行模式")} · ` : "") + short(found.cwd);
         const label = found.exit === null || found.exit === undefined ? location
           : `${tr("Exited", "已退出")} (${found.exit}) · ${short(found.cwd)}`;
         if (status.textContent !== label) status.textContent = label;
       } catch (err) { if (active()) status.textContent = err.message; }
-      finally { if (polling === request) polling = null; }
+      finally {
+        if (polling === request) polling = null;
+        if (active()) timer = setTimeout(poll, Date.now() - lastActivity < 2000 ? 60 : 250);
+      }
     }
-    const tick = () => {
-      clearTimeout(timer);
-      if (dock.hidden) return;
-      const version = revision;
-      poll().finally(() => {
-        if (version === revision && !dock.hidden) {
-          timer = setTimeout(tick, Date.now() - lastOutput < 2000 ? 60 : 250);
-        }
-      });
-    };
     let cell = null;
     function fit(force = false) {
       if (dock.hidden) return;
@@ -609,7 +613,8 @@
       if (!live(version, sid)) return;
       list = found.items;
       if (!list.length) { await start(null, null, version); return; }
-      if (!current || !list.some((t) => t.id === current.id)) choose(list[0]); else drawTermTabs();
+      if (!current || !list.some((t) => t.id === current.id)) choose(list[0]);
+      else { drawTermTabs(); poll(); }
     }
     async function start(command, label, version = revision) {
       if (!view.session) { return show(); }
@@ -630,7 +635,6 @@
       owner = sid;
       list = list.filter((x) => x.id !== t.id).concat(t);
       choose(t);
-      tick();
     }
     async function closeTerminal(t) {
       const sid = owner, version = revision;
@@ -654,7 +658,6 @@
         status.replaceChildren(document.createTextNode(err.message + " "), retry);
       }).finally(() => { if (loading?.version === version) loading = null; });
       loading = { version, promise };
-      tick();
       return promise;
     }
     function hideDock() {

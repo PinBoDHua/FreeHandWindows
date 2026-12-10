@@ -6,6 +6,7 @@ config.json, transcript.json, log/, .state/) plus session.json (cwd, created, mo
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import platform
@@ -597,18 +598,15 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        with host.open_text(d / "session.json") as f:
-            data = json.load(f)
-            updated = os.fstat(f.fileno()).st_mtime
+        data, updated = _session_record(d / "session.json")
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
     try:
-        with host.open_text(d / ".state" / "meta.json") as f:
-            meta = json.load(f)
-            if isinstance(meta, dict) and meta:
-                updated = os.fstat(f.fileno()).st_mtime
+        meta, modified = _session_record(d / ".state" / "meta.json")
+        if isinstance(meta, dict) and meta:
+            updated = modified
     except (FileNotFoundError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
@@ -632,6 +630,25 @@ def _file_version(path: Path) -> tuple[int, ...]:
     # Detect both in-place edits and atomic replacement by another Freehand process.
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _session_record(path: Path) -> tuple[Any, float]:
+    try:
+        version = _file_version(path)
+    except PermissionError:
+        return _read_session_record(path)  # retain the sharing-violation retry during a Windows rename
+    data, modified = _cached_session_record(path, version)
+    return copy.deepcopy(data), modified
+
+
+@lru_cache(maxsize=8192)
+def _cached_session_record(path: Path, _version: tuple[int, ...]) -> tuple[Any, float]:
+    return _read_session_record(path)
+
+
+def _read_session_record(path: Path) -> tuple[Any, float]:
+    with host.open_text(path) as f:
+        return json.load(f), os.fstat(f.fileno()).st_mtime
 
 
 @lru_cache(maxsize=4096)
@@ -689,12 +706,18 @@ def clip_title(line: str, limit: int = 80) -> str:
 def all_sessions() -> list[dict[str, Any]]:
     """Every session the person has sent a message in, or that has run a model call; the one they wrote to last
     first."""
-    root = sessions_dir()
-    if not root.is_dir():
-        return []
-    found = [info(d) for d in root.iterdir() if d.is_dir()]
+    found = _session_records()
     return sorted((s for s in found if s.get("turns") or s.get("has_messages")), key=lambda s: s["asked"],
                   reverse=True)
+
+
+def _session_records() -> list[dict[str, Any]]:
+    try:
+        entries = os.scandir(sessions_dir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    with entries:
+        return [info(Path(entry.path)) for entry in entries if entry.is_dir()]
 
 
 def find(prefix: str) -> Path | None:
@@ -947,10 +970,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
 
 def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
     """Sessions started in *cwd* (the interactive ones, unless told otherwise), most recently used first."""
-    root = sessions_dir()
-    if not root.is_dir():
-        return []
-    found = [info(d) for d in root.iterdir() if d.is_dir()]
+    found = _session_records()
     return sorted((s for s in found if s.get("cwd") == str(cwd) and (s.get("turns") or s.get("has_messages"))
                    and (s.get("interactive") or not interactive_only)), key=lambda s: s["asked"], reverse=True)
 

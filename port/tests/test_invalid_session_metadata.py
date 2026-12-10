@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -48,6 +49,28 @@ def test_bare_list_transcript_keeps_title_and_forks(tmp_path):
     assert json.loads((branch / "transcript.json").read_text()) == {
         "items": [{"role": "user", "content": "hello from a bare list"}]
     }
+
+
+def test_listing_refreshes_replaced_records_and_does_not_share_mutable_metadata(tmp_path):
+    saved = session.create(tmp_path, interactive=True)
+    session.set_title(saved, "Initial")
+    meta = saved / ".state" / "meta.json"
+    meta.parent.mkdir(exist_ok=True)
+    meta.write_text('{"turn": 1, "nested": {"value": 1}}')
+    record, = session.all_sessions()
+    record["meta"]["nested"]["value"] = 0
+    assert session.info(saved)["meta"]["nested"]["value"] == 1
+
+    session.set_title(saved, "Renamed")
+    modified = meta.stat().st_mtime_ns
+    replacement = meta.with_suffix(".tmp")
+    replacement.write_text('{"turn": 2, "nested": {"value": 1}}')
+    os.utime(replacement, ns=(modified, modified))
+    replacement.replace(meta)
+    record, = session.for_cwd(tmp_path)
+    assert (record["title"], record["turns"]) == ("Renamed", 2)
+    meta.unlink()
+    assert session.all_sessions() == []
 
 
 @pytest.mark.parametrize(

@@ -116,6 +116,10 @@ def test_line_terminal_edits_locally_and_submits_with_enter(client, chrome_page,
     start(chrome_page, client, sid)
     chrome_page.eval("freehandWorkbench.open('terminal')")
     chrome_page.wait_for("document.querySelector('.term-input.line')?.getBoundingClientRect().width > 100")
+    chrome_page.eval("(() => { const schedule = window.setTimeout; window.setTimeout = (fn, delay, ...args) => {"
+                     "if (delay === 250 && ['poll', 'tick'].includes(fn.name)) { window.idlePoll = true; delay = 60000; }"
+                     "return schedule(fn, delay, ...args); }; })()")
+    chrome_page.wait_for("window.idlePoll")  # Hold the idle tick so the input has to wake the poll itself.
     chrome_page.eval("(() => { const field = document.querySelector('.term-input.line'); "
                      "field.value = `printf 'browser-%s\\\\n' 中文`; "
                      "field.dispatchEvent(new InputEvent('input', {bubbles: true})); })()")
@@ -126,6 +130,32 @@ def test_line_terminal_edits_locally_and_submits_with_enter(client, chrome_page,
     assert chrome_page.eval("document.querySelector('.term-input.line').value") == ""
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
     assert not chrome_page.exceptions
+
+
+def test_terminal_keeps_retained_rows_when_scrollback_rolls_over(client, chrome_page):
+    start(chrome_page, client, create(client))
+    assert chrome_page.eval(r"""(() => {
+      const { Screen, render } = FreehandTerminal;
+      const screen = new Screen(2, 14);
+      const node = document.createElement('div');
+      screen.scrollbackMax = 3;
+      screen.write('first\r\nsecond\r\nthird\r\nfourth\r\nfifth');
+      render(screen, node);
+      const second = node.children[1].firstChild;
+      screen.write('\r\nsixth');
+      render(screen, node);
+      const retained = node.firstChild.firstChild === second;
+      const cursor = node.querySelectorAll('.cursor').length === 1;
+      screen.resize(2, 10);
+      render(screen, node);
+      const resized = node.firstChild.textContent === 'second    ';
+      screen.write('\x1b[?1049h');
+      render(screen, node);
+      const alternate = node.childElementCount === 2;
+      screen.write('\x1b[?1049l');
+      render(screen, node);
+      return [retained, cursor, resized, alternate, node.childElementCount === 5];
+    })()""") == [True] * 5
 
 
 def test_preview_uses_different_cookie_host_and_blocks_service_origin(client, chrome_page):

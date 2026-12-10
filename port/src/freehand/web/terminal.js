@@ -38,6 +38,7 @@
       this.alt = null;
       this.lines = this.main;
       this.scrollback = [];
+      this.scrollbackRuns = new WeakMap();
       this.x = 0; this.y = 0; this.pendingWrap = false;
       this.top = 0; this.bottom = this.rows - 1;
       this.saved = { x: 0, y: 0, attr: PLAIN };
@@ -47,18 +48,21 @@
       this.version = (this.version || 0) + 1;
     }
     grid(n) { return Array.from({ length: n }, () => this.row()); }
-    row() { return Array.from({ length: this.cols }, () => blank(PLAIN)); }
+    row(attr = PLAIN) { return Array(this.cols).fill(blank(attr)); }
     resize(rows, cols) {
       rows = Math.max(2, rows | 0); cols = Math.max(10, cols | 0);
       if (rows === this.rows && cols === this.cols) return;
       const fit = (lines) => {
+        const cell = blank(PLAIN);
         for (const line of lines) {
           if (line.length > cols) line.length = cols;
-          while (line.length < cols) line.push(blank(PLAIN));
+          while (line.length < cols) line.push(cell);
         }
       };
       this.cols = cols;
       fit(this.main); fit(this.scrollback); if (this.alt) fit(this.alt);
+      // Resizing can edit history in place or bring a history row back onto the live screen.
+      this.scrollbackRuns = new WeakMap();
       const adjust = (lines, isMain) => {
         while (lines.length > rows) {
           // keep the cursor's line in sight: the lines above it go to the scrollback first
@@ -86,13 +90,13 @@
           this.scrollback.push(gone);
           if (this.scrollback.length > this.scrollbackMax) this.scrollback.shift();
         }
-        this.lines.splice(bottom, 0, this.row().map(() => blank(this.bgOnly())));
+        this.lines.splice(bottom, 0, this.row(this.bgOnly()));
       }
     }
     scrollDown(n = 1, top = this.top, bottom = this.bottom) {
       for (let i = 0; i < n; i++) {
         this.lines.splice(bottom, 1);
-        this.lines.splice(top, 0, this.row().map(() => blank(this.bgOnly())));
+        this.lines.splice(top, 0, this.row(this.bgOnly()));
       }
     }
     bgOnly() { return this.attr.bg === null ? PLAIN : { ...PLAIN, bg: this.attr.bg }; }
@@ -166,7 +170,7 @@
       }
     }
     clear(line, from, to) {
-      for (let i = from; i < to; i++) line[i] = blank(this.bgOnly());
+      line.fill(blank(this.bgOnly()), from, to);
     }
     csi(final, raw) {
       const priv = raw.startsWith("?");
@@ -286,19 +290,23 @@
     runs(withScrollback = true) {
       const lines = withScrollback && this.lines === this.main ? [...this.scrollback, ...this.lines] : this.lines;
       const offset = lines.length - this.rows;
-      return lines.map((line, r) => {
-        const out = [];
-        line.forEach((cell, c) => {
-          if (cell.ch === "") return;
-          const cursor = this.cursorVisible && r - offset === this.y && c === this.x;
-          const style = styleOf(cell.attr, cursor);
-          const last = out[out.length - 1];
-          if (last && last.style === style && !cursor && !last.cursor) last.text += cell.ch;
-          else out.push({ text: cell.ch, style, cursor });
-        });
-        return out;
-      });
+      return lines.map((line, r) => rowRuns(line, this.cursorVisible && r - offset === this.y ? this.x : -1));
     }
+  }
+
+  function rowRuns(line, cursorCol) {
+    const out = [];
+    let attr, style = "";
+    line.forEach((cell, c) => {
+      if (cell.ch === "") return;
+      const cursor = c === cursorCol;
+      if (attr !== cell.attr) { attr = cell.attr; style = styleOf(attr, false); }
+      const look = cursor ? styleOf(attr, true) : style;
+      const last = out[out.length - 1];
+      if (last && last.style === look && !cursor && !last.cursor) last.text += cell.ch;
+      else out.push({ text: cell.ch, style: look, cursor });
+    });
+    return out;
   }
 
   function styleOf(a, cursor) {
@@ -338,16 +346,39 @@
     return value;
   }
 
-  // Draws a Screen into an element: one div per line, spans per run of the same look. Only lines that changed are
-  // written again.
+  const drawnLines = new WeakMap();
+  // Keep rows that have already scrolled out of the live screen, including when the buffer drops old output.
   function render(screen, node) {
     const atEnd = node.scrollHeight - node.scrollTop - node.clientHeight < 30;
-    const lines = screen.runs(true);
+    const history = screen.lines === screen.main ? screen.scrollback : [];
+    const lines = history.concat(screen.lines);
+    const previous = drawnLines.get(node);
+    if (previous && previous[0] !== lines[0]) {
+      const dropped = previous.indexOf(lines[0]);
+      for (let i = 0; i < dropped; i++) node.firstElementChild.remove();
+    }
+    drawnLines.set(node, lines);
     while (node.childElementCount > lines.length) node.lastElementChild.remove();
-    while (node.childElementCount < lines.length) node.append(document.createElement("div"));
-    lines.forEach((runs, i) => {
+    const added = document.createDocumentFragment();
+    let child = node.firstElementChild;
+    lines.forEach((line, i) => {
+      const div = child || document.createElement("div");
+      if (child) child = child.nextElementSibling;
+      else added.append(div);
+      let runs;
+      if (i < history.length) {
+        runs = screen.scrollbackRuns.get(line);
+        if (!runs) {
+          runs = rowRuns(line, -1);
+          screen.scrollbackRuns.set(line, runs);
+        }
+        if (div._runs === runs) return;
+      } else {
+        const cursor = screen.cursorVisible && i - history.length === screen.y ? screen.x : -1;
+        runs = rowRuns(line, cursor);
+      }
+      div._runs = runs;
       const key = JSON.stringify(runs);
-      const div = node.children[i];
       if (div._key === key) return;
       div._key = key;
       div.replaceChildren(...runs.map((run) => {
@@ -360,6 +391,7 @@
       }));
       if (!runs.length) div.append(document.createTextNode(" "));
     });
+    if (added.firstChild) node.append(added);
     if (atEnd) node.scrollTop = node.scrollHeight;
   }
 

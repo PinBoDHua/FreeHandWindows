@@ -939,16 +939,17 @@ def cmd_acp(args: argparse.Namespace) -> int:
 
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
-    from freehand import daemon, server
-    if args.daemon:
-        return daemon.serve(Path.cwd())
-    if args.background:
+    if args.daemon or args.background:
+        from freehand import daemon
+        if args.daemon:
+            return daemon.serve(Path.cwd())
         try:
             print(json.dumps(daemon.ensure(Path.cwd())), flush=True)
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 1
         return 0
+    from freehand import server
     try:
         httpd, hub = server.make_server(Path.cwd(), args.port)
     except OSError as exc:
@@ -1374,13 +1375,13 @@ def main(argv: list[str] | None = None) -> int:
     args.first = first
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
-    from freehand import session
-    try:
-        if args.command != "web":  # The browser's recovery panel must open even with a broken config.
+    if args.command != "web":  # The browser's recovery panel must open even with a broken config.
+        from freehand import session
+        try:
             session.read_settings()
-    except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
-        print(exc, file=sys.stderr)
-        return 2
+        except session.SettingsError as exc:         # going on would mean the defaults, and writing over the file
+            print(exc, file=sys.stderr)
+            return 2
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()

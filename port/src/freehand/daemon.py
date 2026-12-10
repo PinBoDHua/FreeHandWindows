@@ -11,6 +11,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -35,9 +36,19 @@ def build_id() -> str:
     """What this installation's code is: changes with any file of the package, unlike the version number."""
     if os.environ.get("FREEHAND_WEB_BUILD"):          # for tests: two builds without two installations
         return os.environ["FREEHAND_WEB_BUILD"]
+    frozen = getattr(sys, "frozen", False)
+    if frozen and sys.platform == "win32":
+        # The Windows builder stamps the entire runtime (installed or staged by the portable app).
+        # Avoid scanning the bundle on every launch, including when its service is already running.
+        try:
+            build = Path(sys.executable).with_name("build-id").read_text(encoding="ascii")
+            if re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", build):
+                return build
+        except (OSError, UnicodeError):
+            pass
     root = Path(__file__).resolve().parent
     h = hashlib.sha256()
-    if getattr(sys, "frozen", False):
+    if frozen:
         with open(sys.executable, "rb") as binary:
             for block in iter(lambda: binary.read(1_000_000), b""):
                 h.update(block)

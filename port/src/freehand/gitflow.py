@@ -34,11 +34,10 @@ def _try(root: Path, *args: str) -> str:
         return ""
 
 
-def default_branch(root: Path, remote: str) -> str:
+def default_branch(root: Path, remote: str, branches: list[str]) -> str:
     head = _try(root, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD") if remote else ""
     if head:
         return head.split("/", 1)[-1]
-    branches = set(_try(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines())
     return next((b for b in ("main", "master", "trunk") if b in branches), "")
 
 
@@ -75,34 +74,60 @@ def main_worktree(root: Path) -> Path:
     return Path(first[len("worktree "):]).resolve() if first.startswith("worktree ") else root
 
 
+def _status(root: Path) -> tuple[dict[str, str], list[str]]:
+    raw = git(root, "status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--untracked-files=normal")
+    headers, paths = {}, []
+    # NUL framing preserves names containing whitespace and distinguishes the source of a rename from the next row.
+    # Drop the last piece: run() can cap a very large result in the middle of a record.
+    fields = iter(raw.split("\0")[:-1])
+    for record in fields:
+        kind, _, value = record.partition(" ")
+        if kind == "#":
+            key, _, text = value.partition(" ")
+            headers[key] = text
+        elif kind == "?":
+            paths.append(value)
+        elif kind in ("1", "2", "u"):
+            paths.append(value.split(" ", {"1": 7, "2": 8, "u": 9}[kind])[-1])
+            if kind == "2":
+                next(fields, None)
+    return headers, paths
+
+
 def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
     """What the header and the composer show about the repository *cwd* is in, and the one action offered."""
     try:
         root = git_root(cwd)
     except WorkbenchError:
         return {"repo": False}
-    branch = _try(root, "branch", "--show-current")
-    files = [line for line in git(root, "status", "--porcelain=v1", "--untracked-files=normal").splitlines() if line]
-    remotes = _try(root, "remote").splitlines()
-    upstream = _try(root, "rev-parse", "--abbrev-ref", "@{upstream}")
+    headers, files = _status(root)
+    branch = headers.get("branch.head", "")
+    if branch == "(detached)":  # also a valid ref name, so confirm the ambiguous spelling with Git
+        branch = _try(root, "branch", "--show-current")
+    counts = headers.get("branch.ab", "").split()
+    upstream = headers.get("branch.upstream", "")
+    if upstream and not counts:  # the upstream may be gone, or HEAD may have no commits to compare yet
+        upstream = _try(root, "rev-parse", "--abbrev-ref", "@{upstream}")
     ahead = behind = 0
     if upstream:
-        counts = _try(root, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split()
-        if len(counts) == 2:
-            ahead, behind = int(counts[0]), int(counts[1])
+        if counts:
+            ahead, behind = (int(count[1:]) for count in counts)
+        remote = upstream.split("/", 1)[0]
     else:
-        ahead = int(_try(root, "rev-list", "--count", "HEAD") or 0) if branch else 0
-    remote = upstream.split("/", 1)[0] if upstream else ("origin" if "origin" in remotes else
-                                                           (remotes[0] if remotes else ""))
-    base = default_branch(root, remote)
+        if branch and headers.get("branch.oid") != "(initial)":
+            ahead = int(_try(root, "rev-list", "--count", "HEAD") or 0)
+        remotes = _try(root, "remote").splitlines()
+        remote = "origin" if "origin" in remotes else next(iter(remotes), "")
+    branches = _try(root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)",
+                    "refs/heads").splitlines()
+    base = default_branch(root, remote, branches)
     main = main_worktree(root)
     out = {"repo": True, "root": str(root), "branch": branch, "changes": len(files), "upstream": upstream,
-           "changed": [line[3:].split(" -> ")[-1].strip('"') for line in files[:20]],
+           "changed": files[:20],
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
            "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),
-           "branches": _try(root, "for-each-ref", "--sort=-committerdate",
-                            "--format=%(refname:short)", "refs/heads").splitlines(),
+           "branches": branches,
            "pr": pull_request(root, branch) if pr and remote and branch and branch != base else None}
     out["quick"] = quick_action(out)
     return out

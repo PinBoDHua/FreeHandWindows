@@ -4,12 +4,27 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import sys
 import time
 import urllib.error
 
 import pytest
 
 from freehand import daemon
+
+
+def test_windows_bundle_stamp_identifies_both_installed_and_portable_copies(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEHAND_WEB_BUILD", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    build = "2efdfcb2-32a9-42e9-83cd-9a19be9e0b8b"
+    for folder in ("installed", "staged"):
+        runtime = tmp_path / folder
+        runtime.mkdir()
+        monkeypatch.setattr(sys, "executable", str(runtime / "freehand.exe"))
+        (runtime / "build-id").write_text(build, encoding="ascii")
+        # There is no executable to hash in the fixture, so this must take the stamp path.
+        assert daemon.build_id() == build
 
 
 def stop(state):
