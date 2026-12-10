@@ -135,6 +135,8 @@
     "Credentials": "凭据",
     "Open the sign-in page": "打开登录页面",
     "Appearance": "外观",
+    "Drop one project folder at a time.": "请一次拖入一个项目文件夹。",
+    "This folder is unavailable. Choose it with Add a project.": "无法使用此文件夹。请通过添加项目选择它。",
     "Check": "检查",
     "None yet.": "暂无。",
     "File path copied": "已复制文件路径",

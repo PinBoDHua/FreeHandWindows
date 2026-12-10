@@ -7,6 +7,7 @@ import pytest
 
 from browser_ui import click, key, review_screenshots
 from fakes import FakeResponses, say
+from freehand import session
 import test_web_e2e_more as e2e
 
 page = e2e.page
@@ -41,6 +42,37 @@ def drop(page, name=NAME, shift=False):
       return event.defaultPrevented;
     })()""".replace("NAME", json.dumps(name)).replace("PREFIX", json.dumps(PREFIX))
                      .replace("SHIFT", json.dumps(shift)))
+
+
+def test_desktop_folder_drop_opens_a_project_and_leaves_the_previous_draft(page, tmp_path):
+    project = tmp_path / "项目 With Spaces"
+    project.mkdir()
+    model = FakeResponses([])
+    folder = json.dumps(str(project))
+    httpd, hub = e2e.serve(tmp_path, model.url, page, before=f"""
+      window.freehandDesktop = {{platform: 'win32', pathFor: () => {folder}}};
+      DataTransferItem.prototype.webkitGetAsEntry = function() {{ return {{ isDirectory: true }}; }};
+    """)
+    try:
+        page.eval("setInput('Keep this draft'); keepDraft()")
+        assert page.eval("""(() => {
+          const transfer = new DataTransfer();
+          transfer.items.add(new File([], '项目 With Spaces'));
+          const target = document.querySelector('#add-project');
+          target.dispatchEvent(new DragEvent('dragenter', {dataTransfer: transfer, bubbles: true, cancelable: true}));
+          const highlight = document.querySelector('#projects').classList.contains('drop');
+          const event = new DragEvent('drop', {dataTransfer: transfer, bubbles: true, cancelable: true});
+          target.dispatchEvent(event);
+          return highlight && event.defaultPrevented && !document.querySelector('#projects').classList.contains('drop');
+        })()""")
+        page.wait_for(f"view.cwd === {folder} && !view.opening")
+        assert page.eval("view.files.length === 0 && !view.session")
+        assert session.trust(project) is None and not hub.controllers and not model.requests
+        page.eval("document.querySelector('#new-conversation').click()")
+        page.wait_for("view.cwd === null && input.value === 'Keep this draft'")
+        assert not page.exceptions
+    finally:
+        e2e.stop(httpd, model)
 
 
 def test_wechat_drop_is_a_removable_card_and_sends_the_original_reference(attachments):

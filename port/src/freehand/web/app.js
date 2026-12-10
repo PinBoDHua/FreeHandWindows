@@ -6065,27 +6065,38 @@ input.addEventListener("paste", (event) => {
 input.addEventListener("blur", () => setTimeout(hidePopup, 150));
 $("attach").addEventListener("click", () => $("file").click());
 $("file").addEventListener("change", (event) => { attach([...event.target.files]); event.target.value = ""; });
-// Files dropped anywhere on the window attach to the message (the input lights up while they are over it).
 const carriesFiles = (event) => [...(event.dataTransfer?.types || [])].includes("Files");
+const overProjects = (event) => Boolean(desktop?.pathFor && event.target.closest?.("#projects"));
+const drawDropTarget = (project, active) => {
+  $("projects").classList.toggle("drop", active && project);
+  $("composer").classList.toggle("drop", active && !project);
+};
 let dragDepth = 0;
 document.addEventListener("dragenter", (event) => {
   if (!carriesFiles(event)) return;
   event.preventDefault();
   dragDepth += 1;
-  $("composer").classList.add("drop");
+  drawDropTarget(overProjects(event), true);
 });
 document.addEventListener("dragover", (event) => { if (carriesFiles(event)) event.preventDefault(); });
-document.addEventListener("dragleave", (event) => {
-  if (!carriesFiles(event)) return;
+document.addEventListener("dragleave", () => {
   dragDepth = Math.max(dragDepth - 1, 0);
-  if (!dragDepth) $("composer").classList.remove("drop");
+  if (!dragDepth) drawDropTarget(false, false);
 });
 document.addEventListener("drop", (event) => {
   if (!carriesFiles(event)) return;
   event.preventDefault();                             // never let the window navigate to the file
   dragDepth = 0;
-  $("composer").classList.remove("drop");
-  attach([...event.dataTransfer.files], event.shiftKey);    // with Shift, in the desktop app: their paths
+  drawDropTarget(false, false);
+  const files = [...event.dataTransfer.files];
+  if (overProjects(event) && [...event.dataTransfer.items].some((item) => item.webkitGetAsEntry?.()?.isDirectory)) {
+    if (files.length !== 1) { toast("Drop one project folder at a time."); return; }
+    const folder = desktop.pathFor(files[0]);
+    if (folder) void addProject(folder);
+    else toast("This folder is unavailable. Choose it with Add a project.");
+    return;
+  }
+  attach(files, event.shiftKey);                       // with Shift, in the desktop app: their paths
   input.focus();
 });
 const stop = () => {

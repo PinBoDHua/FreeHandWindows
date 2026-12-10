@@ -20,6 +20,7 @@ desktop app (Electron)  ──asks──▶  freehand web --background  ──�
 The app starts in **No project** when no folder was selected before. Each new session then gets a persistent
 working directory under `~/.freehand/workspaces/`; reopening a session keeps its files. Select a project or
 **No project** in the sidebar to switch. The selection is remembered across app restarts.
+You can also drag a folder from File Explorer, Finder, or your file manager onto **Projects** to open it.
 
 Local Markdown file links in replies open in the default application. The adjacent `⋯` or right-click menu
 provides **Show in Finder**, **Open in Preview** (PDFs and images on macOS), **Download**, and **Copy path**.
