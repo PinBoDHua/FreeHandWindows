@@ -27,6 +27,22 @@ def test_the_shell_is_posix_bash_when_git_is_installed():
     assert "bash" in host.shell_label().lower()
 
 
+def test_git_bash_login_uses_the_current_path_even_when_started_from_another_bash(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    current = tmp_path / "current CLI"
+    old = tmp_path / "old CLI"
+    for folder in (current, old):
+        folder.mkdir()
+        (folder / "freehand-path-test").write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("PATH", str(current) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("ORIGINAL_PATH", host.to_posix_path(str(old)))
+    monkeypatch.setenv("MSYS2_PATH_TYPE", "inherit")
+    command = 'cygpath -aw "$(command -v freehand-path-test)"'
+    result = subprocess.run(host.shell_command(command), env=host.shell_env(dict(os.environ)),
+                            capture_output=True, text=True, check=True, timeout=10)
+    assert Path(result.stdout.strip()) == current / "freehand-path-test"
+
+
 def test_find_git_bash_next_to_git_on_path(tmp_path, monkeypatch):
     root = tmp_path / "Git with spaces"
     (root / "cmd").mkdir(parents=True)

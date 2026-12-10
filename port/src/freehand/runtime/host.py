@@ -330,6 +330,9 @@ def shell_env(env: dict[str, str], *, kind: str | None = None) -> dict[str, str]
     understands, so `cd "$FREEHAND_SESSION"` and `cat "$FREEHAND_HOME/auth.json"` work in the model's commands."""
     out = dict(env)
     if IS_WINDOWS and (kind or shell()[0]) in ("bash", "sh"):
+        # Git Bash rebuilds PATH from this value on login. Use the current PATH, which may
+        # have changed since the parent Git Bash started (for example, after `uv run`).
+        out.pop("ORIGINAL_PATH", None)
         for key in ("FREEHAND_SESSION", "FREEHAND_HOME", "HOME", "TMPDIR"):
             value = out.get(key)
             if value and (_DRIVE_PATH.match(value) or value.startswith("\\\\")):
