@@ -89,7 +89,7 @@ const cases = {
   async status_order() {
     const context = vm.createContext({
       localStorage: { getItem() { return null; }, setItem() {} },
-      view: { session: null }, document: { hidden: false },
+      view: { session: null }, document: { hidden: false }, queueMicrotask,
       drafts: { draft: "unfinished", working2: "next turn", fresh: "follow up", spaces: "   " },
       draftImages: { image: [{}] }, draftFiles: { file: [{}] },
     });
@@ -116,6 +116,29 @@ const cases = {
     assert.equal(ids(), "working2,fresh,file,draft,image,quiet,working1,spaces,new");
     vm.runInContext('rows[2].busy = true', context);
     assert.equal(ids(), "working1,working2,fresh,file,draft,image,quiet,spaces,new");
+  },
+  async seen_storage() {
+    const writes = [];
+    const context = vm.createContext({ queueMicrotask, localStorage: {
+      getItem() { return '{"prior":5}'; },
+      setItem(key, value) { writes.push([key, JSON.parse(value)]); },
+    } });
+    vm.runInContext(app.slice(app.indexOf("const SHOWN ="), app.indexOf("// what sessionRow")), context);
+    vm.runInContext(`
+      markSeen("first", 100);
+      markSeen("second", 200);
+      markSeen("prior", 50);
+      unmarkSeen("prior", 5);
+    `, context);
+    assert.equal(vm.runInContext("seen.first", context), 100);
+    await tick();
+    assert.deepEqual(writes, [["freehand.seen", { prior: 5, first: 100, second: 200 }]]);
+    vm.runInContext('markSeen("second", 190); markSeen("first", 100)', context);
+    await tick();
+    assert.equal(writes.length, 1);
+    vm.runInContext('markSeen("first", 110)', context);
+    await tick();
+    assert.deepEqual(writes[1], ["freehand.seen", { prior: 5, first: 110, second: 200 }]);
   },
   async startup_navigation() {
     const b = browser();

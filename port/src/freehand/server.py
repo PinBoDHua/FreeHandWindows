@@ -349,9 +349,7 @@ class Hub:
                     archived[folder] = archived.get(folder, 0) + 1
                     rows.setdefault(folder, [])
                     continue
-                rows.setdefault(folder, []).append(self.row(s))
-        for listed in rows.values():
-            listed.sort(key=lambda r: not r["pinned"])         # stable: pinned first, each part newest first
+                rows.setdefault(folder, []).append(s)
         fresh = [p for p in dict.fromkeys(([str(cwd)] if cwd else []) + list(reversed(saved.get("added") or [])))
                  if p not in rows and Path(p).is_dir()]
         hidden = set(saved.get("hidden") or []) - {str(cwd)}
@@ -360,11 +358,19 @@ class Hub:
         # two folders of one name (~/a/proj, ~/b/proj) read as two "proj": the one above tells them apart
         names = [Path(p).name or p for p in shown]
         counts = Counter(names)
-        return [{"path": p, "name": f"{Path(p).parent.name}/{n}" if counts[n] > 1 and Path(p).parent.name else n,
-                 "missing": not Path(p).is_dir(),
-                 "sessions": rows.get(p, []) if p in every else rows.get(p, [])[:MAX_LISTED],
-                 "count": len(rows.get(p, [])), "archived": archived.get(p, 0)}
-                for p, n in list(zip(shown, names))[:max(limit, 1)]]
+        projects = []
+        for p, n in zip(shown[:max(limit, 1)], names):
+            group = rows.get(p, [])
+            projects.append({"path": p,
+                             "name": f"{Path(p).parent.name}/{n}" if counts[n] > 1 and Path(p).parent.name else n,
+                             "missing": not Path(p).is_dir(), "sessions": self._sidebar_rows(group, p in every),
+                             "count": len(group), "archived": archived.get(p, 0)})
+        return projects
+
+    def _sidebar_rows(self, sessions: list[dict[str, Any]], expanded: bool) -> list[dict[str, Any]]:
+        # Keep newest first within each group, and only build the rows the page requested.
+        ordered = sorted(sessions, key=lambda s: not s.get("pinned"))
+        return [self.row(s) for s in (ordered if expanded else ordered[:MAX_LISTED])]
 
     def row(self, s: dict[str, Any]) -> dict[str, Any]:
         """A session as the sidebar lists it."""
@@ -450,9 +456,9 @@ class Hub:
         listed = {p["path"] for p in projects}           # a project taken off the sidebar takes its pins with it
         loose = [s for s in found if s.get("interactive") and session.project_path(s) is None]
         archived = sum(bool(s.get("archived")) for s in loose)
-        loose = sorted((self.row(s) for s in loose if not s.get("archived")), key=lambda r: not r["pinned"])
+        loose = [s for s in loose if not s.get("archived")]
         no_project = {"path": None, "name": "No project", "missing": False,
-                      "sessions": loose if None in every else loose[:MAX_LISTED],
+                      "sessions": self._sidebar_rows(loose, None in every),
                       "count": len(loose), "archived": archived}
         # every pinned conversation, from any project or none, also above both lists: newest first, as found is
         pinned = [self.row(s) for s in found if s.get("interactive") and s.get("pinned") and not s.get("archived")

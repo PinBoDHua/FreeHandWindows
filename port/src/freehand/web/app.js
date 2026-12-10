@@ -387,11 +387,15 @@ function duration(s) {
     : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
 }
 
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 const when = (ts) => {
   const s = Math.max(Date.now() / 1000 - ts, 0);
-  return s < 90 ? "now" : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h`
-    : s < 7 * 86400 ? `${Math.round(s / 86400)}d`
-      : new Date(ts * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  if (s < 90) return "now";
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${Math.round(s / 3600)}h`;
+  if (s < 7 * 86400) return `${Math.round(s / 86400)}d`;
+  const date = new Date(ts * 1000);
+  return Number.isNaN(date.getTime()) ? date.toString() : shortDate.format(date);
 };
 const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
 // "none" is thinking off; a model that only turns thinking on or off is offered ["none", "high"]: off and on.
@@ -2894,15 +2898,28 @@ const SHOWN = 6;                                      // leave room for both con
 // Which sessions the person has seen finished, kept in this browser: a session that ends while they are elsewhere
 // gets a green dot until they open it. One met for the first time counts as seen as it is.
 const seen = (() => { try { return JSON.parse(localStorage.getItem("freehand.seen") || "{}"); } catch { return {}; } })();
+let seenPending = false;
+function saveSeen() {
+  if (seenPending) return;
+  seenPending = true;
+  // Expanding the sidebar or reviewing several conversations updates many rows in one turn of the event loop.
+  queueMicrotask(() => {
+    seenPending = false;
+    try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
+  });
+}
+
 function markSeen(id, at) {
-  seen[id] = Math.max(seen[id] || 0, at || Date.now() / 1000);
-  try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
+  const next = Math.max(seen[id] || 0, at || Date.now() / 1000);
+  if (seen[id] === next) return;
+  seen[id] = next;
+  saveSeen();
 }
 
 // Undoing "Mark reviewed" in Activity: the time it was seen goes back to what it was (0, never, makes it unread).
 function unmarkSeen(id, at) {
   seen[id] = at || 0;
-  try { localStorage.setItem("freehand.seen", JSON.stringify(seen)); } catch { /* private mode: in memory only */ }
+  saveSeen();
 }
 
 // what sessionRow is about to show: a session met for the first time, or open in sight, counts as seen

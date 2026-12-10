@@ -227,6 +227,34 @@ def test_sessions_are_pinned_and_archived_and_the_sidebar_lists_every_project(tm
         client.close()
 
 
+def test_overview_only_builds_sidebar_rows_for_requested_sessions(tmp_path, monkeypatch):
+    hub = server.Hub(tmp_path)
+    folder = str(tmp_path)
+    count = server.MAX_LISTED + 2
+    found = [{"id": f"{label}-{i}", "cwd": folder, "interactive": True, "project": project,
+              "asked": i, "updated": i, "pinned": i == 0, "archived": i == count}
+             for label, project in [("project", folder), ("loose", None)] for i in range(count, -1, -1)]
+    monkeypatch.setattr(hub, "listed_sessions", lambda: found)
+    built = []
+    original = hub.row
+
+    def row(record):
+        built.append(record["id"])
+        return original(record)
+
+    monkeypatch.setattr(hub, "row", row)
+    first = hub.overview(tmp_path)
+    for label, group in [("project", first["projects"][0]), ("loose", first["no_project"])]:
+        ids = [s["id"] for s in group["sessions"]]
+        assert ids == [f"{label}-0", *(f"{label}-{i}" for i in range(count - 1, 2, -1))]
+        assert (group["count"], group["archived"]) == (count, 1)
+        assert not {f"{label}-1", f"{label}-2", f"{label}-{count}"}.intersection(built)
+
+    expanded = hub.overview(tmp_path, every=(folder, None))
+    assert len(expanded["sessions"]) == len(expanded["no_project"]["sessions"]) == count
+    assert all(f"{label}-{i}" in built for label in ("project", "loose") for i in (1, 2))
+
+
 def test_a_service_that_needs_no_key_is_not_said_to_be_signed_out_and_models_are_listed_before_a_session(
         tmp_path, isolated_home, monkeypatch):
     srv = FakeResponses([])

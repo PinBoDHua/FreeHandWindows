@@ -93,7 +93,8 @@ def test_long_chat_groups_preview_list_keyboard_and_mobile(page):
                       "[m.classList.contains('group'), +m.dataset.start, +m.dataset.end])")
     bars = [m for m in marks if m[0]]
     size = bars[0][2] - bars[0][1] + 1
-    assert size > 1 and all(m[2] - m[1] + 1 == size for m in bars)
+    assert (len(bars), size) == (7, 20)
+    assert all(m[2] - m[1] + 1 == size for m in bars)
     assert marks[:len(bars)] == bars and bars[0][1] == 0
     assert [m[1] for m in marks[len(bars):]] == list(range(len(bars) * size, 143))
     assert len(marks) - len(bars) >= 2

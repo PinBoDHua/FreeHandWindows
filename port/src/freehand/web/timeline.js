@@ -107,12 +107,13 @@ function conversationTimeline(log, beforeJump) {
   // that a new turn rarely moves them. The latest turns keep their own dots: they are where a reader goes most.
   function layout(count, room) {
     if (count * DOT <= room) return { size: 1, bars: 0 };
-    for (let size = 2; size < count; size++) {
-      for (let bars = 1; bars * size <= count - 2; bars++) {
-        if ((count - bars * size) * DOT + bars * BAR <= room) return { size, bars };
-      }
+    let best = { size: count, bars: 0 };
+    for (let bars = 1; bars * BAR + 2 * DOT <= room; bars++) {
+      // Each bar replaces `size` dots. Find the smallest size that fits while leaving two recent turns as dots.
+      const size = Math.max(2, Math.ceil((count * DOT + bars * BAR - room) / (bars * DOT)));
+      if (size < best.size && bars * size <= count - 2) best = { size, bars };
     }
-    return { size: 1, bars: 0 };
+    return best.bars ? best : { size: 1, bars: 0 };
   }
   function draw(plan) {
     hide();
