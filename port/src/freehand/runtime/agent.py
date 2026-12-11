@@ -935,6 +935,9 @@ class Agent:
             return
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        if not data.get("api_key_env"):
+            # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
+            cfg["api_key_env"] = None
         self.cfg = cfg
 
     def load_prompt(self) -> None:
@@ -1156,7 +1159,7 @@ class Agent:
         if plan_signs(self.cfg):
             return _auth.Store().access_token(force_refresh), "chatgpt"
         if mode in ("auto", "api_key"):
-            key = _providers.api_key(self.cfg.get("api_key_env") or self.provider.api_key_env)
+            key = _providers.api_key(_providers.key_env(self.cfg, self.provider))
             if key:
                 return key, "api_key"
         return None, "none"
@@ -1271,7 +1274,7 @@ class Agent:
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
         chatgpt = self.meta.get("auth") == "chatgpt"
-        env = self.cfg.get("api_key_env") or self.provider.api_key_env
+        env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
         if status == 0:
@@ -1279,6 +1282,10 @@ class Agent:
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
+            if not chatgpt and not env:
+                # nothing was sent to refuse: the provider's own key stays with the provider's own address
+                return (f"{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that "
+                        'holds the key for this address with --api-key-env (or "api_key_env" in config.json).')
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
@@ -1692,28 +1699,33 @@ class Agent:
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
     def add_user_context(self, text: str) -> None:
-        """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`)."""
-        self.load_transcript_if_edited(when="between turns")
-        self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
-        self.journal("user", text=text, context_only=True)
-        self.save_transcript(appended=True)
-
-    def submit(self, text: str, images: list[dict[str, Any]] | None = None,
-               clear_cancel: bool = True) -> tuple[str, str]:
-        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text)."""
+        """Share output between turns. Raises SessionBusy while another process holds the session lock."""
         with self._session_lock():
-            if clear_cancel:
-                self.reset_cancel()
-            self._check_cancel()
             self.sync()
-            self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
-            self.flush_notes()
-            self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-            self.journal("user", text=text, images=len(images or []))
-            self.meta["status"] = "running"
+            self.load_transcript_if_edited(when="between turns")
+            self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
+            self.journal("user", text=text, context_only=True)
             self.save_transcript(appended=True)
-            status, summary = self.run_turn(interactive=True)
+
+    def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
+               on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+        """Run one interactive turn. A stop calls *on_cancel* (default: interrupted) under the session lock."""
+        with self._session_lock():
+            try:
+                self.sync()                 # A stop before the turn starts must save the latest session state.
+                if clear_cancel:
+                    self.reset_cancel()
+                self._check_cancel()
+                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                self.flush_notes()
+                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self.journal("user", text=text, images=len(images or []))
+                self.meta["status"] = "running"
+                self.save_transcript(appended=True)
+                status, summary = self.run_turn(interactive=True)
+            except (Cancelled, KeyboardInterrupt):
+                (on_cancel or self.interrupted)()
+                raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -1722,7 +1734,8 @@ class Agent:
             return status, summary
 
     def interrupted(self) -> None:
-        """The person stopped the turn. Close tool calls left without a result so the transcript stays valid."""
+        """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+        submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
         self.notes.append("[harness] the user interrupted your previous turn.")

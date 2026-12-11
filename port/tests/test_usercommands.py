@@ -44,7 +44,7 @@ def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_p
     monkeypatch.setattr(hooks, "attach", lambda ag, sdir, wd: seen.setdefault("hook_cwd", wd))
     monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
 
-    def submit(agent, message):
+    def submit(agent, message, **kwargs):
         seen["renderer_cwd"] = agent.observer.workdir
         seen["submitted"] = message
         return "replied", "ok"
