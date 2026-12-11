@@ -118,7 +118,7 @@ def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_c
     package = job(source, "package")
     job_env = re.search(r"(?ms)^    env:\n(.*?)^    steps:", package).group(1)
     assert "secrets." not in job_env                            # not to uv sync, npm ci or the tests
-    build = re.search(r"(?ms)^      - name: Build self-contained CLI and installers\n(.*?)(?=^      - )", package)
+    build = re.search(r"(?ms)^      - name: Build installers\n(.*?)(?=^      - )", package)
     assert build
     for name in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"):
         assert f"runner.os == 'macOS' && secrets.{name}" in build.group(1)
@@ -168,8 +168,12 @@ def test_packaging_uses_validated_sources_and_smoke_tests_the_native_bundle_inst
     assert "pytest" not in package and "pyflakes" not in package
     for command in ("npm_audit.py", "npm run test:build-deps", "npm run bundle:cli", "npx electron-builder"):
         assert command in package
-    bundle = (ROOT / "desktop" / "scripts" / "bundle-cli.sh").read_text()
-    assert 'FREEHAND_HOME="$(mktemp -d)" desktop/runtime/freehand/freehand --version' in bundle
+    scripts = ROOT / "desktop" / "scripts"
+    assert "bundle-cli.js" in (scripts / "bundle-cli.sh").read_text()
+    bundle = (scripts / "bundle-cli.js").read_text()
+    assert 'run(executable, ["--version"], { env: { ...env, FREEHAND_HOME: home } })' in bundle
+    assert '"sync", "--locked"' in bundle and '"--group", "desktop-build"' in bundle
+    assert "python-dependencies.json" in bundle
 
 
 def test_desktop_publishing_joins_all_platforms_and_never_lets_builders_upload():
@@ -229,3 +233,20 @@ def test_linux_desktop_release_builds_and_collects_rpm_alongside_existing_format
     assert "--publish always" not in source
     assert "release-updates.js publish" in job(source, "publish")
     assert "npx electron-builder --publish never $extra" in packaging
+
+
+def test_windows_audits_and_builds_the_cli_before_exposing_signing_credentials():
+    package = (CI_WORKFLOW.parent / "windows-desktop.yml").read_text()
+    signing = package.index("WIN_CSC_LINK:")
+    assert package.index("uv audit --locked") < package.index("npm run bundle:cli") < signing
+    assert "npm run package:desktop" in package[signing:] and "npm run dist" not in package[signing:]
+    assert "python-dependencies-${{ matrix.arch }}.json" in package
+    release = (CI_WORKFLOW.parent / "windows-release.yml").read_text()
+    assert "./python-dependencies-*.json" in release
+
+
+def test_dependabot_discovers_the_port_packages_at_the_repository_root():
+    config = (CI_WORKFLOW.parent.parent / "dependabot.yml").read_text()
+    assert re.search(r"package-ecosystem: uv\s+directory: /port$", config, re.M)
+    assert re.search(r"package-ecosystem: npm\s+directory: /port/desktop$", config, re.M)
+    assert "uv audit --locked" in job(CI_WORKFLOW.read_text(), "quality")

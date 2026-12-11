@@ -36,7 +36,7 @@ def quit_open() -> None:
 
 
 class Driver:
-    def __init__(self, session_dir, cwd, width=120):
+    def __init__(self, session_dir, cwd, width=120, *, wait_for_prompt=True):
         self._pipe = create_pipe_input()
         self.inp = self._pipe.__enter__()
         self.buf = io.StringIO()
@@ -46,7 +46,8 @@ class Driver:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
         _open.append(self)
-        wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
+        if wait_for_prompt:
+            wait_until(lambda: self.app.prompt is not None and self.app.prompt.app.is_running, what="the prompt")
 
     def _run(self):
         self.rc = self.app.run()

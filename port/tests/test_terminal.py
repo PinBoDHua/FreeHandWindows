@@ -45,14 +45,7 @@ class Session(Driver):
     """A Driver that does not wait for the input: a session may open on a question (the ways to sign in)."""
 
     def __init__(self, session_dir, cwd):
-        self._pipe = create_pipe_input()
-        self.inp = self._pipe.__enter__()
-        self.buf = io.StringIO()
-        self.app = ui.Interactive(session_dir, cwd, console=Console(file=self.buf, force_terminal=False, width=120),
-                                  pt_input=self.inp, pt_output=DummyOutput())
-        self.rc = None
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        super().__init__(session_dir, cwd, wait_for_prompt=False)
 
     def asked(self, title):
         wait_until(lambda: self.app.asking == title, what=f"the question {title!r}")
@@ -628,7 +621,8 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.send("\r")
     said(drv, "files · ")
     said(drv, "fail  Always fails.")
-    assert "· 2 tools" in drv.out and "echo  Say it back." in drv.out and "Second line." not in drv.out
+    assert "· 2 tools" in " ".join(drv.out.split())
+    assert "echo  Say it back." in drv.out and "Second line." not in drv.out
     drv.back()
     drv.send("/mcp gone\r")
     said(drv, "gone: could not start")

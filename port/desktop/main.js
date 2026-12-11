@@ -524,6 +524,16 @@ async function saveBeforeClose(window) {
   await recovery.settled(recoveryPath());
 }
 
+async function persistDrafts(window, reconnecting = false) {
+  if (!window || window.isDestroyed()) throw new Error("No window to save");
+  const saved = await window.webContents.executeJavaScript("keepDraft(); saveDrafts(); " + (reconnecting
+    ? "document.body.inert = true; notice('Reconnecting to the local service…'); " : "") +
+    "(window.freehandStorage?.ensureSaved?.() ?? window.freehandStorage?.flush?.())");
+  if (saved !== true) throw new Error(menuText("Drafts could not be saved. Keep Freehand open and try again.",
+    "草稿尚未保存。请保留 Freehand 窗口并重试。"));
+  await recovery.settled(recoveryPath());
+}
+
 function trusted(event) {
   try {
     const frame = event?.senderFrame;
@@ -560,9 +570,7 @@ async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
   restarting = (async () => {
     const hash = win ? new URL(win.webContents.getURL()).hash : readState().session || "";
-    if (win) await win.webContents.executeJavaScript(
-      "keepDraft(); saveDrafts(); document.body.inert = true; notice('Reconnecting to the local service…'); " +
-      "window.freehandStorage?.flush()");
+    if (win) await persistDrafts(win, true);
     if (stop && address) {
       await callService("/api/shutdown", {});
       await new Promise((resolve) => setTimeout(resolve, 750));
@@ -674,12 +682,7 @@ async function checkUpdates(force = false) {
       getUpdater: () => require("electron-updater").autoUpdater,
       showDialog: (options) => dialog.showMessageBox(win, options), openExternal: (url) => shell.openExternal(url),
       callService, prepareInstall: () => prepareMacInstall(require("electron").autoUpdater),
-      recoverService: () => restartService(false), saveDrafts: async () => {
-        if (!win || win.isDestroyed()) throw new Error("No window to save");
-        await win.webContents.executeJavaScript("keepDraft(); saveDrafts(); " +
-          "Promise.all([window.freehandStorage?.flush(), window.freehandStorage?.backupReady?.()])");
-        await recovery.settled(recoveryPath());
-      },
+      recoverService: () => restartService(false), saveDrafts: () => persistDrafts(win),
       // "Later" keeps this version quiet until the person asks, or a newer one appears.
       isPostponed: (version) => readState().updatesPostponed === version,
       postpone: (version) => remember({ updatesPostponed: version }),

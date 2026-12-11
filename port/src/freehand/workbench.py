@@ -296,11 +296,12 @@ def run(cwd: Path, args: list[str], timeout: int = 20, *, output_limit: int = 1_
     return result.stdout[:output_limit]
 
 
-GIT = [*session.GIT, "-c", "credential.interactive=false"]
-
-
 def git(cwd: Path, *args: str, timeout: int = 20, output_limit: int = 1_000_000) -> str:
-    return run(cwd, [*GIT, *args], timeout, output_limit=output_limit)
+    try:
+        command = host.git_command("-c", "credential.interactive=false", *args, cwd=cwd)
+    except FileNotFoundError:
+        raise WorkbenchError("Could not start git. Is it installed?", 409) from None
+    return run(cwd, command, timeout, output_limit=output_limit)
 
 
 def git_worktrees(cwd: Path, *, timeout: int = 20) -> list[dict[str, str]]:
@@ -434,13 +435,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
         require(name and command and len(name) <= 60 and len(command) <= 4000 and "\n" not in command,
                 "Each script needs a name (up to 60 characters) and one command line.")
         clean.append({"name": name, "command": command, "setup": bool(item.get("setup"))})
-    saved = session.load_settings().get("project_scripts")
-    saved = dict(saved) if isinstance(saved, dict) else {}
-    if clean:
-        saved[project] = clean
-    else:
-        saved.pop(project, None)
-    session.save_setting("project_scripts", saved)
+    session.save_setting_entry("project_scripts", project, clean or None)
     return clean
 
 
@@ -553,7 +548,7 @@ class Workbench:
             require(not any(Path(t.cwd) == cwd and t.process.poll() is None
                             for t in list(self.terminals.values())),
                     "Close terminals in this working folder before moving or removing it.", 409)
-        for c in list(self.hub.controllers.values()):
+        for c in self.hub.loaded_controllers():
             if Path(c.agent.cfg.get("workdir") or c.cwd).resolve() == cwd:
                 c.idle()
         for record in all_records():
@@ -569,9 +564,9 @@ class Workbench:
         if action == "health":
             return {"version": __version__, "pid": os.getpid(), "started": self.started,
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
-                    "git": bool(shutil.which("git")), "disk_free": shutil.disk_usage(auth.home()).free,
-                    "ui_bytes": workbench_state.size(), "terminals": len(self.terminals),
-                    "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
+                    "git": bool(host.path_executable("git", self.hub.cwd)),
+                    "disk_free": shutil.disk_usage(auth.home()).free, "ui_bytes": workbench_state.size(),
+                    "terminals": len(self.terminals), "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
         if action == "trash":
             return {"items": [{"id": s["id"], "title": s.get("title"), "cwd": s.get("cwd"),
                                "updated": s.get("updated")} for s in all_records(True)]}
@@ -811,15 +806,12 @@ class Workbench:
             require(isinstance(values, dict) and not (set(values) - ADVANCED), "Unknown advanced setting.")
             require(len(json.dumps(values)) <= 100_000, "Settings are too large.")
             validate_advanced(values)
-            with session._settings_lock():
-                settings = session.read_settings()
+            with session.edit_settings() as settings:
                 for key, value in values.items():
                     if value is None:
                         settings.pop(key, None)
                     else:
                         settings[key] = value
-                session.sync_connection(settings)
-                session.write_settings(settings)
             return {"ok": True}
         if action == "skill":
             name = data.get("name", "")
@@ -845,11 +837,13 @@ class Workbench:
                 host.replace_file(temp, target)
             return {"ok": True}
         if action == "repair-config":
-            require(data.get("confirm") is True and self.config_problem(), "Only an invalid config can be reset here.")
-            path = session.settings_path()
-            backup = path.with_name(f"config.recovery-{time.time_ns()}.json")
-            path.rename(backup)
-            session.write_settings({})
+            with session._settings_lock():
+                require(data.get("confirm") is True and self.config_problem(),
+                        "Only an invalid config can be reset here.")
+                path = session.settings_path()
+                backup = path.with_name(f"config.recovery-{time.time_ns()}.json")
+                path.rename(backup)
+                session.write_settings({})
             return {"backup": str(backup)}
         if action == "scripts":
             _, _, project = self.place(data)

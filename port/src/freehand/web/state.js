@@ -7,6 +7,7 @@
   const saved = window.freehandSavedState || {};
   const values = { ...saved };
   let pending = {}, timer = 0, flight = null, sending = null, lastError = "", backupError = "", seq = 0;
+  let draftRevision = 0;
   const backupWrites = new Set();
   let unacknowledged = null, cleanupRetry = null;
   const client = crypto.randomUUID();
@@ -25,6 +26,7 @@
         pending[key] = delta;
       } catch { pending[key] = value; }
     } else pending[key] = value;
+    draftRevision += 1;
     const backup = window.freehandDesktop?.saveUIState?.({ [key]: pending[key] });
     if (backup) {
       const tracked = backup.catch(() => { backupError = "Desktop recovery backup could not be saved."; report(); });
@@ -98,6 +100,24 @@
     if (flight === request) { flight = null; sending = null; }
     return !lastError;
   }
+  async function ensureSaved() {
+    while (true) {
+      const revision = draftRevision;
+      if (!(await flush())) {
+        const changes = merge(sending || {}, pending);
+        if (!window.freehandDesktop?.saveUIState || !Object.keys(changes).length) return false;
+        // A service restart changes the origin. Persist the current patch in the desktop recovery file first.
+        try {
+          await window.freehandDesktop.saveUIState(changes);
+        } catch {
+          backupError = "Desktop recovery backup could not be saved.";
+          report();
+          return false;
+        }
+      }
+      if (draftRevision === revision) return true;
+    }
+  }
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
@@ -142,6 +162,6 @@
     }
   }, 5000);
   window.freehandStorage = {
-    flush, backupReady: () => Promise.all(backupWrites), get error() { return storageError(); },
+    flush, ensureSaved, backupReady: () => Promise.all(backupWrites), get error() { return storageError(); },
   };
 })();

@@ -221,6 +221,17 @@ async function check() {
     assert.equal(h.menu.items[0].submenu[0].accelerator, "CmdOrCtrl+Shift+N");
   }
 
+  {
+    const h = harness({ url: OLD, stale: false });
+    await h.launch();
+    h.outputs.push({ url: NEW, stale: false });
+    h.flush = async () => false;
+    await assert.rejects(h.restart(), /Drafts could not be saved/);
+    assert.equal(h.inert(), false);
+    assert.equal(h.starts.length, 1);
+    assert.deepEqual(h.loads, [OLD + "#session/s1"]);
+  }
+
   for (const stale of [false, undefined]) {
     const h = harness({ url: NEW, stale });
     await h.launch();

@@ -203,7 +203,7 @@ class Http:
             headers["MCP-Protocol-Version"] = self.version
         req = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with auth.open_same_origin(req, timeout=self.timeout) as resp:
                 self.session = resp.headers.get("Mcp-Session-Id") or self.session
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":
@@ -225,6 +225,8 @@ class Http:
                     body = resp.read()
                     if body.strip():
                         self._take(body.decode("utf-8", "replace"))
+        except auth.RedirectBlocked:
+            raise McpError("the MCP server redirected to another origin. Configure its final address.") from None
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:500].strip()
             raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None

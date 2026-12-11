@@ -16,7 +16,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from itertools import count
 from pathlib import Path
 from typing import Any, Callable
 
@@ -201,7 +202,7 @@ said_item = ui.said_item
 
 
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, sequence: Iterator[int] | None = None) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -229,7 +230,8 @@ class Controller:
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
         self.transport_notice: dict[str, Any] | None = None
-        self.seq = 0
+        self._sequence = sequence if sequence is not None else count()
+        self.seq = self._replay_floor = next(self._sequence)
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
         self.titling = False
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
@@ -249,7 +251,14 @@ class Controller:
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
-        threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
+
+    def evictable(self) -> bool:
+        """An idle controller can be reopened from disk once its in-memory work is settled."""
+        return not (self.busy or self.listeners or self.shell_proc is not None or self.titling or self.queued
+                    or self.pending or self.agent.notes or self.snaps.overwritten
+                    or self.suggestions.saved.get("status") == "pending"
+                    or (self.worker is not None and self.worker.is_alive())
+                    or (self._last_snap is not None and not self._last_snap.is_set()))
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
     def emit(self, event: dict[str, Any]) -> None:
@@ -274,8 +283,10 @@ class Controller:
                 self.transport_notice = dict(event)
             elif kind in ("model_call", "turn_end"):
                 self.transport_notice = None
-            self.seq += 1
+            self.seq = next(self._sequence)
             event = {**event, "seq": self.seq}
+            if len(self.buffer) == self.buffer.maxlen:
+                self._replay_floor = self.buffer[0]["seq"]
             self.buffer.append(event)
             listeners = list(self.listeners)
         for listener in listeners:
@@ -287,11 +298,7 @@ class Controller:
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:
         """Events emitted after *last_seq* when still in the ring buffer, or None if the gap is too old."""
         with self.lock:
-            if last_seq < 0 or last_seq > self.seq:
-                return None
-            if last_seq == self.seq:
-                return []
-            if not self.buffer or self.buffer[0]["seq"] > last_seq + 1:
+            if not self._replay_floor <= last_seq <= self.seq:
                 return None
             return [ev for ev in self.buffer if ev["seq"] > last_seq]
 
@@ -374,7 +381,7 @@ class Controller:
 
     def locked_elsewhere(self) -> bool:
         """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
-        with a shared lock let go at once, and only when there is reason to (see watch), since the other process
+        with a shared lock let go at once, and only when there is reason to (see refresh), since the other process
         could not take the lock in the moment this one holds it."""
         if self.busy:
             return False
@@ -385,37 +392,31 @@ class Controller:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
 
-    def watch(self) -> None:
-        """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
-        again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
-        transcript, so the next message here goes on from it."""
-        while not self.closed:
-            time.sleep(WATCH_EVERY_S)
-            if self.busy:
-                continue
+    def refresh(self) -> None:
+        """Follow another process's turn and take up its transcript when it releases the session lock."""
+        with self.lock:
+            if self.busy or self.closed:
+                return
             size = self._journal_size()
-            if size == self.journal_size and not self.elsewhere:
-                continue
             was = self.elsewhere
+            if size == self.journal_size and not was:
+                return
             now = self.locked_elsewhere()
             if size == self.journal_size and now == was:
-                continue
-            with self.lock:
-                if self.busy or self.closed:
-                    continue
-                try:
-                    shown = history(self.dir)
-                except (OSError, ValueError):      # a line half written as it was read: looked at again next time
-                    continue
-                self.invalidate_suggestion(persist=False)
-                self.journal_size = size
-                self.elsewhere = now
+                return
+            try:
+                shown = history(self.dir)
                 if not now:
                     self.agent.sync()
-                    self.fresh = self.fresh and not self.agent.items
-                asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
-                self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+            except (OSError, ValueError):      # a line half written as it was read: looked at again next time
+                return
+            self.invalidate_suggestion(persist=False)
+            self.journal_size = size
+            self.elsewhere = now
+            self.fresh = self.fresh and not self.agent.items
+            asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
+            self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
+            self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":

@@ -60,6 +60,32 @@ const cases = {
     await durable;
     assert.equal(ready, true);
   },
+  async save_before_restart() {
+    for (const [serviceOK, backupOK] of [[true, false], [false, true], [false, false]]) {
+      const b = browser();
+      let saved;
+      b.context.freehandDesktop = { async saveUIState(changes) {
+        if (!backupOK) throw new Error("backup unavailable");
+        saved = changes["freehand.drafts"].chat;
+      } };
+      b.put("freehand.drafts", { chat: "latest draft" });
+      const durable = b.context.freehandStorage.ensureSaved();
+      if (serviceOK) b.ok(); else b.requests[0].reject(new Error("service unavailable"));
+      assert.equal(await durable, serviceOK || backupOK);
+      assert.equal(saved, backupOK ? "latest draft" : undefined);
+    }
+  },
+  async drain_edits_before_restart() {
+    const b = browser();
+    b.put("freehand.drafts", { chat: "first draft" });
+    const durable = b.context.freehandStorage.ensureSaved();
+    b.put("freehand.drafts", { chat: "latest draft" });
+    b.ok(0);
+    await tick();
+    assert.equal(b.requests[1].body.changes["freehand.drafts"].chat, "latest draft");
+    b.ok(1);
+    assert.equal(await durable, true);
+  },
   async desktop_ack_failure() {
     const b = browser();
     let attempts = 0;

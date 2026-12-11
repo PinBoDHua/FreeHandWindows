@@ -80,6 +80,33 @@ def _windows_path() -> Iterator[Path]:
             yield path
 
 
+def path_executable(name: str, cwd: Path | None = None) -> str | None:
+    """Find a system tool on PATH without Windows' implicit search of the current directory."""
+    if not IS_WINDOWS:
+        return shutil.which(name)
+    excluded = {Path.cwd().resolve()}
+    if cwd is not None:
+        excluded.add(cwd.resolve())
+    for directory in _windows_path():
+        candidate = directory / (name + ".exe")
+        try:
+            if candidate.is_file() and directory.resolve() not in excluded:
+                resolved = candidate.resolve(strict=True)
+                if resolved.parent not in excluded:
+                    return str(resolved)
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def git_command(*args: str, cwd: Path | None = None) -> list[str]:
+    executable = path_executable("git", cwd) if IS_WINDOWS else "git"
+    if not executable:
+        raise FileNotFoundError("git is not installed")
+    # A project's fsmonitor can run when Git lists files, before the project is trusted.
+    return [executable, "-c", "core.fsmonitor=false", *args]
+
+
 def bash_path() -> str | None:
     """The POSIX bash the tool should use, or None. WSL's launcher is not one: its paths are the VM's, not these."""
     explicit = os.environ.get("FREEHAND_BASH")

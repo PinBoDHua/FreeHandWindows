@@ -255,9 +255,9 @@ def _serve_locked(cwd: Path) -> int:
     try:
         httpd.serve_forever()
     finally:
-        for c in list(hub.controllers.values()):         # stop what is running so every transcript is left closed
+        for c in hub.loaded_controllers():         # stop what is running so every transcript is left closed
             c.interrupt()
-        for c in list(hub.controllers.values()):
+        for c in hub.loaded_controllers():
             if c.worker:
                 c.worker.join(15)
         httpd.server_close()

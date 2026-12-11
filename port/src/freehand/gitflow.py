@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import threading
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from freehand.runtime import auth
+from freehand.runtime import auth, host
 from freehand.workbench import (
     WorkbenchError, git, git_porcelain_status, git_root, git_worktrees, require, run, status_tracking,
 )
@@ -46,7 +45,8 @@ def default_branch(root: Path, remote: str, branches: list[str]) -> str:
 def pull_request(root: Path, branch: str) -> dict[str, Any] | None:
     """The open or last pull request of *branch*, through the GitHub CLI when it is installed and signed in. A
     minute's cache: the header asks after every turn, and `gh` asks the network."""
-    if not branch or not shutil.which("gh"):
+    executable = host.path_executable("gh", root) if branch else None
+    if not executable:
         return None
     key = (str(root), branch)
     with _PRS_LOCK:
@@ -55,7 +55,7 @@ def pull_request(root: Path, branch: str) -> dict[str, Any] | None:
             return cached[1]
     found = None
     try:
-        out = run(root, ["gh", "pr", "view", branch, "--json", "number,url,state,title"], timeout=8)
+        out = run(root, [executable, "pr", "view", branch, "--json", "number,url,state,title"], timeout=8)
         data = json.loads(out)
         if isinstance(data, dict) and data.get("url"):
             found = {k: data.get(k) for k in ("number", "url", "state", "title")}
@@ -102,7 +102,7 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
            "changed": [path for _, path, _ in changes[:20]],
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
-           "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),
+           "worktree": main != root, "main": str(main), "gh": bool(host.path_executable("gh", root)),
            "branches": branches,
            "pr": pull_request(root, branch) if pr and remote and branch and branch != base else None}
     out["quick"] = quick_action(out)
@@ -170,8 +170,9 @@ def create_pr(root: Path, title: str = "", body: str = "") -> dict[str, Any]:
     if not s["upstream"] or s["ahead"]:
         push(root)
     forget_pull_request(root, s["branch"])
-    if s["gh"]:
-        args = ["gh", "pr", "create", "--head", s["branch"]]
+    executable = host.path_executable("gh", root) if s["gh"] else None
+    if executable:
+        args = [executable, "pr", "create", "--head", s["branch"]]
         args += ["--base", s["default"]] if s["default"] else []
         args += ["--title", title[:300], "--body", body[:20000]] if title.strip() else ["--fill"]
         out = run(root, args, timeout=120)

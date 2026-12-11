@@ -832,7 +832,6 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
     from freehand import mcp, session
     settings = session.read_settings()
-    raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
     known = mcp.servers(settings)
     action = args.action or "list"
     if action in ("list", "tools", "call") and os.environ.get("FREEHAND_SESSION"):
@@ -868,15 +867,14 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         spec = ({"url": args.url, **({"headers": pairs["headers"]} if pairs["headers"] else {})} if args.url else
                 {"command": args.argv[0], "args": args.argv[1:], **({"env": pairs["env"]} if pairs["env"] else {}),
                  **({"persistent": True} if getattr(args, "persistent", False) else {})})
-        session.save_setting("mcp_servers", {**raw, args.server: spec})
+        session.save_setting_entry("mcp_servers", args.server, spec)
         print(f"Added {args.server}: {mcp.describe(spec)}\nNew sessions are told about it; "
               f"`freehand mcp tools {args.server}` checks that it answers.")
         return 0
     if action == "remove":
-        if args.server not in raw:
+        if not session.save_setting_entry("mcp_servers", args.server, None):
             print(f"No MCP server is called {args.server!r}.", file=sys.stderr)
             return 1
-        session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != args.server})
         print(f"Removed {args.server}.")
         return 0
     spec = known.get(args.server)
@@ -971,9 +969,9 @@ def cmd_web(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        for c in list(hub.controllers.values()):     # stop what is running so every transcript is left closed
+        for c in hub.loaded_controllers():     # stop what is running so every transcript is left closed
             c.interrupt()
-        for c in list(hub.controllers.values()):
+        for c in hub.loaded_controllers():
             if c.worker:
                 c.worker.join(15)
         httpd.server_close()
@@ -1080,7 +1078,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     print(f"Freehand {__version__} doctor ({sys.platform}, Python {sys.version.split()[0]})")
     # 1. Git (needed for /undo snapshots and @file indexing)
-    git_bin = shutil.which("git")
+    git_bin = host.path_executable("git")
     if git_bin:
         ver = subprocess.run([git_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=5).stdout.strip()
@@ -1229,6 +1227,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
     if snaps.is_dir():
+        git_bin = host.path_executable("git") if not dry else None
         for repo in sorted(snaps.iterdir()):
             if not repo.is_dir():
                 continue
@@ -1239,8 +1238,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 if not target.exists() and repo.stat().st_mtime < cutoff:
                     remove(repo, f"snapshots/{repo.name} (missing workdir)")
                     continue
-            if not dry and shutil.which("git") and (repo / "HEAD").exists():
-                subprocess.run(["git", f"--git-dir={repo}", "gc", "--auto", "--quiet"],
+            if git_bin and (repo / "HEAD").exists():
+                subprocess.run([git_bin, f"--git-dir={repo}", "gc", "--auto", "--quiet"],
                                capture_output=True, timeout=60)
     # 5. Rotated web.log.*
     for old_log in sorted(home.glob("web.log.*")):

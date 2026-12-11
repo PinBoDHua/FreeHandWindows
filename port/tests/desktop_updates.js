@@ -196,13 +196,17 @@ test("busy and unknown service state block installation but keep the downloaded 
 for (const failing of ["/api/ping", "save", "/api/shutdown"]) {
   test(`${failing} failure never quits or loses the downloaded update`, async () => {
     let fail = true;
+    const steps = [];
     const invoke = async (step) => {
+      steps.push(step);
       if (fail && failing === step) throw new Error("not ready");
       return { busy: false };
     };
     const f = fixture({ saveDrafts: () => invoke("save"), callService: invoke }); f.answers.push(0, 0, 0);
-    assert.match((await f.check()).message, /Installation could not start/);
+    assert.match((await f.check()).message,
+      failing === "save" ? /Drafts could not be saved/ : /Installation could not start/);
     assert.equal(f.count("quit"), 0);
+    if (failing === "save") assert.ok(!steps.includes("/api/shutdown"));
     fail = false;
     await f.check();
     assert.equal(f.count("quit"), 1); assert.equal(f.count("download"), 1);

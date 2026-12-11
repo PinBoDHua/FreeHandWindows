@@ -5,10 +5,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: uv
-    directory: /
+    directory: /port
     schedule:
       interval: weekly
   - package-ecosystem: npm
-    directory: /desktop
+    directory: /port/desktop
     schedule:
       interval: weekly

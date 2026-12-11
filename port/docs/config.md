@@ -408,7 +408,7 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 
 An entry of `mcp_servers` is `{"command": "...", "args": [...], "env": {...}}` for a server started as a process,
 or `{"url": "...", "headers": {...}}` for one over HTTP. `${NAME}` in `env` and `headers` values is read from the
-environment at each call.
+environment at each call. HTTP MCP needs the service's final address when the service redirects to another origin.
 
 ## There is no project configuration
 

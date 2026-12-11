@@ -53,10 +53,11 @@ jobs:
             test -s "Freehand-${version}-${arch}-portable.exe"
             test -s "Freehand-${version}-${arch}.exe.blockmap"
             test -s "latest-${arch}.yml"
+            test -s "python-dependencies-${arch}.json"
           done
           tag="v$version"
           existing=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
           test -z "$existing" || test "$existing" = "$GITHUB_SHA"
-          sha256sum ./*.exe ./*.blockmap ./*.yml > SHA256SUMS-windows.txt
+          sha256sum ./*.exe ./*.blockmap ./*.yml ./python-dependencies-*.json > SHA256SUMS-windows.txt
           gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease --title "Freehand Windows $version" \
-            ./*.exe ./*.blockmap ./*.yml SHA256SUMS-windows.txt
+            ./*.exe ./*.blockmap ./*.yml ./python-dependencies-*.json SHA256SUMS-windows.txt

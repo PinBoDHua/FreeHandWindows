@@ -19,7 +19,6 @@ from prompt_toolkit.history import FileHistory
 
 from freehand.runtime import host
 from freehand.runtime.agent import image_part, truncate_middle
-from freehand.session import GIT
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
              ".tox", ".next", "target"}
@@ -112,9 +111,9 @@ class FileIndex:
     def _scan(self) -> list[str]:
         try:
             # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
-            out = subprocess.run([*GIT, "ls-files", "-z", "-co", "--exclude-standard"], stdin=subprocess.DEVNULL,
-                                 cwd=self.root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                 timeout=5)
+            command = host.git_command("ls-files", "-z", "-co", "--exclude-standard", cwd=self.root)
+            out = subprocess.run(command, stdin=subprocess.DEVNULL, cwd=self.root, capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=5)
             if out.returncode == 0:
                 return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
         except (OSError, subprocess.SubprocessError):

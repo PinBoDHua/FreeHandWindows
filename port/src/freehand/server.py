@@ -31,15 +31,16 @@ import tempfile
 import threading
 import time
 import urllib.parse
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
-from freehand.control import IMAGES_MAX, ControlError, Controller, history, recent_history
+from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history, recent_history
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
@@ -73,6 +74,7 @@ IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one ima
 FILES_MAX = 20000              # files looked through for an @ mention
 FILES_TTL = 3.0                # reuse a project scan while the person is typing a file name
 # what the page may change in config.json, and the values each takes (None: back to the default)
+CONTROLLER_CACHE_MAX = 32
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
@@ -306,8 +308,8 @@ class _MentionIndex:
     def _scan(self) -> list[str]:
         try:
             # NUL delimiters preserve names that Git otherwise quotes and escapes.
-            out = subprocess.run([*session.GIT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                                 stdin=subprocess.DEVNULL, cwd=self.cwd, capture_output=True,
+            command = host.git_command("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=self.cwd)
+            out = subprocess.run(command, stdin=subprocess.DEVNULL, cwd=self.cwd, capture_output=True,
                                  encoding="utf-8", errors="replace", timeout=10)
             if out.returncode == 0:
                 return [n for n in out.stdout.split("\0") if n]
@@ -336,8 +338,12 @@ class Hub:
         self.cwd = cwd.resolve()
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
-        self.controllers: dict[str, Controller] = {}
+        self.controllers: OrderedDict[str, Controller] = OrderedDict()
         self.lock = threading.Lock()
+        self._requests = threading.local()
+        self._leases: Counter[Controller] = Counter()
+        self._sequence = count()
+        self._watch_stop = threading.Event()
         self._mentions = lru_cache(maxsize=4)(_MentionIndex)
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
@@ -404,17 +410,65 @@ class Hub:
             return None
         return self.folder(data.get("cwd"))
 
+    @contextlib.contextmanager
+    def request(self) -> Iterator[None]:
+        """Keep controllers available until the request, including any live event stream, is done with them."""
+        held: set[Controller] = set()
+        self._requests.controllers = held
+        try:
+            yield
+        finally:
+            del self._requests.controllers
+            if held:
+                with self.lock:
+                    for controller in held:
+                        self._leases[controller] -= 1
+                        if not self._leases[controller]:
+                            del self._leases[controller]
+                    self._trim_controllers()
+
+    def _trim_controllers(self, keep: Controller | None = None) -> None:
+        if len(self.controllers) <= CONTROLLER_CACHE_MAX:
+            return
+        for sid, controller in list(self.controllers.items()):
+            if controller is not keep and not self._leases[controller] and controller.evictable():
+                controller.closed = True
+                del self.controllers[sid]
+                if len(self.controllers) <= CONTROLLER_CACHE_MAX:
+                    break
+
+    def loaded_controllers(self) -> list[Controller]:
+        with self.lock:
+            return list(self.controllers.values())
+
+    def watch_sessions(self) -> None:
+        while not self._watch_stop.wait(WATCH_EVERY_S):
+            with self.lock:
+                self._trim_controllers()
+                watched = [c for c in self.controllers.values() if c.listeners]
+            for controller in watched:
+                controller.refresh()
+
     def controller(self, sid: str) -> Controller:
         if (not sid or sid == ".." or Path(sid).name != sid or "\0" in sid
                 or (os.name == "nt" and (":" in sid or sid.endswith((" ", "."))))):
             raise ApiError(404, "No such session.")
         with self.lock:
-            if sid not in self.controllers:
+            controller = self.controllers.get(sid)
+            if controller is None:
                 d = session.sessions_dir() / sid
                 if not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
-            return self.controllers[sid]
+                controller = self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd),
+                                                                  sequence=self._sequence)
+            self.controllers.move_to_end(sid)
+            held = getattr(self._requests, "controllers", None)
+            if held is not None and controller not in held:
+                held.add(controller)
+                self._leases[controller] += 1
+            self._trim_controllers(keep=controller)
+        controller.refresh()
+        return controller
 
     def listed_sessions(self, found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         found = session.all_sessions() if found is None else found
@@ -537,11 +591,12 @@ class Hub:
         path = str(self.folder(raw)) if listed else str(raw or "")
         if not path:
             raise ApiError(400, "Which folder?")
-        saved = session.load_settings().get("web_projects") or {}
-        added = [p for p in saved.get("added") or [] if p != path]
-        hidden = [p for p in saved.get("hidden") or [] if p != path]
-        session.save_setting("web_projects", {"added": added + [path] if listed else added,
-                                              "hidden": hidden if listed else hidden + [path]})
+        with session.edit_settings() as settings:
+            saved = settings.get("web_projects") or {}
+            added = [p for p in saved.get("added") or [] if p != path]
+            hidden = [p for p in saved.get("hidden") or [] if p != path]
+            settings["web_projects"] = {"added": added + [path] if listed else added,
+                                        "hidden": hidden if listed else hidden + [path]}
         return path
 
     def found_projects(self, q: str, cwd: Path | None, *,
@@ -860,9 +915,7 @@ class Hub:
             d = session.create(cwd, interactive=True, web=True)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
-        with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
-            return self.controllers[d.name]
+        return self.controller(d.name)
 
 
 def unexpected(exc: Exception) -> dict[str, Any]:
@@ -1064,7 +1117,8 @@ class Handler(BaseHTTPRequestHandler):
                        "text/plain; charset=utf-8")
             return
         try:
-            self.get(url.path, query)
+            with self.hub.request():
+                self.get(url.path, query)
         except workbench.WorkbenchError as exc:
             self.json({"error": str(exc), "code": exc.code}, exc.status)
         except ApiError as exc:
@@ -1250,7 +1304,8 @@ class Handler(BaseHTTPRequestHandler):
             self._drain_body()
             return
         try:
-            self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
+            with self.hub.request():
+                self.json(self.post([p for p in urllib.parse.urlsplit(self.path).path.split("/") if p], self.body()))
         except ApiError as exc:
             if exc.status in (400, 413):              # perhaps refused before the body was read: as above
                 self.close_connection = True
@@ -1297,9 +1352,7 @@ class Handler(BaseHTTPRequestHandler):
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
             if value is None:
-                kept = session.read_settings()
-                kept.pop(key, None)
-                session.write_settings(kept)
+                session.reset_setting(key)
             else:
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
@@ -1318,10 +1371,9 @@ class Handler(BaseHTTPRequestHandler):
             hub.sign_out(str(data.get("service")))
             return hub.settings(hub.location(data))
         if parts == ["api", "mcp"]:
-            name, raw = str(data.get("name") or ""), session.read_settings().get("mcp_servers")
-            raw = raw if isinstance(raw, dict) else {}
+            name = str(data.get("name") or "")
             if data.get("remove"):
-                session.save_setting("mcp_servers", {k: v for k, v in raw.items() if k != name})
+                session.save_setting_entry("mcp_servers", name, None)
                 return hub.settings(hub.location(data))
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
                 raise ApiError(400, "A server's name is letters, digits, `_`, `.` and `-`.")
@@ -1336,7 +1388,7 @@ class Handler(BaseHTTPRequestHandler):
                 spec = {"command": data["argv"][0], "args": data["argv"][1:], **({"env": pairs} if pairs else {})}
             else:
                 raise ApiError(400, "Give the command that starts the server, or its http(s) address.")
-            session.save_setting("mcp_servers", {**raw, name: spec})
+            session.save_setting_entry("mcp_servers", name, spec)
             return hub.settings(hub.location(data))
         if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
             c, action = hub.controller(parts[2]), parts[3]
@@ -1442,14 +1494,18 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     httpd = _LoopbackServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
     close = httpd.server_close
+    watcher = threading.Thread(target=hub.watch_sessions, name="freehand-watch", daemon=True)
+    watcher.start()
 
     def close_workbench() -> None:
-        for controller in list(hub.controllers.values()):
+        hub._watch_stop.set()
+        for controller in hub.loaded_controllers():
             controller.closed = True
             controller.suggestions.cancel()
         hub.workbench.close()
         hub.html_previews.close()
         close()
+        watcher.join(timeout=1)
 
     httpd.server_close = close_workbench
     return httpd, hub

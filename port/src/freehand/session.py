@@ -283,13 +283,39 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     return changed
 
 
-def save_setting(key: str, value: Any) -> None:
-    """Set one key. Raises SettingsError rather than replace a file it could not read."""
+@contextlib.contextmanager
+def edit_settings() -> Iterator[dict[str, Any]]:
+    """Read and update the current settings as one transaction across CLI and Web processes."""
     with _settings_lock():
         data = read_settings()
-        data[key] = value
+        yield data
         sync_connection(data)
         write_settings(data)
+
+
+def save_setting(key: str, value: Any) -> None:
+    with edit_settings() as data:
+        data[key] = value
+
+
+def reset_setting(key: str) -> None:
+    with edit_settings() as data:
+        data.pop(key, None)
+
+
+def save_setting_entry(key: str, name: str, value: Any) -> bool:
+    """Change one entry in a settings dictionary. A removal reports whether the entry existed."""
+    with edit_settings() as data:
+        raw = data.get(key)
+        entries = dict(raw) if isinstance(raw, dict) else {}
+        if value is None:
+            if name not in entries:
+                return False
+            del entries[name]
+        else:
+            entries[name] = value
+        data[key] = entries
+    return True
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
@@ -975,15 +1001,11 @@ def for_cwd(cwd: Path, interactive_only: bool = True) -> list[dict[str, Any]]:
 
 
 # ---- context for the first message ------------------------------------------------------------------------------- #
-# Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a command
-# (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code from it.
-GIT = ("git", "-c", "core.fsmonitor=false")
-
-
 def git_root(cwd: Path) -> Path | None:
     try:
-        out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=5, stdin=subprocess.DEVNULL)
+        out = subprocess.run(host.git_command("rev-parse", "--show-toplevel", cwd=cwd), cwd=cwd,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                             stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None

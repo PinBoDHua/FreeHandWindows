@@ -40,6 +40,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.13.12'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -48,10 +50,15 @@ jobs:
           cache-dependency-path: port/desktop/package-lock.json
       - run: npm ci
       - run: python ../.github/scripts/npm_audit.py
+      - name: Audit locked Python runtime and build dependencies
+        working-directory: port
+        run: uv audit --locked --no-extra dev --no-extra copilot --no-extra vertex
+      - name: Build the locked CLI runtime
+        run: npm run bundle:cli
       - name: Build unsigned CI packages
         if: ${{ !inputs.signed }}
         run: |
-          npm run dist -- --win "--$env:WINDOWS_ARCH" --publish never
+          npm run package:desktop -- --win "--$env:WINDOWS_ARCH" --publish never
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build signed release packages
         if: inputs.signed
@@ -62,7 +69,7 @@ jobs:
           if (-not $env:WIN_CSC_LINK) { throw 'Windows signing certificate is missing' }
           $buildOptions = @('--win', "--$env:WINDOWS_ARCH", '--publish', 'never',
             '--config.forceCodeSigning=true', '--config.extraMetadata.freehandWindowsSigned=true')
-          npm run dist -- @buildOptions
+          npm run package:desktop -- @buildOptions
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify installation, upgrade, uninstall and portable launch
         env:
@@ -82,6 +89,8 @@ jobs:
           }
           .\scripts\verify-windows-install.ps1 @parameters
           Move-Item -LiteralPath 'dist/latest.yml' -Destination "dist/latest-$env:WINDOWS_ARCH.yml"
+          Copy-Item -LiteralPath 'runtime/freehand/python-dependencies.json' `
+            -Destination "dist/python-dependencies-$env:WINDOWS_ARCH.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-${{ inputs.signed && 'signed' || 'ci' }}-${{ matrix.arch }}
@@ -89,4 +98,5 @@ jobs:
             port/desktop/dist/Freehand-*.exe
             port/desktop/dist/Freehand-*.exe.blockmap
             port/desktop/dist/latest-${{ matrix.arch }}.yml
+            port/desktop/dist/python-dependencies-${{ matrix.arch }}.json
           if-no-files-found: error

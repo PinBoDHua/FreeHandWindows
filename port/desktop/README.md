@@ -94,7 +94,7 @@ build tools on its Ubuntu x64 runner.
 npm run dist       # dmg/zip on macOS, AppImage/deb/rpm on Linux, NSIS/portable on Windows, in desktop/dist/
 ```
 
-On Windows the bundled CLI is built first; PyInstaller needs a Python it supports, so `bundle:cli` asks uv for 3.12:
+On Windows, `bundle:cli` selects Python 3.12 on x64 and Python 3.13 on ARM64.
 
 ```powershell
 npm run bundle:cli      # desktop/runtime/freehand/freehand.exe
@@ -140,7 +140,9 @@ npm run app                 # bundle CLI, then unpacked Electron app
 npm run dist                # bundle CLI, then installers
 ```
 
-`bundle:cli` uses PyInstaller and collects only package code/resources, never a user's home or credentials.
+`bundle:cli` installs the runtime and `desktop-build` dependencies from `uv.lock` in an isolated environment.
+PyInstaller collects the CLI and its resources from this checkout. Each bundle includes `python-dependencies.json`
+with the build environment's packages, Python version and lockfile SHA-256.
 `npm run app` supplies development-only signing flags via `scripts/dev-app.js`. `npm run dist` does not use them:
 release installers keep hardened runtime and notarization enabled. Do not distribute a development build as a release.
 

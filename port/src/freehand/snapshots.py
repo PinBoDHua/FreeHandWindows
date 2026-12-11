@@ -35,8 +35,7 @@ TIMEOUT_S = 30
 MAX_FILE_BYTES = 1024 * 1024
 ALWAYS_LEFT_OUT = ["node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".mypy_cache/", ".pytest_cache/",
                    ".ruff_cache/", ".tox/", ".DS_Store"]
-# The project's own .git/config is read by rev-parse here, and core.fsmonitor there would run a command it names.
-GIT = ("git", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
+GIT_OPTIONS = ("-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -148,9 +147,10 @@ class Snapshots:
         storage = ["-c", "core.looseCompression=1", "-c", "core.fsyncMethod=batch"] if host.IS_WINDOWS else []
         with self._locked():
             try:
+                command = host.git_command(*GIT_OPTIONS, *case, *storage, f"--git-dir={self.git_dir}",
+                                           f"--work-tree={self.workdir}", *IDENTITY, *args, cwd=self.workdir)
                 out = subprocess.run(
-                    [*GIT, *case, *storage, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}",
-                     *IDENTITY, *args],
+                    command,
                     cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
                     env=env, stdin=stream if stream is not None else subprocess.DEVNULL)
             except FileNotFoundError:
@@ -279,9 +279,9 @@ class Snapshots:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
-            out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, capture_output=True,
-                                 text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S, env=env,
-                                 stdin=subprocess.DEVNULL)
+            command = host.git_command(*GIT_OPTIONS, "rev-parse", "--git-common-dir", cwd=self.workdir)
+            out = subprocess.run(command, cwd=self.workdir, capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=TIMEOUT_S, env=env, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
@@ -293,8 +293,10 @@ class Snapshots:
 
     def _has_commit(self, path: str) -> bool:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        folder = self.workdir / path
         try:
-            return subprocess.run([*GIT, "rev-parse", "--verify", "-q", "HEAD"], cwd=self.workdir / path,
+            command = host.git_command(*GIT_OPTIONS, "rev-parse", "--verify", "-q", "HEAD", cwd=folder)
+            return subprocess.run(command, cwd=folder,
                                   capture_output=True, timeout=TIMEOUT_S, env=env,
                                   stdin=subprocess.DEVNULL).returncode == 0
         except (OSError, subprocess.SubprocessError):
@@ -454,9 +456,8 @@ class Snapshots:
 
     def _blob(self, oid: str) -> bytes:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], capture_output=True,
-                             stdin=subprocess.DEVNULL,
-                             timeout=TIMEOUT_S, env=env)
+        command = host.git_command(*GIT_OPTIONS, f"--git-dir={self.git_dir}", "cat-file", "blob", oid, cwd=self.workdir)
+        out = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL, timeout=TIMEOUT_S, env=env)
         if out.returncode != 0:
             raise SnapshotError(out.stderr.decode("utf-8", "replace").strip()[:500])
         return out.stdout
@@ -478,8 +479,8 @@ class Snapshots:
                 (Path(tmp) / name).write_bytes(data)
                 names.append(str(Path(tmp) / name))
             try:
-                out = subprocess.run([*GIT, "merge-file", "-p", *names], capture_output=True, timeout=TIMEOUT_S,
-                                     stdin=subprocess.DEVNULL)
+                command = host.git_command(*GIT_OPTIONS, "merge-file", "-p", *names, cwd=self.workdir)
+                out = subprocess.run(command, capture_output=True, timeout=TIMEOUT_S, stdin=subprocess.DEVNULL)
             except (OSError, subprocess.SubprocessError):
                 return None
         return out.stdout if out.returncode == 0 else None

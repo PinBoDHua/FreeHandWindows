@@ -779,3 +779,29 @@ def test_windows_line_terminal_bounds_input_when_the_child_is_not_reading(tmp_pa
         terminal.close()
     assert terminal.process.poll() is not None and not terminal._line_writer.is_alive()
     assert terminal.process.stdin.closed
+
+
+def test_project_git_lookup_uses_the_absolute_install_path(tmp_path, monkeypatch):
+    from freehand import session
+
+    launch, workspace, installed = (tmp_path / name for name in ("launch", "working folder", "Git install"))
+    for folder in (launch, workspace, installed, launch / "relative"):
+        folder.mkdir()
+        (folder / "git.exe").touch()
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("PATH", os.pathsep.join(("", ".", "relative", str(launch), str(workspace), f'"{installed}"')))
+
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["cwd"] == workspace
+        return subprocess.CompletedProcess(command, 0, stdout=str(workspace))
+
+    monkeypatch.setattr(session.subprocess, "run", run)
+    assert session.git_root(workspace) == workspace
+    assert calls == [[str((installed / "git.exe").resolve()), "-c", "core.fsmonitor=false",
+                      "rev-parse", "--show-toplevel"]]
+    monkeypatch.setenv("PATH", os.pathsep.join(("", "relative", str(launch), str(workspace))))
+    assert session.git_root(workspace) is None
+    assert len(calls) == 1

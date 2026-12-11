@@ -12,6 +12,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from types import SimpleNamespace
 
 import pytest
 
@@ -1560,3 +1562,84 @@ def test_a_second_server_cannot_share_a_loopback_port(tmp_path):
             server.make_server(tmp_path, first.server_address[1])
     finally:
         first.server_close()               # serve_forever was never started; shutdown() would wait for it forever
+
+
+@pytest.mark.parametrize("changes", ["reset", "mcp"])
+def test_web_settings_read_and_write_under_one_config_lock(client, monkeypatch, changes):
+    session.write_settings({"next_question": True, "progress_updates": False})
+    if changes == "reset":
+        route, payload = "settings", {"key": "next_question", "value": None}
+
+        def concurrent_save():
+            session.save_setting("progress_updates", True)
+    else:
+        route, payload = "mcp", {"name": "web", "argv": ["test-client"]}
+
+        def concurrent_save():
+            session.save_setting_entry("mcp_servers", "cli", {"command": "test-cli"})
+
+    original = session.read_settings
+    snapshot, release, saving = threading.Event(), threading.Event(), threading.Event()
+
+    def read_settings():
+        data = original()
+        if threading.current_thread().name.startswith("web-update") and not snapshot.is_set():
+            snapshot.set()
+            assert release.wait(10)
+        return data
+
+    def save():
+        saving.set()
+        concurrent_save()
+
+    monkeypatch.setattr(session, "read_settings", read_settings)
+    handler = SimpleNamespace(hub=client.hub)
+    with ThreadPoolExecutor(1, thread_name_prefix="web-update") as web, ThreadPoolExecutor(1) as cli:
+        first = web.submit(server.Handler.post, handler, ["api", route], payload)
+        try:
+            assert snapshot.wait(10)
+            second = cli.submit(save)
+            assert saving.wait(10)
+            with pytest.raises(FutureTimeout):
+                second.result(timeout=0.15)
+        finally:
+            release.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+    saved = original()
+    if changes == "reset":
+        assert "next_question" not in saved and saved["progress_updates"] is True
+    else:
+        assert set(saved["mcp_servers"]) == {"web", "cli"}
+
+
+def test_session_cache_releases_idle_controllers_and_reloads_evicted_event_history(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "CONTROLLER_CACHE_MAX", 2)
+    watched = []
+    refresh = server.Controller.refresh
+
+    def record_refresh(controller):
+        if threading.current_thread().name == "freehand-watch":
+            watched.append(controller.dir.name)
+        refresh(controller)
+
+    monkeypatch.setattr(server.Controller, "refresh", record_refresh)
+    cached = client.hub.controller(session.create(tmp_path, interactive=True).name)
+    active_id = session.create(tmp_path, interactive=True).name
+    seen = []
+    client.events(active_id, seen)
+    wait_until(lambda: active_id in watched, what="the subscribed session to be monitored")
+    for _ in range(4):
+        sid = session.create(tmp_path, interactive=True).name
+        assert client.request(f"/api/sessions/{sid}")[0] == 200
+    assert cached.closed and cached.dir.name not in client.hub.controllers
+    assert len(client.hub.loaded_controllers()) == 2
+    assert active_id in client.hub.controllers and set(watched) == {active_id}
+
+    url = f"{client.base}/api/sessions/{cached.dir.name}/events"
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {client.hub.token}",
+                                                  "Last-Event-ID": str(cached.seq)})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        response.readline()  # event ID
+        greeting = json.loads(response.readline().removeprefix(b"data: "))
+    assert greeting["type"] == "hello" and greeting["resumed"] is False and greeting["seq"] > cached.seq

@@ -341,3 +341,33 @@ def test_sock_call_wraps_socket_and_decode_errors_as_mcp_error():
                         mcp._sock_call(bad_sock, {"op": "ping"}, timeout=1.0)
                 finally:
                     t.join(2)
+
+
+def test_http_mcp_uses_the_same_origin_policy_for_session_and_credential_headers(monkeypatch):
+    from freehand.runtime import auth
+
+    url = "https://mcp.example.test/stream"
+    transport = mcp.Http({"url": url, "headers": {"Authorization": "test-auth", "X-Service-Key": "test-header"}})
+    transport.session = "test-session"
+
+    def open_same_origin(request, *, timeout):
+        assert request.full_url == url and timeout == transport.timeout
+        assert {key.lower(): value for key, value in request.header_items()} == {
+            "authorization": "test-auth", "x-service-key": "test-header", "mcp-session-id": "test-session",
+            "content-type": "application/json", "accept": "application/json, text/event-stream",
+            "user-agent": f"freehand/{mcp.__version__}",
+        }
+        response = io.BytesIO()
+        try:
+            return auth.SameOriginRedirectHandler().redirect_request(request, response, 302, "Found", {},
+                                                                      "https://another.example.test/stream")
+        finally:
+            assert response.closed
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("MCP must use the origin-checked transport")
+
+    monkeypatch.setattr(auth, "open_same_origin", open_same_origin)
+    monkeypatch.setattr(mcp.urllib.request, "urlopen", unexpected_dispatch)
+    with pytest.raises(mcp.McpError, match="Configure its final address"):
+        transport.send({"method": "tools/list"})

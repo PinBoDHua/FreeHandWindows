@@ -139,7 +139,12 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
         prepared = true;
       }
       if (failed || !ready) throw new Error("Update is no longer ready");
-      await saveDrafts();
+      try {
+        await saveDrafts();
+      } catch {
+        return { message: text("Drafts could not be saved. Keep Freehand open and try installing again.",
+          "草稿尚未保存。请保留 Freehand 窗口，稍后再安装更新。") };
+      }
       await callService("/api/shutdown", {});
       stopped = true;
       updater().quitAndInstall(false, true);
