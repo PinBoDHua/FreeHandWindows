@@ -66,9 +66,9 @@ def test_a_message_without_a_model_opens_the_way_to_connect_one_and_stays(page):
     page.eval("$('input').focus()")
     page.call("Input.insertText", {"text": "explain this project"})
     ui.key(page, "Enter")
-    page.wait_for("dialog.open && dialog.classList.contains('settings')")
-    # straight to the accounts, with no question about the folder first and no session made
-    assert page.eval("document.querySelector('#dialog nav button.on').textContent") == "Models"
+    page.wait_for("dialog.open && dialog.classList.contains('connect-dialog')")
+    page.wait_for("Boolean(dialog.querySelector('.service-tile[data-service=chatgpt]'))")
+    assert page.eval("!dialog.querySelector('nav')")
     assert page.eval("document.querySelectorAll('dialog[open]').length") == 1
     assert page.eval("view.session") is None
     assert page.eval("$('input').value") == "explain this project"

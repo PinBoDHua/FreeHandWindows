@@ -882,7 +882,7 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
   #app.drawer #menu { display: inline-flex; }
   .desktop.mac #app.drawer #head { padding-left: 84px; }
 }
-@media (max-width: 900px) {
+@media (max-width: 760px) {
   #app, #app.drawer, #app.noside, #app.noside.drawer { grid-template-columns: minmax(0, 1fr); }
   #side, #app.noside #side { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 86vw);
                              z-index: 15; transform: translateX(-100%); transition: transform .2s; }
@@ -1129,7 +1129,7 @@ body.resizing { cursor: col-resize; user-select: none; }
     minmax(340px, min(var(--drawer-width), calc(100vw - 350px))); }
   #app.drawer .resize-side { display: none; }
 }
-@media (max-width: 900px) {
+@media (max-width: 760px) {
   #app, #app.drawer, #app.noside, #app.noside.drawer { grid-template-columns: minmax(0, 1fr); }
   .resize-handle { display: none; }
   #drawer, #side { position: fixed; }

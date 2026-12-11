@@ -490,7 +490,8 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
 if (SMOKE) {
-  const profile = process.env.FREEHAND_DESKTOP_SMOKE_PROFILE || fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
+  const profile = process.env.FREEHAND_DESKTOP_SMOKE_PROFILE
+    || fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
   fs.mkdirSync(profile, { recursive: true });
   app.setPath("userData", profile);
   process.env.FREEHAND_HOME = path.join(app.getPath("userData"), "home");

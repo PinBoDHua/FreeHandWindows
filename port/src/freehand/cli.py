@@ -1037,7 +1037,8 @@ $private = @($user, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
 $owner = $acl.GetOwner($type).Value
 $other = $acl.GetAccessRules($true, $true, $type) | Where-Object {
     $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $private -and
-    ($target.PSIsContainer -or -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) -and
+    ($target.PSIsContainer -or
+        -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) -and
     ($_.FileSystemRights -band 0x000d015f)
 }
 $access = [Security.AccessControl.AccessControlSections]::Access

@@ -65,7 +65,8 @@ function Test-SavedData([string]$Cli, [string]$Session) {
             if (-not $Session) { throw 'Could not create the upgrade fixture conversation' }
             $null = Invoke-ServiceRequest $address "/api/sessions/$Session/title" @{ title = $title }
             $drafts = @{ $Session = $draft }
-            $null = Invoke-ServiceRequest $address '/api/workbench/state' @{ changes = @{ 'freehand.drafts' = $drafts } }
+            $patch = @{ changes = @{ 'freehand.drafts' = $drafts } }
+            $null = Invoke-ServiceRequest $address '/api/workbench/state' $patch
         } else {
             $record = Invoke-ServiceRequest $address "/api/sessions/$Session"
             $state = Invoke-ServiceRequest $address '/api/workbench/state'
@@ -110,6 +111,11 @@ try {
     $null = Test-SavedData $cli $saved
     Write-Host 'Saved conversation and draft verified after installation.'
     Invoke-Package $uninstaller '/S'
+    # NSIS runs the uninstaller from a temporary copy after the initial process exits.
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ((Test-Path -LiteralPath $app) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 100
+    }
     if (Test-Path -LiteralPath $app) { throw 'Uninstall left the desktop executable in place' }
     npm run smoke -- $portable
     if ($LASTEXITCODE -ne 0) { throw 'Portable app did not start' }

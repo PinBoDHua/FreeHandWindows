@@ -1801,8 +1801,8 @@
       // adding a connection: the service first, then how to reach it
       const adding = () => {
         const nodes = [];
-        const cancel = !options.connected && data.items.length ? button(tr("Cancel", "取消"), () => { modelsView.adding = null; draw(); },
-          "quiet-btn") : null;
+        const cancel = !options.connected && data.items.length
+          ? button(tr("Cancel", "取消"), () => { modelsView.adding = null; draw(); }, "quiet-btn") : null;
         if (modelsView.adding === "pick") {
           nodes.push(heading(tr("Add a connection", "添加连接"), ...(cancel ? [cancel] : [])),
             text(tr("Choose the service you have an account with.", "选择你有账户的服务。")));

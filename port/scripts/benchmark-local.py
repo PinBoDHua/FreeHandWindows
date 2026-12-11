@@ -68,7 +68,8 @@ def request(state: dict, route: str, body: bytes | None = None) -> dict:
 
 def process_rss_mib(pid: int) -> float:
     if sys.platform == "win32":
-        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", f"(Get-Process -Id {pid}).WorkingSet64"]
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   f"(Get-Process -Id {pid}).WorkingSet64"]
         units = 1024 ** 2
     else:
         command = ["ps", "-o", "rss=", "-p", str(pid)]
