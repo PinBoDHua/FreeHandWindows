@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+from itertools import islice
 from operator import itemgetter
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
@@ -58,6 +59,12 @@ def decode_preview_text(data: bytes) -> str:
     if re.search(r"[\x00-\x08\x0b\x0e-\x1f]", text):
         raise ValueError("Unexpected control character in text.")
     return text
+
+
+def csv_preview(text: str, suffix: str) -> dict:
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t" if suffix == ".tsv" else ",")
+    rows = [row[:100] for row in islice(reader, 1001)]
+    return {"rows": rows[:1000], "cut": len(rows) > 1000}
 
 
 def untracked_diff(file: Path) -> dict:
@@ -695,21 +702,22 @@ class Workbench:
             return {"patch": patch[:DIFF_PREVIEW_MAX], "cut": len(patch) > DIFF_PREVIEW_MAX, "path": path}
         if action == "csv":
             path = inside(cwd, data.get("path", ""))
-            require(path.is_file() and path.stat().st_size <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")
-            with path.open("rb") as stream:
-                raw = stream.read(TEXT_PREVIEW_MAX + 1)
-            require(len(raw) <= TEXT_PREVIEW_MAX, "CSV preview is limited to 2 MB.")
+            require(path.is_file(), "Select a regular file to preview.")
+            too_large = "CSV preview is limited to 2 MB."
+            try:
+                with open_regular_file(path) as (stream, size):
+                    require(size <= TEXT_PREVIEW_MAX, too_large)
+                    raw = stream.read(TEXT_PREVIEW_MAX + 1)
+            except (OSError, RuntimeError):
+                raise WorkbenchError("This file could not be found or read.", 404) from None
+            require(len(raw) <= TEXT_PREVIEW_MAX, too_large)
             try:
                 text = decode_preview_text(raw)
+                return {**csv_preview(text, path.suffix.lower()), "path": str(path)}
             except ValueError:
                 raise WorkbenchError("CSV must be UTF-8 or UTF-16 with a byte order mark.") from None
-            delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-            rows = []
-            for row in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter):
-                rows.append(row[:100])
-                if len(rows) > 1000:
-                    break
-            return {"rows": rows[:1000], "cut": len(rows) > 1000, "path": str(path)}
+            except csv.Error:
+                raise WorkbenchError("The CSV could not be parsed.") from None
         raise WorkbenchError("Not found.", 404)
 
     @staticmethod

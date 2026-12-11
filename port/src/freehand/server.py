@@ -18,7 +18,6 @@ import base64
 import binascii
 import contextlib
 import csv
-import io
 import hmac
 import json
 import os
@@ -213,11 +212,12 @@ def check_pdf(stream: BinaryIO, size: int, **extra: Any) -> None:
 def file_preview(path: Path) -> dict[str, Any]:
     """Only data; executable documents are served separately by HTMLPreviews."""
     info = linked_file_info(path)
-    image = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-    if path.suffix.lower() in {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"}:
+    suffix = path.suffix.lower()
+    image = suffix in {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+    if suffix in {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".zip"}:
         raise ApiError(415, "This document type has no inline preview. "
                        "Download it or open it with an app instead.", file=info)
-    if path.suffix.lower() == ".pdf":
+    if suffix == ".pdf":
         try:
             with open_regular_file(path) as (stream, size):
                 check_pdf(stream, size, file=info)
@@ -226,33 +226,26 @@ def file_preview(path: Path) -> dict[str, Any]:
         return {**info, "kind": "pdf", "size": size}
     limit = IMAGE_MAX if image else TEXT_PREVIEW_MAX
     try:
-        size = path.stat().st_size
-        if size > limit:
-            raise ApiError(413, f"This file is too large to preview (limit {limit // 1_000_000} MB). "
-                           "Download it or open it with an app instead.", file=info)
-        if image:
-            return {**info, "kind": "image", "size": size}
-        with path.open("rb") as f:
-            data = f.read(limit + 1)
+        with open_regular_file(path) as (stream, size):
+            if size > limit:
+                raise ApiError(413, f"This file is too large to preview (limit {limit // 1_000_000} MB). "
+                               "Download it or open it with an app instead.", file=info)
+            if image:
+                return {**info, "kind": "image", "size": size}
+            data = stream.read(limit + 1)
         if len(data) > limit:
             raise ApiError(413, "This file grew beyond the preview limit. Download it instead.", file=info)
         text = workbench.decode_preview_text(data)
     except ValueError:
         raise ApiError(415, "Preview supports UTF-8 and UTF-16 text with a byte order mark. "
                        "Download it or open it with an app instead.", file=info) from None
-    except OSError:
+    except (OSError, RuntimeError):
         raise ApiError(404, "This file could not be found or read.") from None
-    if path.suffix.lower() in (".csv", ".tsv"):
+    if suffix in (".csv", ".tsv"):
         try:
-            reader = csv.reader(io.StringIO(text, newline=""), delimiter="\t" if path.suffix.lower() == ".tsv" else ",")
-            rows = []
-            for row in reader:
-                rows.append(row[:100])
-                if len(rows) > 1000:
-                    break
+            return {**info, "kind": "csv", "size": len(data), **workbench.csv_preview(text, suffix)}
         except csv.Error:
             raise ApiError(415, "The CSV could not be parsed.", file=info) from None
-        return {**info, "kind": "csv", "size": len(data), "rows": rows[:1000], "cut": len(rows) > 1000}
     return {**info, "kind": "html" if info["can_browse"] else "text", "size": len(data), "text": text}
 
 

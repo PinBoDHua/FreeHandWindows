@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 
+import csv
 import json
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF8
 from concurrent.futures import ThreadPoolExecutor
@@ -251,6 +252,39 @@ def test_preview_still_rejects_malformed_or_unmarked_binary_data(client, raw):
     (client.hub.cwd / "invalid.csv").write_bytes(raw)
     assert client.request(f"/api/sessions/{sid}/file-preview?path=invalid.csv")[0] == 415
     assert get(client, "csv", sid, path="invalid.csv")[0] == 400
+
+
+@pytest.mark.parametrize("action,name", [("file-preview", "notes.txt"), ("file-preview", "report.csv"),
+                                         ("csv", "report.csv"), ("file-preview", "page.html")])
+def test_preview_refuses_a_file_that_fails_open_validation(client, monkeypatch, action, name):
+    from freehand import server
+
+    sid = create(client)
+    path = client.hub.cwd / name
+    path.write_bytes(b"preview fixture")
+
+    def changed(candidate):
+        assert candidate == path.resolve()
+        raise OSError("File changed while opening it.")
+
+    if action == "csv":
+        monkeypatch.setattr(workbench, "open_regular_file", changed)
+        status, data = get(client, action, sid, path=name)
+    else:
+        monkeypatch.setattr(server, "open_regular_file", changed)
+        status, data = client.request(f"/api/sessions/{sid}/{action}?path={name}")
+    assert status == 404 and data["error"] == "This file could not be found or read."
+
+
+def test_csv_preview_reports_oversized_fields_in_both_routes(client):
+    sid = create(client)
+    name = "long-field.csv"
+    (client.hub.cwd / name).write_bytes(b"x" * (csv.field_size_limit() + 1))
+    for status, data, expected in [
+        (*client.request(f"/api/sessions/{sid}/file-preview?path={name}"), 415),
+        (*get(client, "csv", sid, path=name), 400),
+    ]:
+        assert status == expected and data["error"] == "The CSV could not be parsed."
 
 
 def test_export_and_project_promotion_preserve_old_context(client, tmp_path):
