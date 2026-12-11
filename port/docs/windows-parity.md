@@ -111,7 +111,8 @@ uv run --no-sync python scripts/benchmark-local.py --samples 7 --browser
   Chrome 输入区回归。真实中文输入法与讲述人联合走查待验收。
 - [ ] **采集三平台性能基线。** 用相同版本、数据和动作记录冷启动、服务复用、空闲内存、长会话切换和大目录首屏及翻页。
   记录操作系统、硬件、构建类型、样本数、中位数和 P95，依据对照结果决定优先优化的路径。
-  [现有离线基准脚本](../scripts/benchmark-local.py)
+  三平台工作流已配置统一夹具、P95 和 JSON 报告，Linux 与 macOS 结果待在 GitHub Actions 采集。
+  [离线基准脚本](../scripts/benchmark-local.py) · [工作流](../../.github/workflows/desktop-benchmark.yml)
 
 ## 本轮验证记录
 

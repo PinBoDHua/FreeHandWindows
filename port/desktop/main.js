@@ -378,6 +378,11 @@ function createWindow(url) {
           "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
           "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
           "signedIn: !location.search.includes('token=')})");
+        if (process.env.FREEHAND_DESKTOP_SMOKE_METRICS === "1") {
+          report.readyMs = process.uptime() * 1000;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          report.electronRssKiB = app.getAppMetrics().reduce((total, item) => total + item.memory.workingSetSize, 0);
+        }
         if (process.platform === "win32") {
           report.menuBarVisible = win.isMenuBarVisible();
           report.menuLabels = Menu.getApplicationMenu().items.map((item) => item.label);
@@ -485,7 +490,9 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
 if (SMOKE) {
-  app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+  const profile = process.env.FREEHAND_DESKTOP_SMOKE_PROFILE || fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
+  fs.mkdirSync(profile, { recursive: true });
+  app.setPath("userData", profile);
   process.env.FREEHAND_HOME = path.join(app.getPath("userData"), "home");
 }
 if (!app.requestSingleInstanceLock()) {

@@ -71,6 +71,25 @@ randomized `hash()`. Collection tests verify that the two suites cover every tes
 fixtures stay in the browser suite, and shards cover that suite without overlap. Run the same shard number/count to
 reproduce a CI failure; no parallel-test plugin is needed.
 
+## Desktop performance baseline
+
+Run the **Desktop performance baseline** workflow from Actions to collect the same offline workload on Linux, macOS
+and Windows. Each job uploads a JSON report with the source commit, machine, Python version, workload sizes and seven
+samples per metric. The report uses the nearest-rank P95. Treat comparisons across different runner hardware as
+separate baselines.
+
+For a local run, install desktop dependencies with `npm ci` in `desktop/`, then run this from `port/`:
+
+```sh
+uv run --no-sync python scripts/benchmark-local.py --samples 7 --browser --desktop
+```
+
+The report includes service startup and reuse, desktop readiness, idle service and Electron working sets, a 600-session
+sidebar, opening 24 recent turns from a 1,500-turn session, and the first two 120-entry pages of a 10,000-file directory.
+Desktop readiness begins when Electron starts and ends when initial page state is available. The Electron working set
+sums Electron processes after the smoke page settles. The local Python service is reported separately. Hosted Linux
+runs use Xvfb and an isolated Electron smoke profile with sandboxing disabled for runner compatibility.
+
 ## Reading a red check
 
 Browser jobs first restore Chrome's `.app` bundle on macOS and check that its renderer responds. An invalid browser

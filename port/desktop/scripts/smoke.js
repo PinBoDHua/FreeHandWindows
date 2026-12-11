@@ -8,7 +8,8 @@ const temp = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-result-"));
 const reportPath = path.join(temp, "ready.json");
 try {
   const result = spawnSync(executable ? path.resolve(executable) : require("electron"), executable ? args : ["."], {
-    env: { ...process.env, FREEHAND_DESKTOP_SMOKE: "1", FREEHAND_DESKTOP_SMOKE_REPORT: reportPath },
+    env: { ...process.env, FREEHAND_DESKTOP_SMOKE: "1", FREEHAND_DESKTOP_SMOKE_REPORT: reportPath,
+      FREEHAND_DESKTOP_SMOKE_PROFILE: path.join(temp, "profile") },
     encoding: "utf8",
     windowsHide: true,
     timeout: 120_000,
@@ -21,6 +22,5 @@ try {
   console.error(error.message);
   process.exitCode = 1;
 } finally {
-  if (fs.existsSync(reportPath)) fs.unlinkSync(reportPath);
-  fs.rmdirSync(temp);
+  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
