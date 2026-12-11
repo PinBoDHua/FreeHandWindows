@@ -8,9 +8,9 @@ WSL2。
 [`v0.1.5`](https://github.com/microsoft/FreeHand/tree/v0.1.5)（`50ffa88`），并保留 MIT 许可证。
 Windows 安装包和便携版由本移植项目从该源码构建。
 
-截至 2026-12-11，已同步到官方 `main` 的 `1abb49f`，包括聊天请求格式与会话恢复、仅收到心跳时的流式超时重试，
-以及 `freehand -p` 使用会话工作目录运行钩子和展开命令的修复。
-[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...1abb49f5f7d4bf69e62a0f84397bcd0434687c2e)
+截至 2026-12-11，已同步到官方 `main` 的 `c6cf586`，包含聊天请求和会话恢复、流式超时重试、无界面模式工作目录，
+以及取消任务时的会话锁和服务 API 密钥隔离修复。
+[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...c6cf586ae2cf9819b6ac9084a6e5b9c9339fef23)
 
 ## Windows 本地更新 · 2026-12-11
 
@@ -182,7 +182,7 @@ port/                 Freehand 源码（Windows 移植）
 ## English summary
 
 This workspace contains a native **Windows port of microsoft/FreeHand**, based on v0.1.5 and updated through upstream
-commit `1abb49f`. The CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
+commit `c6cf586`. The CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio

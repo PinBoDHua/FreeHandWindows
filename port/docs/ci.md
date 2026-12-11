@@ -58,8 +58,8 @@ uv run pytest -q tests/test_ci.py tests/test_release_workflows.py
 Set `FREEHAND_CHROME` to a `chrome.exe` outside the usual install locations (a Chrome for Testing download, for
 example). The browser tests skip when no Chrome is found, unless `--require-browser` is given.
 
-The core suite also runs natively on Windows (Git for Windows supplies `bash`; the Windows-specific tests live in
-`tests/test_windows_port.py`). CI checks the core and browser suites on Linux, macOS and Windows, and checks both installer scripts.
+The core suite also runs natively on Windows (Git for Windows supplies `bash`; the Windows tests live in
+`tests/test_windows_port.py`). CI checks the core and browser suites on Linux, macOS and Windows, and both installers.
 Run the CI workflow manually from the Actions tab to check the full matrix on an available ref. For local browser
 checks on Windows, set `FREEHAND_CHROME` if Chrome is not found automatically.
 
@@ -84,8 +84,9 @@ For a local run, install desktop dependencies with `npm ci` in `desktop/`, then 
 uv run --no-sync python scripts/benchmark-local.py --samples 7 --browser --desktop
 ```
 
-The report includes service startup and reuse, desktop readiness, idle service and Electron working sets, a 600-session
-sidebar, opening 24 recent turns from a 1,500-turn session, and the first two 120-entry pages of a 10,000-file directory.
+The report covers service startup and reuse, desktop readiness, service and Electron idle working sets, and a
+600-session sidebar. It also measures opening 24 turns from a 1,500-turn session and the first two 120-entry pages
+of a 10,000-file directory.
 Desktop readiness begins when Electron starts and ends when initial page state is available. The Electron working set
 sums Electron processes after the smoke page settles. The local Python service is reported separately. Hosted Linux
 runs use Xvfb and an isolated Electron smoke profile with sandboxing disabled for runner compatibility.
