@@ -218,6 +218,22 @@ def shot(page, name):
         page.eval("freehandLanguage('en')")
 
 
+def check_download(path, expected):
+    contents = None
+
+    def read():
+        nonlocal contents
+        try:
+            contents = path.read_bytes()
+        except (FileNotFoundError, PermissionError):
+            # On Windows Chrome may name the final file before releasing its write handle.
+            return False
+        return True
+
+    wait_until(read, what=f'{path.name} download')
+    assert contents == expected
+
+
 def test_file_matrix_previews_menus_downloads_copy_and_finder(review, launches, tmp_path):
     page, sid, folder = review
     downloads = tmp_path / 'downloads'
@@ -270,8 +286,7 @@ def test_file_matrix_previews_menus_downloads_copy_and_finder(review, launches, 
         page.wait_for('copiedPath === ' + json.dumps(str(folder / name)))
         right_click(page, selector)
         menu_item(page, 'Download')
-        wait_until(lambda: (downloads / name).exists(), what=f'{name} download')
-        assert (downloads / name).read_bytes() == (folder / name).read_bytes()
+        check_download(downloads / name, (folder / name).read_bytes())
         right_click(page, selector)
         menu_item(page, 'Show in Finder')
         wait_until(lambda: len(launches) == count + 1, what='Finder command')

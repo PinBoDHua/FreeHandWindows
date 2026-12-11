@@ -53,7 +53,10 @@ def test_desktop_cli_ca_bundle(monkeypatch, platform, present, defaults_exist, o
     monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: ssl.DefaultVerifyPaths(
         found, found and "/usr/lib/ssl/certs", "SSL_CERT_FILE", "/usr/lib/ssl/cert.pem", "SSL_CERT_DIR",
         "/usr/lib/ssl/certs"))
-    monkeypatch.setattr(os, "environ", dict(overrides))
+    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "argv", ["freehand", "models"])
 
