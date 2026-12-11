@@ -2,8 +2,10 @@
 import json
 import threading
 import time
+from pathlib import Path
 
 from freehand import session
+from freehand.runtime.agent import Agent
 
 
 def test_reading_session_metadata_while_it_is_replaced_never_raises(tmp_path):
@@ -52,3 +54,38 @@ def test_updating_session_json_keeps_a_field_written_meanwhile(tmp_path):
     data = json.loads((d / "session.json").read_text(encoding="utf-8"))
     assert data == {"title": "new", "cwd": str(tmp_path), "acp_mcp_names": ["bound"]}
 
+
+
+def test_sync_restores_one_verified_session_snapshot(tmp_path, monkeypatch):
+    reader, writer = Agent(tmp_path), Agent(tmp_path)
+    first = [writer.provider.user([{"type": "input_text", "text": "first"}])]
+    second = [writer.provider.user([{"type": "input_text", "text": "second"}])]
+    writer.items = first
+    writer.meta["turn"] = 1
+    writer.save_transcript()
+    writer.save_meta()
+    first_digest = writer.transcript_sha
+    read_bytes, reads = Path.read_bytes, 0
+
+    def publish_while_syncing(path):
+        nonlocal reads
+        raw = read_bytes(path)
+        if path == tmp_path / "transcript.json":
+            reads += 1
+            if reads == 1:
+                writer.items = second
+                writer.meta["turn"] = 2
+                writer.save_transcript()
+                writer.save_meta()
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", publish_while_syncing)
+    assert reader.sync()
+    assert reads == 1
+    assert reader.transcript_sha == first_digest
+    assert reader.meta["turn"] == 1 and reader.items == first
+
+    assert reader.sync()
+    assert reads == 2
+    assert reader.transcript_sha == writer.transcript_sha
+    assert reader.meta["turn"] == 2 and reader.items == second

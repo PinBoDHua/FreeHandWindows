@@ -334,7 +334,7 @@ def sha(data: bytes) -> str:
 
 def read_json(path: Path, default: Any) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_host.read_text_retry(path))
     except FileNotFoundError:
         return default
 
@@ -1068,11 +1068,11 @@ class Agent:
         p = self.h / "transcript.json"
         if self._transcript_version is not None and _revision(p) == self._transcript_version:
             return
-        try:
-            raw = p.read_bytes()
-        except FileNotFoundError:
+        raw = self._read_transcript()
+        if raw is None:
             return
-        if sha(raw) == self.transcript_sha:
+        digest = sha(raw)
+        if digest == self.transcript_sha:
             return
         tail = self.items[self.saved_len:]
         try:
@@ -1082,13 +1082,13 @@ class Agent:
                 raise ValueError("expected {\"items\": [ {...}, ... ]}")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
-            self.transcript_sha = sha(raw)
+            self.transcript_sha = digest
             return
         before = self.saved_len
         old = self.items[:before]
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = items + tail
-        self.transcript_sha = sha(raw)
+        self.transcript_sha = digest
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
@@ -1115,12 +1115,11 @@ class Agent:
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         if not theirs or theirs == self.transcript_sha:
             return False
-        try:
-            if sha((self.h / "transcript.json").read_bytes()) != theirs:
-                return False
-        except FileNotFoundError:
+        raw = self._read_transcript()
+        if raw is None or sha(raw) != theirs:
             return False
-        self.load_state()
+        # Another turn can publish between reads. Restore the exact metadata and bytes we checked.
+        self._restore_state(disk, raw, digest=theirs)
         self.context_est = None
         return True
 
@@ -1133,20 +1132,28 @@ class Agent:
         meta = read_json(self.state_dir / "meta.json", None)
         if not meta:
             return False
+        self._restore_state(meta, self._read_transcript())
+        return True
+
+    def _read_transcript(self) -> bytes | None:
+        try:
+            return (self.h / "transcript.json").read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def _restore_state(self, meta: dict[str, Any], raw: bytes | None, *, digest: str | None = None) -> None:
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
-        p = self.h / "transcript.json"
-        if p.exists():
-            raw = p.read_bytes()
-            try:
-                self.items = json.loads(raw.decode("utf-8"))["items"]
-                self.transcript_sha = sha(raw)
-            except Exception:  # noqa: BLE001
-                good = self.state_dir / "transcript.last_good.json"
-                self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
-                self.transcript_sha = ""
-            self.saved_len = len(self.items)
-        return True
+        if raw is None:
+            return
+        try:
+            self.items = json.loads(raw.decode("utf-8"))["items"]
+            self.transcript_sha = digest or sha(raw)
+        except Exception:  # noqa: BLE001
+            good = self.state_dir / "transcript.last_good.json"
+            self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
+            self.transcript_sha = ""
+        self.saved_len = len(self.items)
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
