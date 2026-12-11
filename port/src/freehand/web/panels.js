@@ -28,7 +28,8 @@
   const openUrl = (url) => { if (url) window.open(url, "_blank", "noopener"); };
 
   // ---- header ---------------------------------------------------------------------------------------------------
-  const workspaceButton = button("icon workspace-menu", "Workspace overview", icon("overview"));
+  const workspaceButton = button("icon workspace-menu", "Workspace overview", icon("overview"),
+    el("span", "workspace-label", "Workspace"));
   workspaceButton.setAttribute("aria-haspopup", "menu");
   workspaceButton.dataset.menu = "workspace";
   const panelToggle = button("icon panel-toggle", "", icon("panel"));

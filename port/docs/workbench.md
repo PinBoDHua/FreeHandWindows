@@ -13,7 +13,7 @@ See [web-ui.md](web-ui.md) for general interface behaviour and keyboard interact
 - **Sidebar:** starts with **New conversation**, **Search** (`Cmd/Ctrl-K`), and **Activity** (running, failed and
   unread conversations), followed by **Pinned**, **Conversations** (sessions without a project) and **Projects**.
   Archived conversations and session filters are reachable from Search.
-- **Header:** three controls—**Session menu**, **Workspace overview** and **Side panel**. Workspace overview lists
+- **Header:** three controls—**Session menu**, **Workspace** and **Side panel**. Workspace overview lists
   Files, Changes, Terminal, Open in editor (using the editor chosen in Settings), Git actions and project scripts in
   one menu. Its Changes count follows the active message's checkpoint.
 - **Side panel:** **Changes**, **Files**, **Git** and **Preview**.

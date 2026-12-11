@@ -13,6 +13,11 @@ add model tools, change messages, or introduce automatic agent workflows.
   The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
   stopping or a failed turn returns unstarted follow-ups to the input.
 - The new-conversation page uses the README's outlined handwritten tagline beneath a large Freehand logo.
+- The first connection opens a compact service form. Where available, model discovery checks the connection
+  before saving. A failed check stays beside the form for retry. After a successful connection the composer regains
+  focus with its draft. Services that require manual setup can still open Models settings.
+- The composer shows the current project and model. With a draft during an active turn, the visible controls can
+  send text to the current task, queue a separate turn or stop the task.
 
 ## Files and code
 
@@ -46,7 +51,7 @@ add model tools, change messages, or introduce automatic agent workflows.
   clicked; in its place, clicking a heading folds its list. Conversations is shown once there is one outside a
   project.
   Global Search also offers conversation filtering and archives. The version is in Settings → About.
-- The header has three icons: **Session menu**, **Workspace overview**, and **Side panel**. Overview lists Files,
+- The header has three controls headed by **Session menu**, **Workspace**, and **Side panel**. Overview lists Files,
   Changes, Terminal, Open in the editor chosen in Settings (VS Code with its own mark), Git actions and a project
   scripts submenu in one menu. The web preview is a tab of the side panel.
   Session management stays in the first menu, with history, context, copy and export under More actions.

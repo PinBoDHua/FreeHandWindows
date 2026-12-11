@@ -331,6 +331,20 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .setup .svc-mark .i { width: 20px; height: 20px; color: var(--muted); }
 @media (max-width: 560px) { .setup-tiles { grid-template-columns: minmax(0, 1fr); } }
 
+#dialog.connect-dialog { width: min(520px, calc(100vw - 24px)); max-height: calc(100dvh - 24px);
+  overflow-y: auto; padding: clamp(16px, 4vw, 28px); }
+.connect-dialog > h2 { margin: 0 0 16px; }
+.connect-dialog .connect-models .workbench { padding: 0; min-width: 0; }
+.connect-dialog .section-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.connect-dialog .section-head h3 { margin: 4px 0; }
+.connect-dialog .card { min-width: 0; flex-wrap: wrap; }
+.connect-dialog .card input { flex: 1 1 180px; width: auto; min-width: 0; }
+.connect-dialog .settings-actions, .connect-footer { display: flex; flex-wrap: wrap; gap: 8px; }
+.connect-dialog .settings-actions { margin: 8px 0; }
+.connect-footer { justify-content: flex-end; margin-top: 12px; }
+.connect-status { margin: 8px 0 0; color: var(--ink); overflow-wrap: anywhere; }
+.connect-status:empty { display: none; }
+
 /* ---- the conversation ---- */
 .you { position: relative; margin-top: 28px; margin-bottom: 30px; padding: 10px 14px; background: var(--side);
        border: 1px solid var(--hair); border-radius: 12px; font-size: 14.5px; white-space: pre-wrap;
@@ -598,6 +612,17 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 #input-wrap:has(#next-question:not([hidden])) #input::placeholder { opacity: 0; }
 #composer .bar { display: flex; align-items: flex-end; gap: 6px; margin-left: -8px; min-width: 0; }
 #composer .bar > .icon, #composer .bar > .chip { margin-bottom: 1px; }
+.compose-project { min-width: 0; flex: 0 1 28%; align-self: center; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.compose-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 5px; }
+.compose-actions .labeled { width: auto; padding: 0 9px; gap: 5px; font-size: 12px; }
+.compose-actions .labeled svg { width: 13px; height: 13px; }
+#composer.busy .bar { flex-wrap: wrap; }
+#composer.busy .compose-actions { margin-left: auto; }
+@media (max-width: 540px) {
+  #composer.busy .compose-actions { flex-basis: 100%; }
+}
+
 #composer .bar .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; display: block;
                        border-color: transparent; background: none; color: var(--muted); }
 #composer .bar .chip:hover { background: var(--hover); color: var(--ink); }
@@ -857,7 +882,7 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
   #app.drawer #menu { display: inline-flex; }
   .desktop.mac #app.drawer #head { padding-left: 84px; }
 }
-@media (max-width: 760px) {
+@media (max-width: 900px) {
   #app, #app.drawer, #app.noside, #app.noside.drawer { grid-template-columns: minmax(0, 1fr); }
   #side, #app.noside #side { display: flex; position: fixed; inset: 0 auto 0 0; width: min(300px, 86vw);
                              z-index: 15; transform: translateX(-100%); transition: transform .2s; }
@@ -867,7 +892,6 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
   #menu { display: inline-flex; }
   #head, #log, #dock { padding-left: 14px; padding-right: 14px; }
   .desktop.mac #head { padding-left: 84px; }          /* clear of the window's buttons */
-  #hint span:last-child { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
@@ -1105,7 +1129,7 @@ body.resizing { cursor: col-resize; user-select: none; }
     minmax(340px, min(var(--drawer-width), calc(100vw - 350px))); }
   #app.drawer .resize-side { display: none; }
 }
-@media (max-width: 760px) {
+@media (max-width: 900px) {
   #app, #app.drawer, #app.noside, #app.noside.drawer { grid-template-columns: minmax(0, 1fr); }
   .resize-handle { display: none; }
   #drawer, #side { position: fixed; }

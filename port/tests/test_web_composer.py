@@ -389,3 +389,21 @@ def test_withdrawal_during_navigation_restores_the_original_conversation_draft(p
         assert not controller.deferred
     finally:
         page.eval("api=originalWithdrawalApi")
+
+
+@pytest.mark.parametrize("scale", [1.25, 1.5])
+def test_scaled_composer_labels_active_actions_and_keeps_their_targets_in_view(page, scale):
+    page.call("Emulation.setDeviceMetricsOverride", {"width": 840, "height": 600,
+                                                    "deviceScaleFactor": scale, "mobile": False})
+    page.eval("applyTheme('light'); freehandLanguage('zh'); "
+              "setState({busy:true,steer:true,model:'example-model',project:'C:/示例项目'}); "
+              "setInput('示例消息'); grow(); window.intents = []; send = mode => intents.push(mode)")
+    assert page.eval("!$('model').hidden && $('model').title.startsWith('example-model')")
+    assert page.eval("$('compose-project').textContent") == "示例项目"
+    page.wait_for("$('send').getAttribute('aria-label') === '补充当前任务'")
+    assert page.eval("$('queue-next').textContent") == "排队下一条"
+    assert page.eval("!$('stop-turn').hidden && !$('stop-turn').disabled")
+    ui.click(page, "#queue-next")
+    assert page.eval("intents") == ["queue"]
+    assert page.eval("document.activeElement === input && input.value === '示例消息'")
+    assert page.eval("document.documentElement.scrollWidth === innerWidth")

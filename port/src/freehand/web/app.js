@@ -2649,15 +2649,25 @@ function drawSendButton() {
   send.disabled = (stop && stopping) || Boolean(pendingAttachments().length);
   send.classList.toggle("stopping", stop && stopping);
   send.classList.toggle("empty", !busy && !typed);
-  if (send.classList.contains("stop") !== stop || !send.firstChild) {
+  const label = stop ? (stopping ? "Stopping…" : "Stop")
+    : busy ? (view.state.steer ? "Send to task" : "Send for next step") : "Send";
+  if (send.dataset.actionLabel !== label) {
+    send.dataset.actionLabel = label;
     send.classList.toggle("stop", stop);
     send.replaceChildren(icon(stop ? "stop" : "send"));
+    if (busy) send.append(el("span", "", label));
   }
+  send.classList.toggle("labeled", busy);
+  const queue = $("queue-next"), interrupt = $("stop-turn");
+  queue.hidden = !busy || !typed;
+  queue.disabled = send.disabled || stopping;
+  interrupt.hidden = !busy || !typed;
+  interrupt.disabled = stopping;
   send.title = stop ? (stopping ? "Stopping…" : "Stop (Esc)")
     : busy ? "Steer (Enter)"
       : view.state && view.state.elsewhere ? "The model works on this session elsewhere; send once it is done"
         : "Send (Enter)";
-  send.setAttribute("aria-label", stop ? (stopping ? "Stopping…" : "Stop") : "Send");
+  send.setAttribute("aria-label", label);
 }
 function drawStopping() {
   // State refreshes must use the same label path as tool events, not overwrite a model-provided description.
@@ -2859,6 +2869,11 @@ function drawModel() {
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
   drawService(from.service || "");
   chip.hidden = !from.model;
+  const project = view.state ? view.state.project : view.cwd;
+  const place = $("compose-project");
+  place.replaceChildren(project ? el("span", "raw", baseName(project)) : el("span", "", "No project"));
+  place.title = view.state?.cwd || project || "No project";
+  place.hidden = !view.state && !view.overview?.ready;
 }
 
 function hint() {
@@ -4233,7 +4248,7 @@ async function send(mode = "steer") {
   if (!view.session && view.overview && view.overview.ready === false) {
     notice(NEEDS_MODEL);
     $("notice").firstChild.dataset.needsModel = "";  // the language of the page may change its words
-    connect("chatgpt");
+    connect();
     return;
   }
   // Development windows can load new UI files against an older service that silently ignores mode.
@@ -5969,7 +5984,31 @@ async function openSettings(tab = null, adding = null) {
 }
 
 function connect(which) {
-  openSettings("account", which === "more" || !which ? "pick" : which);
+  const adding = which === "more" || !which ? "pick" : which;
+  const workbench = window.freehandWorkbench;
+  if (view.session || view.overview?.ready || !workbench) {
+    openSettings("account", adding);
+    return;
+  }
+  workbench.resetModels(adding);
+  openDialog((box, done) => {
+    const panel = el("div", "connect-models");
+    const close = el("button", "btn", "Cancel");
+    close.type = "button";
+    close.onclick = () => done(null);
+    const footer = el("div", "connect-footer");
+    footer.append(close);
+    box.append(el("h2", "", "Connect a model"), panel, footer);
+    void workbench.render("models", panel, {
+      connected: () => {
+        if (!view.session && view.overview?.ready) log.replaceChildren(welcome(true));
+        done(true);
+        announce("Model connected.");
+        input.focus({ preventScroll: true });
+      },
+      advanced: (service) => { done(null); openSettings("account", service); },
+    });
+  }, "connect-dialog");
 }
 
 // ---- wiring -------------------------------------------------------------------------------------------------------
@@ -6109,6 +6148,8 @@ const stop = () => {
     notice(err.message);
   });
 };
+$("queue-next").addEventListener("click", () => { input.focus(); void send("queue"); });
+$("stop-turn").addEventListener("click", () => { stop(); input.focus(); });
 $("send").addEventListener("click", (event) => {
   if (!$("send").classList.contains("stop")) { setTimeout(() => input.focus()); return; }   // the form sends
   event.preventDefault();

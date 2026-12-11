@@ -1,6 +1,8 @@
 /* The header's project controls, the side panel's tabs and the terminal drawer (panels.js). */
 .head-tools > .icon { width: 30px; height: 30px; flex: none; }
 .head-tools > .icon .i { width: 20px; height: 20px; }
+.head-tools > .workspace-menu { width: auto; min-width: 30px; gap: 5px; padding: 0 7px; }
+.workspace-label { font-size: 12px; font-weight: 500; }
 .head-tools > .icon[aria-pressed="true"], .head-tools > .icon.open { color: var(--ink); background: var(--press); }
 .head-tools > .icon:disabled { opacity: .4; cursor: default; background: none; }
 .workspace-overview { width: 280px; }

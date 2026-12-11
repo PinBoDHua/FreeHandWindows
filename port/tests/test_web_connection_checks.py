@@ -164,3 +164,58 @@ def test_first_model_does_not_replace_a_custom_model_draft(client, editor):
     assert editor.eval("document.querySelector('[aria-label=\"Model ID\"]').value") == "unsaved-model"
     assert not editor.eval("document.querySelector('[aria-label=\"Model ID\"]').hidden")
     assert not session.read_settings()["connections"][cid]["config"].get("model")
+
+
+def test_welcome_connects_with_inline_retry_and_returns_to_the_unsent_draft(client, chrome_page, monkeypatch):
+    import urllib.error
+
+    from browser_ui import click, key
+    from fakes import FakeResponses, say
+    from freehand.runtime import auth
+
+    fake = FakeResponses([[say("First reply from the fixture")]])
+    try:
+        monkeypatch.setitem(session.SERVICES, "openai", {**session.SERVICES["openai"], "api_base": fake.url,
+                                                       "api_key_env": "FIRST_RUN_FIXTURE_KEY", "model": "fake"})
+
+        def discover(cfg, *, submitted_key=None):
+            assert cfg["api_base"] == fake.url
+            if submitted_key != "fixture-valid":
+                raise urllib.error.HTTPError(fake.url, 401, "Unauthorized", {}, None)
+            return ["fake"]
+
+        monkeypatch.setattr(ui, "_fetch_models", discover)
+        page = chrome_page
+        page.call("Emulation.setDeviceMetricsOverride", {"width": 840, "height": 600,
+                                                        "deviceScaleFactor": 1.5, "mobile": False})
+        page.navigate(client.base + "/?token=" + client.hub.token)
+        page.wait_for("Boolean(document.querySelector('.setup-tile[data-service=openai]'))")
+        click(page, "#input")
+        page.call("Input.insertText", {"text": "Unsent first message"})
+        for cancelled in (True, False):
+            click(page, ".setup-tile[data-service=openai]")
+            page.wait_for("Boolean(dialog.querySelector('input[type=password]'))")
+            assert page.eval("dialog.matches('.connect-dialog') && !dialog.querySelector('nav')")
+            assert page.eval("dialog.scrollWidth === dialog.clientWidth")
+            click(page, "dialog input[type=password]")
+            page.call("Input.insertText", {"text": "fixture-wrong"})
+            key(page, "Enter")
+            page.wait_for("dialog.querySelector('.connect-status').textContent.includes('401')")
+            assert not auth.Store().api_keys()
+            assert not session.read_settings().get("connections")
+            if cancelled:
+                click(page, ".connect-footer button")
+                page.wait_for("!dialog.open && input.value === 'Unsent first message'")
+                continue
+            click(page, "dialog input[type=password]")
+            key(page, "a", 2)
+            page.call("Input.insertText", {"text": "fixture-valid"})
+            click(page, ".connect-dialog .settings-actions .ink")
+            page.wait_for("!dialog.open && view.overview.ready && document.activeElement === input")
+        assert page.eval("input.value") == "Unsent first message"
+        key(page, "Enter")
+        page.wait_for("log.textContent.includes('First reply from the fixture')")
+        assert len(fake.requests) == 1
+        assert not page.exceptions
+    finally:
+        fake.close()

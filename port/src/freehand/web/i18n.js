@@ -2,6 +2,8 @@
 (() => {
   const zh = {
     "Application menu": "应用菜单",
+    "Connect a model": "连接模型", "Model connected.": "模型已连接。",
+    "Queue next": "排队下一条", "Send to task": "补充当前任务", "Send for next step": "发到当前任务的下一步",
     "The application menu language could not be changed.": "无法切换应用菜单语言。",
     "Saved connections": "已保存的连接", "Connection name": "连接名称", "Service preset": "服务预设",
     "Context window": "上下文窗口", "Output token limit": "输出 Token 上限",

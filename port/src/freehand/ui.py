@@ -3144,7 +3144,7 @@ def warm_models(cfg: dict[str, Any]) -> None:
     threading.Thread(target=fetch, name="freehand-models", daemon=True).start()
 
 
-def _fetch_models(cfg: dict[str, Any]) -> list[str]:
+def _fetch_models(cfg: dict[str, Any], *, submitted_key: str | None = None) -> list[str]:
     provider = str(cfg.get("provider") or "openai-responses")
     if provider == providers.COPILOT:
         from freehand.runtime import copilot
@@ -3165,7 +3165,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         token = auth.Store().access_token()
         models = session.refresh_models(token, cfg["api_base"], timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
-    key = None if cfg.get("auth") == "none" else providers.api_key(str(cfg.get("api_key_env") or ""))
+    key = None if cfg.get("auth") == "none" else submitted_key or providers.api_key(str(cfg.get("api_key_env") or ""))
     if provider == "anthropic":
         if not key:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "

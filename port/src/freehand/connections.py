@@ -225,6 +225,12 @@ def saved_models(cfg: dict) -> list[str] | None:
     return list(models)
 
 
+def submitted_key(request: dict) -> str | None:
+    key = request.get("key")
+    require(key is None or isinstance(key, str) and 0 < len(key.strip()) <= 20000, "Invalid API key.")
+    return key.strip() if key else None
+
+
 def mutate(request: dict) -> dict:
     operation = request.get("operation", "save")
     require(operation in ("save", "activate", "delete", "models"), "Unknown connection operation.")
@@ -237,8 +243,7 @@ def mutate(request: dict) -> dict:
     if operation == "save":
         name = request.get("name")
         require(isinstance(name, str) and 0 < len(name.strip()) <= 80, "Name the connection (1–80 characters).")
-        key = request.get("key")
-        require(key is None or isinstance(key, str) and 0 < len(key.strip()) <= 20000, "Invalid API key.")
+        key = submitted_key(request)
         require(not (key or request.get("remove_key")) or config["provider"] != providers.COPILOT,
                 "Use GitHub Copilot sign-in instead of saving an API key.")
         require(not (key and request.get("remove_key")), "Choose either replacing or removing the key.")
@@ -270,7 +275,7 @@ def mutate(request: dict) -> dict:
                 env = env or providers.key_env(config, providers.get(config["provider"]))
                 # never under the provider's own name for another address: that would replace the provider's key
                 require(env, "Name the environment variable that holds the key for this address.")
-                auth.Store().set_api_key(env, key.strip() if key else None)
+                auth.Store().set_api_key(env, key)
             if cid == data["active_connection"]:
                 for setting in session.CONNECTION_SETTINGS:
                     data.pop(setting, None)
@@ -321,7 +326,12 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
     require(isinstance(cid, str) and cid in data["connections"], "Connection not found.", 404)
-    config = data["connections"][cid]["config"]
+    cfg = _model_config(data["connections"][cid]["config"], cwd)
+    cfg["connection_id"] = cid
+    return cfg
+
+
+def _model_config(config: dict, cwd: Path) -> dict:
     cfg = session.new_config(cwd, interactive=True, overrides={"provider": config.get("provider")
                                                               or providers.RESPONSES})
     # Do not let the active connection's gateway or model overrides leak into the selected connection.
@@ -336,15 +346,24 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     gw = config.get("gateway")
     if gw:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
-    cfg["connection_id"] = cid
     return cfg
 
 
 def models(request: dict, cwd: Path) -> dict:
     from freehand import ui
-    cfg = picker_config(request.get("id"), cwd)
+    preview = "config" in request
+    if preview:
+        config = validate(request["config"])
+        key = submitted_key(request)
+        require(not key or config.get("auth") == "api_key" and not config.get("gateway"),
+                "A submitted key needs a direct API-key connection.")
+        cfg = _model_config(config, cwd)
+    else:
+        key = None
+        cfg = picker_config(request.get("id"), cwd)
     try:
-        names = ui.list_models(cfg)
+        # Check first-use input without writing a connection or caching a list for unverified credentials.
+        names = ui._fetch_models(cfg, submitted_key=key) if preview else ui.list_models(cfg)
         cache = session.models_cache().get("models") or {}
         return {"models": names, "current": cfg.get("model"),
                 "metadata": {name: session.model_metadata(name, cache=cache) for name in names}}

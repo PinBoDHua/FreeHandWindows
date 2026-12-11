@@ -107,10 +107,10 @@
     const query = new URLSearchParams({ ...(sid ? { session: sid } : {}), ...data });
     return api(`/api/workbench/${name}?${query}`, undefined, signal);
   };
-  const post = async (name, data = {}, sid = view.session) => {
+  const post = async (name, data = {}, sid = view.session, check = true) => {
     const result = await api(`/api/workbench/${name}`, { session: sid, ...data });
     // Saving stays independent of the network, whichever editor submitted the connection.
-    if (name === "connection" && result.check_required) checkConnection(result.id, sid, true);
+    if (check && name === "connection" && result.check_required) checkConnection(result.id, sid, true);
     if (name === "connection" && data.operation === "delete") connectionChecks.delete(data.id);
     return result;
   };
@@ -133,24 +133,27 @@
     };
     return tr(error.message, messages[error.code]);
   };
+  async function connectionModels(data, sid) {
+    let timer;
+    try {
+      return await Promise.race([post("connection-models", data, sid), new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error("Connection check timed out. Try again later."),
+          { code: "discovery_timeout" })), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
   const checkConnection = (id, sid, force = false) => {
     const previous = connectionChecks.get(id);
     if (previous && !force) return previous.promise;
     const check = { pending: true, models: null, error: null };
     connectionChecks.set(id, check);
     check.promise = (async () => {
-      let timer;
       try {
-        // Bound what the person waits for even during DNS resolution or a sign-in refresh.
-        const got = await Promise.race([post("connection-models", { id }, sid), new Promise((resolve, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error("Connection check timed out. Try again later."),
-            { code: "discovery_timeout" })), 5000);
-        })]);
+        const got = await connectionModels({ id }, sid);
         check.models = got.models;
         check.metadata = got.metadata;
       } catch (error) { check.error = error; }
       finally {
-        clearTimeout(timer);
         check.pending = false;
         // A newer save owns the status; late results from an older address or key must not repaint it.
         if (connectionChecks.get(id) === check) updateConnectionChecks();
@@ -1429,6 +1432,10 @@
         if (active(body)) draw();
       };
       const draw = () => {
+        if (options.connected) {
+          body.replaceChildren(...adding());
+          return;
+        }
         const current = data.items.find((p) => p.id === data.active);
         if (modelsView.open === undefined) {
           const first = current?.credential?.ready ? null : (current || null);
@@ -1794,7 +1801,7 @@
       // adding a connection: the service first, then how to reach it
       const adding = () => {
         const nodes = [];
-        const cancel = data.items.length ? button(tr("Cancel", "取消"), () => { modelsView.adding = null; draw(); },
+        const cancel = !options.connected && data.items.length ? button(tr("Cancel", "取消"), () => { modelsView.adding = null; draw(); },
           "quiet-btn") : null;
         if (modelsView.adding === "pick") {
           nodes.push(heading(tr("Add a connection", "添加连接"), ...(cancel ? [cancel] : [])),
@@ -1886,16 +1893,29 @@
         // Vertex AI: no key; requests are signed with the Google Cloud sign-in Google's own tools keep
         if (config.auth === "google") rows.push(card(tr("Google Cloud sign-in", "Google Cloud 登录"),
           preset.signin || tr("Found on this computer; requests are signed with it.", "已在本机找到，请求将用它签名。")));
+        const pickModel = ["ollama", "lmstudio", "custom"].includes(preset.id);
+        const model = options.connected && pickModel ? textBox("", "text", "Model ID") : null;
+        if (model) {
+          model.setAttribute("aria-label", tr("Model ID", "模型 ID"));
+          rows.push(card(tr("Model ID", "模型 ID"), tr("Choose from the service or enter a model ID.",
+            "从服务列表选择，或输入模型 ID。"), model));
+        }
         let asDefault = true;
-        rows.push(card(tr("Use for new conversations", "用于新会话"), "", toggle(true, (on) => { asDefault = on; },
-          tr("Use for new conversations", "用于新会话"))));
+        if (!options.connected) rows.push(card(tr("Use for new conversations", "用于新会话"), "",
+          toggle(true, (on) => { asDefault = on; }, tr("Use for new conversations", "用于新会话"))));
         nodes.push(...rows);
         const unique = (n) => {
           const taken = new Set(data.items.map((p) => p.name));
           if (!taken.has(n)) return n;
           for (let i = 2; ; i++) if (!taken.has(`${n} ${i}`)) return `${n} ${i}`;
         };
+        const status = el("p", "connect-status");
+        status.setAttribute("role", "status");
+        const advanced = button(tr("Open model settings", "打开模型设置"), () => options.advanced(preset.id));
+        advanced.hidden = true;
+        let primary;
         const create = async () => {
+          const secret = key.value.trim() || null;
           for (const [k, node] of Object.entries(fieldsOf)) config[k] = node.value.trim() || config[k] || null;
           if (places.length) {
             let address = preset.address;
@@ -1913,39 +1933,94 @@
           }
           if (preset.id === "custom" && !config.api_base) throw new Error(tr("Enter the service's address.",
             "请填写服务地址。"));
-          if (preset.id === "custom") config.auth = key.value.trim() ? "api_key" : "none";
+          if (preset.id === "custom") config.auth = secret ? "api_key" : "none";
           // a connection to this service that never worked (a new install's own) is finished, not doubled
           const unfinished = preset.id !== "custom" && data.items.find((p) => serviceOf(p)?.id === preset.id
             && !p.credential?.ready);
           // a local server or a custom endpoint has no model anyone could name in advance: it is saved first, and
           // made the default once a model is chosen from what it lists
-          const later = asDefault && !config.model && ["ollama", "lmstudio", "custom"].includes(preset.id);
+          if (options.connected) {
+            status.textContent = tr("Checking connection…", "正在检查连接…");
+            const preview = await connectionModels({ config, key: secret }, sid);
+            if (!active(body) || !status.isConnected) return;
+            if (model) {
+              const list = el("datalist");
+              list.id = "setup-model-list";
+              for (const id of preview.models || []) {
+                const item = el("option"); item.value = id; list.append(item);
+              }
+              document.getElementById(list.id)?.remove();
+              model.after(list);
+              model.setAttribute("list", list.id);
+              config.model = model.value.trim();
+              if (!config.model) {
+                status.textContent = tr("Connection checked. Choose a model to continue.", "连接检查通过，请选择模型。");
+                return;
+              }
+            }
+          }
+          const later = asDefault && !config.model && pickModel;
           const result = await post("connection", unfinished
             ? { id: unfinished.id, name: unfinished.name, config: { ...unfinished.config, ...config },
-              key: key.value.trim() || null, default: asDefault && !later }
-            : { name: unique(named.value.trim() || name || "Custom"), config, key: key.value.trim() || null,
-              default: asDefault && !later });
+              key: secret, default: asDefault && !later }
+            : { name: unique(named.value.trim() || name || "Custom"), config, key: secret,
+              default: asDefault && !later }, sid, !options.connected);
           if (later) modelsView.pendingDefault = result?.id;
           await loadOverview();
           if (!view.session) { view.models = null; drawModel(); }
+          if (options.connected) {
+            if (active(body) && status.isConnected) options.connected();
+            return;
+          }
           data = await request("connections");
           modelsView.adding = null;
           modelsView.open = result?.id || null;
           if (active(body)) draw();
           toast(tr("Connection added", "连接已添加"));
         };
+        const choose = (label, run, note = "") => {
+          if (!options.connected) return actions(note, button(label, run, "ink"));
+          primary = button(label, async () => {
+            primary.disabled = true;
+            advanced.hidden = true;
+            status.textContent = "";
+            const controls = [...body.querySelectorAll("input, select")].filter((node) => !node.disabled);
+            controls.forEach((node) => { node.disabled = true; });
+            try { await run(); }
+            catch (error) {
+              if (active(body) && status.isConnected) {
+                status.textContent = discoveryMessage(error);
+                primary.textContent = tr("Try again", "重试");
+                advanced.hidden = !["discovery_unsupported", "discovery_unknown", "discovery_credentials"]
+                  .includes(error.code);
+              }
+            } finally {
+              controls.forEach((node) => { node.disabled = false; });
+              primary.disabled = false;
+              if (model && status.isConnected && model.list && !model.value) model.focus();
+            }
+          }, "ink");
+          return actions(note, advanced, primary);
+        };
+        const label = options.connected ? tr("Connect", "连接") : tr("Add connection", "添加连接");
+        if (options.connected) {
+          nodes.push(status);
+          key.addEventListener("keydown", (event) => {
+            if (event.key === "Enter" && !composing(event) && !primary.disabled) primary.click();
+          });
+        }
         if (preset.id === "copilot") {
           const ready = data.items.some((p) => p.config.provider === "copilot" && p.credential?.ready);
-          nodes.push(actions(tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
-            "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
-          button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
-            () => ready ? create() : signIn(create, "copilot"), "ink")));
+          nodes.push(choose(ready ? label : tr("Sign in with GitHub", "使用 GitHub 登录"),
+            () => ready ? create() : signIn(create, "copilot"),
+            tr("Authorize with a GitHub device code. Requires freehand-ai[copilot].",
+              "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。")));
         } else if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
-          nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
-            button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
-              () => ready ? create() : signIn(create), "ink")));
-        } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
+          nodes.push(choose(ready ? label : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
+            () => ready ? create() : signIn(create),
+            tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。")));
+        } else nodes.push(choose(label, create));
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
