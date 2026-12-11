@@ -52,12 +52,14 @@ def existing(raw: str, cwd: Path) -> Path | None:
         raw = raw[1].upper() + ":" + raw[2:]
     path = Path(raw).expanduser()
     path = path if path.is_absolute() else cwd / path
-    if path.is_file():
-        return path
-    for a, b in ((" ", "\u202f"), ("\u202f", " ")):
-        other = Path(re.sub(a + r"(?=[AP]M\.\w+$)", b, str(path)))
-        if other != path and other.is_file():
-            return other
+    # On Windows an offline network share can raise even during an existence check.
+    with contextlib.suppress(OSError):
+        if path.is_file():
+            return path
+        for a, b in ((" ", "\u202f"), ("\u202f", " ")):
+            other = Path(re.sub(a + r"(?=[AP]M\.\w+$)", b, str(path)))
+            if other != path and other.is_file():
+                return other
     return None
 
 

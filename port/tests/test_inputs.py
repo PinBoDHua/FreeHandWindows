@@ -90,6 +90,15 @@ def wsl_image(tmp_path, monkeypatch):
         calls.append(args[3])
         return subprocess.CompletedProcess(args, 0, str(path) + "\n", "")
 
+    is_file = Path.is_file
+    unc_prefixes = ("\\server\\", "\\wsl$\\", "\\wsl.localhost\\")
+
+    def check_file(candidate):
+        if candidate.drive.startswith(unc_prefixes) or candidate.name.startswith(unc_prefixes):
+            raise OSError("network share unavailable")
+        return is_file(candidate)
+
+    monkeypatch.setattr(Path, "is_file", check_file)
     monkeypatch.setattr(inputs.sys, "platform", "linux")
     monkeypatch.setattr(inputs.subprocess, "run", convert)
     return path, calls
