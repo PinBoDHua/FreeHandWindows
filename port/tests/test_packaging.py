@@ -54,9 +54,10 @@ def test_desktop_cli_ca_bundle(monkeypatch, platform, present, defaults_exist, o
         found, found and "/usr/lib/ssl/certs", "SSL_CERT_FILE", "/usr/lib/ssl/cert.pem", "SSL_CERT_DIR",
         "/usr/lib/ssl/certs"))
     for key in ("SSL_CERT_FILE", "SSL_CERT_DIR"):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in overrides.items():
-        monkeypatch.setenv(key, value)
+        # The entry point can set a previously absent variable, so record it before removing it.
+        monkeypatch.setenv(key, overrides.get(key, ""))
+        if key not in overrides:
+            monkeypatch.delenv(key)
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.setattr(sys, "argv", ["freehand", "models"])
 
