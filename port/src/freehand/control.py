@@ -234,6 +234,7 @@ class Controller:
         self.seq = self._replay_floor = next(self._sequence)
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
         self.titling = False
+        self.title_worker: threading.Thread | None = None   # running only; titling also latches the one try
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
         # Another Freehand process (the terminal, a second server) may run a turn of this session: it holds the
@@ -254,7 +255,8 @@ class Controller:
 
     def evictable(self) -> bool:
         """An idle controller can be reopened from disk once its in-memory work is settled."""
-        return not (self.busy or self.listeners or self.shell_proc is not None or self.titling or self.queued
+        return not (self.busy or self.listeners or self.shell_proc is not None or self.queued
+                    or (self.title_worker is not None and self.title_worker.is_alive())
                     or self.pending or self.agent.notes or self.snaps.overwritten
                     or self.suggestions.saved.get("status") == "pending"
                     or (self.worker is not None and self.worker.is_alive())
@@ -746,7 +748,8 @@ class Controller:
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():
             self.titling = True                           # one try per session opened: a failed one is not repeated
-            threading.Thread(target=self.name, name="freehand-title", daemon=True).start()
+            self.title_worker = threading.Thread(target=self.name, name="freehand-title", daemon=True)
+            self.title_worker.start()
         return status in ("replied", "done")
 
     def report_changes(self, commit: str | None) -> None:

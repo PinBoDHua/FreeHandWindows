@@ -741,7 +741,7 @@ def test_large_export_spools_to_disk_and_preserves_unicode_records(project, monk
 
     monkeypatch.setattr(server.tempfile, "SpooledTemporaryFile", ObservedSpool)
     headers, payload = project.raw(f"/api/sessions/{sid}/export?format={format}")
-    assert rolled and rolled[0].closed
+    wait_until(lambda: rolled and rolled[0].closed, what="the export spool to close")
     assert len(payload) > 1_000_000 and int(headers["Content-Length"]) == len(payload)
     assert f"filename*=UTF-8''{urllib.parse.quote('freehand-会话-复盘.' + format)}" in headers["Content-Disposition"]
     document = payload.decode("utf-8")
@@ -1643,3 +1643,19 @@ def test_session_cache_releases_idle_controllers_and_reloads_evicted_event_histo
         response.readline()  # event ID
         greeting = json.loads(response.readline().removeprefix(b"data: "))
     assert greeting["type"] == "hello" and greeting["resumed"] is False and greeting["seq"] > cached.seq
+
+
+def test_controller_can_be_evicted_after_its_one_title_attempt(client, tmp_path):
+    controller = client.hub.controller(session.create(tmp_path, interactive=True).name)
+    assert controller.evictable()
+    controller.titling = True                 # the one try was made; that latch is not work in progress
+    assert controller.evictable()
+    release = threading.Event()
+    controller.title_worker = threading.Thread(target=release.wait, args=(10,), daemon=True)
+    controller.title_worker.start()
+    try:
+        assert not controller.evictable()
+    finally:
+        release.set()
+        controller.title_worker.join(10)
+    assert controller.evictable()
