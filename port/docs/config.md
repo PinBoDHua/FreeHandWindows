@@ -346,6 +346,9 @@ provider's default address. For a gateway, proxy, local server or any `openai-ch
 in `api_key_env` if the service needs one. For example, use `"api_key_env": "OPENAI_API_KEY"` to send the
 OpenAI key through your own proxy.
 
+Model requests, authenticated model discovery and OAuth form submissions follow redirects within the same HTTP
+origin. Configure the final address if your service redirects to another scheme, host or port.
+
 ### Commands, trust and hooks
 
 Commands run with your account's permissions by default. The [security model](security.md) describes the boundary

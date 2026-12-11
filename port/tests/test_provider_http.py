@@ -148,6 +148,13 @@ def gateway():
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
             agent = self.headers.get("User-Agent", "")
             seen.append((self.command, self.path, agent))
+            if self.path == "/same-origin":
+                send_json(self, 302, {}, {"Location": "/v1/models"})
+                return
+            if self.path == "/other-origin":
+                target = f"http://localhost:{self.server.server_address[1]}/v1/models"
+                send_json(self, 302, {}, {"Location": target})
+                return
             refused = agent.startswith("Python-urllib/")
             body = b"error code: 1010" if refused else b'{"data": [{"id": "m1"}]}'
             self.send_response(403 if refused else 200)
@@ -193,3 +200,36 @@ def test_reasoning_check_sends_the_user_agent(tmp_path):
         srv.close()
     agents = [{k.lower(): v for k, v in h.items()}.get("user-agent") for h in srv.headers]
     assert agents == [f"freehand/{__version__}"] * 2
+
+
+def test_authenticated_model_discovery_follows_a_same_origin_redirect(gateway):
+    url, seen = gateway
+    assert auth.get_json(f"{url}/same-origin", "fixture") == {"data": [{"id": "m1"}]}
+    assert [path for _, path, _ in seen] == ["/same-origin", "/v1/models"]
+
+
+def test_authenticated_discovery_and_oauth_keep_requests_on_the_configured_origin(gateway):
+    url, seen = gateway
+    with pytest.raises(auth.RedirectBlocked, match="Use its final address"):
+        auth.get_json(f"{url}/other-origin", "fixture")
+    with pytest.raises(auth.RedirectBlocked, match="Use its final address"):
+        auth.post_form(f"{url}/other-origin", {"grant_type": "test"})
+    assert [(method, path) for method, path, _ in seen] == [("GET", "/other-origin"), ("POST", "/other-origin")]
+
+
+@pytest.mark.parametrize("name, status", [(providers.RESPONSES, 302), (providers.ANTHROPIC, 307)])
+def test_model_requests_require_the_final_api_origin(tmp_path, monkeypatch, name, status):
+    def respond(handler, index, body):
+        url = f"http://localhost:{handler.server.server_address[1]}/other"
+        send_json(handler, status, {}, {"Location": url})
+
+    srv = _Server(respond)
+    monkeypatch.setenv("FIXTURE_API_KEY", "fixture")
+    try:
+        directory = make_session(tmp_path, srv.url, provider=name, api_key_env="FIXTURE_API_KEY")
+        agent = runtime.Agent(directory)
+        assert agent.run() == 1
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1
+    assert "Use its final address" in meta(directory)["finish_summary"]

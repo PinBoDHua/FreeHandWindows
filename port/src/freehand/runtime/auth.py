@@ -110,11 +110,47 @@ def error_code(body: str) -> str | None:
     return err if isinstance(err, str) else data.get("code")
 
 
+def _http_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        addr = urllib.parse.urlsplit(url)
+        port = addr.port
+    except ValueError:
+        return None
+    if addr.scheme not in ("http", "https") or not addr.hostname:
+        return None
+    return addr.scheme, addr.hostname, port if port is not None else (443 if addr.scheme == "https" else 80)
+
+
+def same_http_origin(source: str, target: str) -> bool:
+    origin = _http_origin(source)
+    return origin is not None and origin == _http_origin(target)
+
+
+class RedirectBlocked(urllib.error.HTTPError):
+    def __init__(self, url: str, code: int = 400) -> None:
+        super().__init__(url, code, "The API redirected to another origin. Use its final address.", None, None)
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep credentials and request bodies on the origin the caller selected."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str,
+                         headers: Any, newurl: str) -> urllib.request.Request | None:
+        if not same_http_origin(req.full_url, newurl):
+            fp.close()
+            raise RedirectBlocked(req.full_url, code)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_same_origin(req: urllib.request.Request, *, timeout: float) -> Any:
+    return urllib.request.build_opener(SameOriginRedirectHandler()).open(req, timeout=timeout)
+
+
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST", headers={
         "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
         "User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_same_origin(req, timeout=timeout) as resp:
         raw = resp.read()
     return json.loads(raw) if raw.strip() else {}
 
@@ -123,7 +159,8 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+    open_request = open_same_origin if token else urllib.request.urlopen
+    with open_request(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
         return json.loads(resp.read())
 
 

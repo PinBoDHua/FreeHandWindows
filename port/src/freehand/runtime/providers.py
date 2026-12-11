@@ -809,7 +809,7 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
+    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), _auth.SameOriginRedirectHandler())
 
 
 class _TrackedNetStream:
@@ -922,8 +922,11 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     return json.loads(resp.read().decode("utf-8"))
                 finally:
                     agent._resp = None
+    except _auth.RedirectBlocked as exc:
+        raise HTTPStatusError(exc.code, str(exc.reason)) from None
     except urllib.error.HTTPError as exc:
-        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+        with exc:
+            raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -1432,14 +1435,22 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     (https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>); the SDK's Vertex client puts
     the model in the path and the API version in the body."""
     import anthropic
-    kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
-    if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
-        kwargs["http_client"] = anthropic.DefaultHttpxClient(
-            mounts={"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None})
     vertex = VERTEX.fullmatch(base_url) if google else None
     if google and not vertex:
         raise ValueError(f"{base_url} is not a Vertex AI address like "
                          "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global")
+
+    def check_origin(request: Any) -> None:
+        # The SDK runs this hook for each redirect, before sending that request's headers or body.
+        if not _auth.same_http_origin(base_url, str(request.url)):
+            error = _auth.RedirectBlocked(base_url)
+            raise anthropic.APIConnectionError(request=request, message=str(error.reason)) from error
+
+    client_options: dict[str, Any] = {"event_hooks": {"request": [check_origin]}}
+    if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
+        client_options["mounts"] = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+    kwargs = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout,
+              "http_client": anthropic.DefaultHttpxClient(**client_options)}
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
@@ -1791,6 +1802,8 @@ class Anthropic:
             raise TimeoutError("the Anthropic API timed out") from None
         except anthropic.APIConnectionError as exc:
             agent._check_cancel()
+            if isinstance(exc.__cause__, _auth.RedirectBlocked):
+                raise HTTPStatusError(exc.__cause__.code, str(exc.__cause__.reason)) from None
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
         except Exception:
