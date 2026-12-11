@@ -15,7 +15,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('freehand-acceptance-' + [guid]::N
 $target = Join-Path $root 'installed'
 $uninstaller = Join-Path $target 'Uninstall Freehand.exe'
 $previousHome = $env:FREEHAND_HOME
-$cliRelative = 'resourcesreehandreehand.exe'
+$cliRelative = 'resources/freehand/freehand.exe'
 
 function Invoke-Package([string]$Path, [string]$Arguments) {
     $process = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
