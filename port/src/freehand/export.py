@@ -94,17 +94,29 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
-    changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]]:
+    """Read the visible events. A rewind (Esc Esc) takes back everything from the message it went back before.
+
+    With pictures, each attachment keeps its original position in the image folder across rewinds.
+    """
     out: list[dict[str, Any]] = []
+    picture_count = 0
     for e in _timeline(d):
         if e["kind"] != "rewind":
+            if with_pictures and e["kind"] == "user" and e["images"] > 0:
+                e["picture_start"] = picture_count
+                picture_count += e["images"]
             out.append(e)
             continue
         starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
         n = int(e.get("users") or 0)
         del out[starts[n] if n < len(starts) else len(out):]
+    if picture_count:
+        stored = stored_images(d)
+        for e in out:
+            start = e.pop("picture_start", None)
+            if start is not None:
+                e["pictures"] = stored[start:start + e["images"]]
     yield from out
 
 
@@ -301,18 +313,17 @@ def _diff(patch: str) -> str:
 def _html_entries(d: Path, cwd: Path) -> Iterator[str]:
     from markdown_it import MarkdownIt
     render = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable(["table", "strikethrough"]).render
-    images = iter(stored_images(d))
 
     def rel(path: str) -> str:
         p = Path(path)
         return str(p.relative_to(cwd)) if p.is_absolute() and p.is_relative_to(cwd) else path
 
-    for e in timeline(d):
+    for e in timeline(d, with_pictures=True):
         k = e["kind"]
         if k == "user":
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
             yield f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}</div>'
-            for _, picture in zip(range(e["images"]), images):
+            for picture in e.get("pictures", ()):
                 yield _img(picture, stored=True)
             yield "</div>\n"
         elif k == "shared":

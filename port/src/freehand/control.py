@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -89,24 +90,19 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path, *, start: int = 0, entries: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def history(d: Path) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
+    return _history_events(export.timeline(d, with_pictures=True))
+
+
+def _history_events(entries: Iterable[dict[str, Any]], *, asked: int = 0) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    entries = list(export.timeline(d)) if entries is None else entries
-    asked = sum(e["kind"] == "user" and not e.get("queued") for e in entries[:start])
-    # the images sent with each message, stored in order: matched to the messages by when they were sent (a rewound
-    # message keeps its images in the folder, so counting the messages shown would go wrong after a rewind)
-    stored = iter(export.stored_images(d))
-    pictures: dict[Any, list[str]] = {}
-    for ev in export.journal(d):
-        if ev.get("kind") == "user" and int(ev.get("images") or 0):
-            pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
-    for e in entries[start:]:
+    for e in entries:
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
-                     "at": e.get("ts"), "pictures": pictures.get(e.get("ts"), [])}
+                     "at": e.get("ts"), "pictures": [p.name for p in e.get("pictures", ())]}
             if not e.get("queued"):
                 entry["n"] = asked               # which of the person's messages this is: what a rewind names
                 asked += 1
@@ -152,11 +148,12 @@ def history(d: Path, *, start: int = 0, entries: list[dict[str, Any]] | None = N
 
 
 def recent_history(d: Path, turns: int) -> dict[str, Any]:
-    entries = list(export.timeline(d))
+    entries = list(export.timeline(d, with_pictures=True))
     # Keep the immediately preceding model events with their own user message.
     starts = [i for i, e in enumerate(entries) if e["kind"] == "user" and not e.get("queued")]
-    start = starts[-turns] if len(starts) > turns else 0
-    return {"history": history(d, start=start, entries=entries), "older_history": start > 0}
+    skipped = max(0, len(starts) - turns)
+    page = entries[starts[skipped]:] if skipped else entries
+    return {"history": _history_events(page, asked=skipped), "older_history": bool(skipped)}
 
 
 def item_summary(item: Any) -> dict[str, Any]:

@@ -671,6 +671,50 @@ def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(pro
     assert (session.sessions_dir().parent / "trash" / sid / "transcript.json").is_file()   # moved, not erased
 
 
+def test_recent_history_and_html_export_keep_the_right_images_after_rewind(project):
+    from freehand import export
+
+    session.set_trust(project.hub.cwd, True)
+    status, created = project.request("/api/sessions", {})
+    assert status == 200, created
+    sid = created["id"]
+    controller = project.hub.controller(sid)
+    png = bytes.fromhex("89504e470d0a1a0a")
+    images = [export.store_image(controller.dir, png + bytes([i])).name for i in range(5)]
+    events = [
+        {"kind": "user", "text": "kept first message", "images": 1, "ts": 1},
+        {"kind": "assistant", "text": "first answer"},
+        {"kind": "user", "text": "withdrawn message", "images": 1, "ts": 2},
+        {"kind": "user", "text": "withdrawn follow-up", "images": 1, "ts": 3, "queued": True},
+        {"kind": "rewind", "users": 1},
+        {"kind": "user", "text": "replacement message", "images": 1, "ts": 1},
+        {"kind": "user", "text": "kept follow-up", "images": 1, "queued": True},
+        {"kind": "assistant", "text": "replacement answer"},
+    ]
+    journal = controller.dir / "log" / "journal.jsonl"
+    journal.parent.mkdir(exist_ok=True)
+    journal.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+    route = f"/api/sessions/{sid}"
+
+    status, full = project.request(route)
+    assert status == 200
+    users = [e for e in full["history"] if e["type"] == "user"]
+    assert [(e["text"], e["pictures"], e.get("n")) for e in users] == [
+        ("kept first message", [images[0]], 0),
+        ("replacement message", [images[3]], 1),
+        ("kept follow-up", [images[4]], None),
+    ]
+    status, page = project.request(route + "?history_turns=1")
+    assert status == 200 and page["older_history"]
+    assert page["history"] == full["history"][2:]
+    status, page = project.request(route + "?history_turns=2")
+    assert status == 200 and not page["older_history"] and page["history"] == full["history"]
+
+    _, html = project.raw(route + "/export")
+    assert re.findall(r'alt="([0-9]+\.png)"', html.decode("utf-8")) == [images[i] for i in (0, 3, 4)]
+    assert b"withdrawn" not in html
+
+
 @pytest.mark.parametrize("format", ["html", "md"])
 def test_large_export_spools_to_disk_and_preserves_unicode_records(project, monkeypatch, format):
     session.set_trust(project.hub.cwd, True)
