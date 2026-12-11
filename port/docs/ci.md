@@ -16,7 +16,7 @@ quick checks ──┴─► core + browser + runtime/install/dependencies ─�
 | --- | --- |
 | Quick checks | Python/JS/workflow syntax, CI contracts, documentation assets, wheel and sdist builds; runs once |
 | Core | Non-browser tests (backend + Node contracts): Linux/macOS/Windows × Python 3.10/3.14, 3 parallel shards per runner |
-| Browser | Chrome-required journeys and UI interactions: Linux/macOS × three shards and Windows × one shard, on Python 3.10 |
+| Browser | Chrome-required journeys and UI interactions on Linux/macOS/Windows, three shards per OS on Python 3.10 |
 | Runtime / install / dependencies | Python 3.9 imports, installer smoke test (`install.sh` and `install.ps1`), desktop dependency audit/contracts |
 | CI result | Always runs; verifies that every applicable job succeeded and writes a readable summary |
 
@@ -59,8 +59,9 @@ Set `FREEHAND_CHROME` to a `chrome.exe` outside the usual install locations (a C
 example). The browser tests skip when no Chrome is found, unless `--require-browser` is given.
 
 The core suite also runs natively on Windows (Git for Windows supplies `bash`; the Windows-specific tests live in
-`tests/test_windows_port.py`). CI checks Linux, macOS and Windows for the core suite and both installers; the browser
-suite is checked on Linux and macOS in CI and can be run locally on Windows with `FREEHAND_CHROME` set.
+`tests/test_windows_port.py`). CI checks the core and browser suites on Linux, macOS and Windows, and checks both installer scripts.
+Run the CI workflow manually from the Actions tab to check the full matrix on an available ref. For local browser
+checks on Windows, set `FREEHAND_CHROME` if Chrome is not found automatically.
 
 All test functions and fixtures constructing a `CDPPage` request the shared `chrome_binary` fixture. Tests depending
 on it are classified as browser tests automatically, including imported, renamed and nested page fixtures. A regression

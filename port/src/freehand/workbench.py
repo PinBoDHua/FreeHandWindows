@@ -17,7 +17,7 @@ import time
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from operator import itemgetter
 from pathlib import Path
-from stat import FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT, S_ISDIR, S_ISLNK, S_ISREG
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -206,6 +206,8 @@ def copy_artifact(source: Path, target: Path, replace: bool) -> int:
             raise OSError("The source folder changed during the copy.")
         ignored = {name for name in names if os.path.normcase(name) == ".git"}
         if os.name == "nt":
+            from stat import IO_REPARSE_TAG_MOUNT_POINT
+
             # copytree follows Windows junctions even when symlinks=True.
             included = set(names) - ignored
             with os.scandir(folder) as entries:

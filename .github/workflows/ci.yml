@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -107,12 +108,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         shard: [1, 2, 3]
-        exclude:
-          # One Windows shard covers the browser paths; the other shards stay on Linux and macOS.
-          - os: windows-latest
-            shard: 2
-          - os: windows-latest
-            shard: 3
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

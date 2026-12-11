@@ -151,10 +151,12 @@ python -m venv .venv
 
 CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的 Core 矩阵包含 `windows-latest`
 （Python 3.10/3.14，各 3 片并行），安装脚本作业也会在 Windows 上跑一遍 `install.ps1` 并验证装好的
-`freehand.exe --version`；浏览器套件在 CI 中由 Linux/macOS 各 3 片加 Windows 1 片（用 runner 预装的 Chrome）覆盖，
+`freehand.exe --version`；浏览器套件在 CI 中由 Linux、macOS 和 Windows 各 3 片覆盖（Windows 使用 runner 预装的 Chrome），
 本地 Windows 也可用 `FREEHAND_CHROME` 指定 Chrome。
 
 ## 已知限制
+
+功能、安全、性能和界面的后续事项记录在[Windows 对齐评估与跟进清单](port/docs/windows-parity.md)。
 
 - 需要 POSIX 文件名（含反斜杠、引号、换行）的测试在 Windows 上无意义，已跳过。
 - Git 无法创建文件夹名含双引号的工作树；Freehand 自己的工作树使用安全名称，不受影响。
