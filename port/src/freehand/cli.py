@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -1007,7 +1008,6 @@ def _fmt_bytes(n: int) -> str:
 
 def _proxy_display(value: str) -> str:
     """Remove user information from a proxy URL before it is shown in a support diagnostic."""
-    import re
     scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", value)
     start = scheme.end() if scheme else 0
     # Up to the last "@", as urllib reads a proxy: a password may hold "#", "?", "/" or "@" without being encoded,
@@ -1016,27 +1016,45 @@ def _proxy_display(value: str) -> str:
     return f"{value[:start]}***{value[at:]}" if at >= start else value
 
 
-def _private_windows_acl(path: Path) -> bool | None:
+def _private_windows_acl(path: Path, *, repair: bool = False) -> bool | None:
+    if repair:
+        try:
+            if path.absolute() != path.resolve(strict=True) or (path.is_file() and path.stat().st_nlink > 1):
+                return None
+        except OSError:
+            return None
     executable = host.powershell_path()
     if not executable:
         return None
     script = """
 $ErrorActionPreference = 'Stop'
-$acl = Get-Acl -LiteralPath $env:FREEHAND_ACL_TARGET
+$target = Get-Item -LiteralPath $env:FREEHAND_ACL_TARGET -Force
+if ($target.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 2 }
+$acl = Get-Acl -LiteralPath $target.FullName
 $type = [Security.Principal.SecurityIdentifier]
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $private = @($user, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
 $owner = $acl.GetOwner($type).Value
 $other = $acl.GetAccessRules($true, $true, $type) | Where-Object {
     $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $private -and
-    -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+    ($target.PSIsContainer -or -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) -and
     ($_.FileSystemRights -band 0x000d015f)
 }
-if ($owner -in $private -and -not $other) { 'private' } else { 'shared' }
+$access = [Security.AccessControl.AccessControlSections]::Access
+$dacl = $acl.GetSecurityDescriptorSddlForm($access)
+if ($owner -in $private -and -not $other -and $dacl -and $dacl -notmatch 'NO_ACCESS_CONTROL') {
+    'private'
+} elseif ($env:FREEHAND_ACL_REPAIR -eq '1' -and $owner -eq $user) {
+    $flags = if ($target.PSIsContainer) { 'OICI' } else { '' }
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;$flags;FA;;;$user)(A;$flags;FA;;;SY)(A;$flags;FA;;;BA)", $access)
+    Set-Acl -LiteralPath $target.FullName -AclObject $acl
+    'private'
+} else { 'shared' }
 """
     try:
         result = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", script],
-                                env={**os.environ, "FREEHAND_ACL_TARGET": str(path)},
+                                env={**os.environ, "FREEHAND_ACL_TARGET": str(path),
+                                     "FREEHAND_ACL_REPAIR": "1" if repair else "0"},
                                 capture_output=True, timeout=8, **host.group_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1085,20 +1103,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
     home = auth.home()
     if sys.platform == "win32":
-        private = _private_windows_acl(home)
-        detail = {True: "private Windows ACL", False: "Windows ACL allows additional principals",
-                  None: "could not verify Windows ACL"}
-        row(private, "Freehand home", detail[private])
-    for fname in ("auth.json", "web.json"):
-        fp = home / fname
-        if fp.exists():
-            if sys.platform == "win32":
-                private = _private_windows_acl(fp)
-                row(private, fname, detail[private])
-            else:
-                mode = stat.S_IMODE(fp.stat().st_mode)
+        repair = getattr(args, "fix_permissions", False)
+        if repair:
+            profile = Path.home().resolve()
+            resolved = home.resolve()
+            if resolved == resolved.parent or resolved == profile or resolved in profile.parents:
+                print("Choose a dedicated Freehand state folder before repairing its permissions.", file=sys.stderr)
+                return 1
+        files = ("auth.json", "config.json", "web.json", "workbench.sqlite3", "workbench.sqlite3-wal",
+                 "workbench.sqlite3-shm", "sessions", "trash", "snapshots", "mcp", "copilot-sdk")
+        paths = [("Freehand home", home), *((name, home / name) for name in files if (home / name).exists())]
+        shared = False
+        for name, path in paths:
+            private = _private_windows_acl(path, repair=repair)
+            if repair and private is True:
+                private = _private_windows_acl(path)
+            detail = {True: "private Windows ACL", False: "Windows ACL allows additional principals",
+                      None: "could not verify Windows ACL"}
+            shared |= private is False
+            row(False if repair and private is None else private, name, detail[private])
+        if not repair and shared:
+            print("For a dedicated folder you own, use `freehand doctor --fix-permissions` to protect its state.")
+    else:
+        for name in ("auth.json", "web.json"):
+            path = home / name
+            if path.exists():
+                mode = stat.S_IMODE(path.stat().st_mode)
                 safe = (mode & 0o077) == 0
-                row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
+                row(safe, name, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {path}`)"))
     # 4. Proxy & tools
     proxies = [f"{k}={_proxy_display(_os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
                if _os.environ.get(k)]
@@ -1244,14 +1276,46 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
     return [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
 
 
+WINDOWS_RELEASES = "https://github.com/PinBoDHua/FreeHandWindows/releases"
+WINDOWS_RELEASES_API = "https://api.github.com/repos/PinBoDHua/FreeHandWindows/releases?per_page=100"
+
+
+def _windows_update() -> int:
+    try:
+        releases = auth.get_json(WINDOWS_RELEASES_API, timeout=10)
+        if not isinstance(releases, list):
+            raise ValueError("invalid release list")
+    except (OSError, ValueError):
+        print(f"Could not check Windows releases. Try again or visit {WINDOWS_RELEASES}.", file=sys.stderr)
+        return 1
+
+    tags = (release.get("tag_name", "") for release in releases
+            if isinstance(release, dict) and release.get("draft") is False)
+    versions = [tuple(int(part) for part in tag[1:].split(".")) for tag in tags
+                if isinstance(tag, str) and re.fullmatch(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", tag)]
+    current = tuple(int(part) for part in re.match(r"[0-9]+\.[0-9]+\.[0-9]+", __version__)[0].split("."))
+    latest = max(versions, default=current)
+    if latest <= current:
+        print(f"Freehand for Windows {__version__}: no newer Windows release is available.")
+        print(f"For an updated source checkout, run its install.ps1. Releases: {WINDOWS_RELEASES}")
+        return 0
+    version = ".".join(map(str, latest))
+    print(f"Freehand for Windows {__version__} → {version}")
+    print(f"Release: {WINDOWS_RELEASES}/tag/v{version}")
+    if getattr(sys, "frozen", False):
+        print("Close Freehand and use the installer or portable package for your architecture from that release.")
+    else:
+        # The uv launcher may still have the installed image open until this command returns.
+        source = f"git+https://github.com/PinBoDHua/FreeHandWindows@v{version}#subdirectory=port"
+        print("Close running Freehand sessions and stop the local service, then run:")
+        print(f'  uv tool install --python 3.12 --upgrade "{source}"')
+    return 0
+
+
 def cmd_update(args: argparse.Namespace) -> int:
     import freehand
     if sys.platform == "win32":
-        if getattr(sys, "frozen", False):
-            print("To update Freehand for Windows, close the desktop app and run the updated installer or portable app.")
-        else:
-            print("To update Freehand for Windows, run install.ps1 from the updated Windows port checkout.")
-        return 0
+        return _windows_update()
     cmd = update_command(Path(sys.prefix), Path(freehand.__file__))
     if cmd is None:
         print(f"Freehand {__version__} runs from a source checkout at {Path(freehand.__file__).resolve().parents[2]}; "
@@ -1389,15 +1453,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
     p.set_defaults(func=cmd_stats)
-    sub.add_parser("doctor", help="offline environment and security self-check (no API calls)").set_defaults(
-        func=cmd_doctor)
+    p = sub.add_parser("doctor", help="offline environment and security self-check (no API calls)")
+    if sys.platform == "win32":
+        p.add_argument("--fix-permissions", action="store_true",
+                       help="protect the Freehand state folder and its inherited Windows permissions")
+    p.set_defaults(func=cmd_doctor)
     p = sub.add_parser("gc", help="reclaim disk space under ~/.freehand (old trash, orphan traces, snapshots)")
     p.add_argument("--days", type=float, default=30,
                    help="clean trash and outputs older than this many days (default 30)")
     p.add_argument("--dry-run", action="store_true", help="show what would be removed without deleting anything")
     p.set_defaults(func=cmd_gc)
-    sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
-        func=cmd_update)
+    update_help = ("check Windows releases and show the versioned upgrade command" if sys.platform == "win32"
+                   else "upgrade Freehand with uv, pipx or pip")
+    sub.add_parser("update", help=update_help).set_defaults(func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
     p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))

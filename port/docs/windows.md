@@ -29,6 +29,11 @@ To refresh a Windows CLI installation, close running Freehand CLI and web proces
 updated checkout. This refreshes the installed files even when the upstream version number is the same. `freehand doctor`
 checks Git, the shell, credentials, ConPTY, proxy settings and disk usage.
 
+`freehand update` checks the Windows port's GitHub releases and shows the newest published numeric version and its
+release page. For a standalone installation it prints a uv command pinned to that release's source tag. Run it
+once the current CLI and background service have exited, so Windows can replace the executable. The check leaves the
+installed tool in place if release discovery fails. A CLI bundled with the desktop app points to the desktop download.
+
 The installer refuses to run while a `freehand.exe` from the uv tool directory is still running: Windows cannot replace
 a running image, and the background service outlives the terminal or window that started it. Quit Freehand, close its
 integrated terminals and stop that service, then run the installer again.
@@ -133,7 +138,11 @@ emulation reparents out of the process tree, and the job also cleans them up whe
   writer uses a temporary name of its own, so two saves of one session cannot publish each other's bytes.
 - File lists shown to the page and `@` completion use `/` separators on every platform.
 - Windows encrypts `auth.json` using current-user DPAPI and migrates older stores on access. `freehand doctor`
-  verifies the ACL of the state directory and local credential files, including a custom `FREEHAND_HOME`.
+  checks the ACL of the state directory and the main credential, session, draft and service paths, including a custom
+  `FREEHAND_HOME`. For a dedicated folder you own, `freehand doctor --fix-permissions` can restrict those paths to your
+  account, Windows SYSTEM and local administrators. The state folder's new inheritance also applies to its children
+  that inherit access rules. The command prints the resulting ACL checks. Review independently granted permissions
+  on older child files if you have shared those files separately.
 - Windows still limits a path to 260 characters unless `LongPathsEnabled` is on (registry
   `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, or the Group Policy for long paths) and the program is
   long-path aware. `freehand doctor` reports the setting, so a deep project that fails in Git or Python has a visible

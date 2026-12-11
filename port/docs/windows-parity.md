@@ -90,12 +90,14 @@ uv run --no-sync python scripts/benchmark-local.py --samples 7 --browser
 
 - [ ] **验证 Windows 签名发行链路。** 在干净的 x64 和 ARM64 环境验证签名与时间戳、首次安装和启动、卸载和便携启动。
   首个签名版作为升级基线，下一版用它验证原地升级。确认更新指向正确的架构和包型，升级后已有会话与草稿可继续使用。
+  已增加会话和草稿的升级验收，并用两个本机 CLI 构建验证数据保留。签名包、ARM64 和干净系统的安装验收待运行。
   [签名工作流](../../.github/workflows/windows-release.yml) · [安装验收说明](windows.md#desktop-app)
-- [ ] **完善独立 CLI 更新入口。** 补齐 `freehand update` 面向 Windows 安装用户的更新路径。验收时确认入口指向
+- [x] **完善独立 CLI 更新入口。** 补齐 `freehand update` 面向 Windows 安装用户的更新路径。验收时确认入口指向
   Windows 移植版，用户能识别目标版本，更新失败后能继续使用当前安装。
-  [当前 CLI 更新行为](../src/freehand/cli.py#L1247)
-- [ ] **补齐状态目录的 ACL 处置。** 验证默认私有目录、历史目录和继承了较宽权限的自定义 `FREEHAND_HOME`。
-  让用户能看懂检测结果并保护会话、草稿及本地服务凭据。
+  已验证版本选择、固定版本的 uv 安装命令，以及空发布列表和离线失败。更新命令在退出正在运行的 CLI 后执行。
+  [Windows 更新说明](windows.md#install)
+- [x] **补齐状态目录的 ACL 处置。** 验证默认私有目录、历史目录和继承了较宽权限的自定义 `FREEHAND_HOME`。
+  `doctor` 已增加诊断和 `--fix-permissions`。隔离测试验证了继承过宽的自定义目录和已有草稿文件，草稿内容完整。
   [Windows ACL 说明](windows.md#locks-snapshots-and-paths)
 - [ ] **跟进 Windows 回归中的不稳定项。** 排查浏览器下载文件的读写时序，以及 `freehand-watch` 后台线程无法确定
   主目录的告警。验收时保留浏览器文件内容比对，并记录完整分片重跑结果。

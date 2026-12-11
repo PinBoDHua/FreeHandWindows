@@ -270,16 +270,62 @@ def test_doctor_acl_recognizes_owner_rights_without_allowing_other_users(tmp_pat
     argv = ["icacls", str(folder), "/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)(F)"]
     if extra:
         argv.append(extra)
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(argv, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     assert cli._private_windows_acl(folder) is expected
 
 
-def test_windows_update_points_to_the_port_installer(tmp_path):
-    env = {**os.environ, "FREEHAND_HOME": str(tmp_path / "home")}
-    result = subprocess.run([sys.executable, "-m", "freehand", "update"], capture_output=True, text=True,
-                            env=env, timeout=15, check=True)
-    assert "install.ps1" in result.stdout
+def test_windows_update_identifies_the_published_version_and_pins_the_install_source(monkeypatch, capsys):
+    from freehand import cli
+
+    monkeypatch.setattr(cli, "__version__", "0.1.5")
+    monkeypatch.setattr(cli.auth, "get_json", lambda url, timeout: [
+        {"tag_name": "v9.0.0", "draft": True}, {"tag_name": "vbad", "draft": False},
+        {"tag_name": "v0.2.1", "draft": False, "prerelease": True}, {"tag_name": "v0.2.0", "draft": False},
+    ] if url == cli.WINDOWS_RELEASES_API else [])
+    assert cli.main(["update"]) == 0
+    output = capsys.readouterr().out
+    assert "0.1.5 → 0.2.1" in output
+    assert 'uv tool install --python 3.12 --upgrade "git+https://github.com/PinBoDHua/' in output
+    assert 'FreeHandWindows@v0.2.1#subdirectory=port"' in output
+
+
+def test_windows_update_handles_an_empty_feed_or_network_failure(monkeypatch, capsys, isolated_home):
+    from freehand import cli
+
+    installed = isolated_home / "installation-marker"
+    isolated_home.mkdir()
+    installed.write_bytes(b"existing version")
+
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(cli.auth, "get_json", lambda *args, **kwargs: [])
+    assert cli.main(["update"]) == 0
+    assert "no newer Windows release" in capsys.readouterr().out
+    monkeypatch.setattr(cli.auth, "get_json", offline)
+    assert cli.main(["update"]) == 1
+    assert "Could not check Windows releases" in capsys.readouterr().err
+    assert installed.read_bytes() == b"existing version"
+
+
+def test_doctor_repairs_private_state_permissions(tmp_path, monkeypatch, capsys):
+    from freehand import cli
+
+    folder = tmp_path / "custom state"
+    folder.mkdir()
+    monkeypatch.setenv("FREEHAND_HOME", str(folder))
+    draft = folder / "workbench.sqlite3"
+    draft.write_bytes(b"fixture draft")
+    for path, rule in [(folder, "*S-1-5-32-545:(OI)(CI)(IO)(R)"), (draft, "*S-1-5-32-545:(R)")]:
+        subprocess.run(["icacls", str(path), "/grant", rule], check=True, capture_output=True, timeout=10)
+        assert cli._private_windows_acl(path) is False
+    cli.main(["doctor", "--fix-permissions"])
+    assert "workbench.sqlite3" in capsys.readouterr().out
+    assert cli._private_windows_acl(folder) is True
+    assert cli._private_windows_acl(draft) is True
+    assert draft.read_bytes() == b"fixture draft"
+
 
 
 def test_devnull_streams_are_not_a_terminal(monkeypatch):
