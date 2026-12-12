@@ -4228,11 +4228,11 @@ function syncWaiting(state) {
 
 async function send(mode = "steer") {
   if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
-  if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
     notice("Some attachments could not be added. Remove or reattach the failed files before sending.");
     return;
   }
+  if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   const text = input.value.trim();
   if (!text && !view.images.length && !view.files.length) return;
   if (text) rememberSent(text);

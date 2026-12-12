@@ -237,6 +237,21 @@ def test_text_mime_types_still_attach_contents_without_a_text_extension(attachme
     assert page.eval("view.files.every(f => f.text === 'contents' && !f.path)")
 
 
+def test_known_attachment_failure_is_shown_while_another_file_is_still_loading(attachments):
+    page, model = attachments
+    page.eval("setInput('Keep this draft'); grow(); "
+              "attach([{name:'notes.txt', type:'text/plain', size:5, "
+              "text:() => new Promise(resolve => window.finishRead = resolve)}, "
+              "{name:'large.txt', type:'text/plain', size:200001}])")
+    assert page.eval("pendingAttachments().length === 1")
+    page.eval("send()")
+    assert page.eval("$('notice').textContent.includes('Remove or reattach')")
+    page.eval("finishRead('Notes')")
+    page.wait_for("view.files.length === 1 && pendingAttachments().length === 0")
+    assert page.eval("input.value") == "Keep this draft"
+    assert not model.requests
+
+
 @pytest.mark.parametrize("failure", ["binary", "unreadable", "large"])
 def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(attachments, failure):
     page, model = attachments
