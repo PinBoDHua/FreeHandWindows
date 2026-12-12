@@ -19,6 +19,8 @@ const ICONS = {
   phone: "M8.5 3h7A1.5 1.5 0 0 1 17 4.5v15a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 7 19.5v-15A1.5 1.5 0 0 1 8.5 3z"
     + "M11 18h2",
   monitor: "M4 5h16v11H4zM9 20h6M12 16v4",
+  keyboard: "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"
+    + "M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15.5h8",
   sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2"
     + "M4.6 19.4L6 18M18 6l1.4-1.4",
   moon: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z",
@@ -396,7 +398,11 @@ const when = (ts) => {
   const date = new Date(ts * 1000);
   return Number.isNaN(date.getTime()) ? date.toString() : shortDate.format(date);
 };
-const baseName = (path) => path.split("/").filter(Boolean).pop() || "/";
+// A backslash inside a POSIX filename is literal. Only drive and UNC paths use it as a separator.
+function baseName(path) {
+  const separator = /^(?:[a-z]:[\\/]|\\\\)/i.test(path) ? /[\\/]/ : "/";
+  return path.split(separator).filter(Boolean).pop() || "/";
+}
 // "none" is thinking off; a model that only turns thinking on or off is offered ["none", "high"]: off and on.
 const effortName = (effort, offered) => (effort === "none" ? "Off"
   : effort === "high" && offered?.length === 2 && offered[0] === "none" ? "On"
@@ -2691,6 +2697,8 @@ function setState(state) {
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
     $("title").textContent = state?.title || newConversationTitle();
+    $("title").tabIndex = state ? 0 : -1;
+    $("title").title = state ? "Rename (Enter or F2)" : "";
   }
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
@@ -2700,6 +2708,7 @@ function setState(state) {
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
+  $("crumb").classList.toggle("raw", Boolean(state && state.project !== null));
   $("crumb").title = state?.cwd || "";
   drawModel();
   $("more").disabled = !state;
@@ -2884,9 +2893,17 @@ function hint() {
   const left = stopping ? "Stopping…"
     : busy ? (view.state && view.state.steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
-    : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
-      : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+    : view.state?.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes" : "";
+  const hint = $("hint");
+  if (hint.dataset.message === left) return;
+  hint.dataset.message = left;
+  if (left) { hint.textContent = left; return; }
+  const key = (combo, label) => {
+    const item = el("span");
+    item.append(el("kbd", "", combo), " ", el("span", "", label));
+    return item;
+  };
+  hint.replaceChildren(key("Enter", "Send"), key("Shift+Enter", "New line"));
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
@@ -3035,7 +3052,7 @@ function sessionRow(s, meta) {
     event.stopPropagation();
     popMenu(more, sessionMenu(s.id, s.title, s, more));
   });
-  const name = el("span", "name", s.title || "(no title)");
+  const name = el("span", s.title ? "name raw" : "name", s.title || "(no title)");
   if (s.pinned) {
     const pin = icon("pin");
     pin.setAttribute("aria-label", "pinned");
@@ -3092,7 +3109,7 @@ function projectHead(p, open) {
   // a closed folder for a folded project, an open one for a project whose conversations show
   const mark = icon(open ? "folderOpen" : "folder");
   mark.classList.add("fold-mark");
-  head.append(mark, el("span", "name", p.name), tools);
+  head.append(mark, el("span", "name raw", p.name), tools);
   // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
   // its rows, which say so, are out of sight
   if (!open) {
@@ -3191,7 +3208,7 @@ function drawSessionLists() {
       row.setAttribute("role", "button");
       row.tabIndex = 0;
       row.title = short(p.path);
-      row.append(icon("chev"), el("span", "name", p.name), el("span", "meta", plural(p.count || 0, "session")));
+      row.append(icon("chev"), el("span", "name raw", p.name), el("span", "meta", plural(p.count || 0, "session")));
       const go = () => { search(false); openFolder(p.path); };
       row.addEventListener("click", go);
       row.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); go(); } });
@@ -3398,16 +3415,15 @@ function welcome(still = false) {
   const ready = !view.overview || view.overview.ready;
   if (ready && $("notice").querySelector("[data-needs-model]")) notice("");   // connected: said and done
   if (!ready) {
-    box.append(el("h2", "welcome-title", "Welcome to Freehand"));
+    box.append(el("h2", "welcome-title", "Choose a model service"));
     // the services as Models offers them, each with its brand; one opens Models on adding it
     const setup = el("div", "setup");
-    setup.append(el("p", "setup-lede", "Pick the service you have an account with to start."));
     const tiles = el("div", "setup-tiles");
     for (const [name, detail, tab] of [
       ["ChatGPT", "Use your ChatGPT plan", "chatgpt"],
       ["OpenAI", "API key", "openai"],
       ["Anthropic", "Claude models", "anthropic"],
-      ["More services", "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…", "more"]]) {
+      ["More services", "DeepSeek, Gemini, Qwen…", "more"]]) {
       const tile = el("button", "setup-tile");
       tile.type = "button";
       tile.dataset.service = tab;
@@ -3436,10 +3452,11 @@ function welcome(still = false) {
   if (view.overview) {                                // the next session's project, or its own persistent folder
     const where = el("button", "chip where");
     where.type = "button";
+    where.setAttribute("aria-haspopup", "dialog");
     where.title = view.cwd === null ? "Each conversation has its own local folder" : short(view.cwd);
     // no project is just a conversation, not a place to "work in"
     if (view.cwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
-    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "", baseName(view.cwd)), icon("chev"));
+    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "raw", baseName(view.cwd)), icon("chev"));
     where.addEventListener("click", () => pickProject(where));
     box.append(where);
   }
@@ -3488,7 +3505,7 @@ function pickProject(anchor) {
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", String(current));
       row.title = p.path === null ? "Each conversation has its own local folder" : p.path;
-      const text = el("span", "project-text");
+      const text = el("span", p.path === null ? "project-text" : "project-text raw");
       text.append(el("span", "menu-label", p.path === null ? "Conversation" : p.name),
                   el("span", "overview-hint", p.path === null ? "Its own folder" : short(p.path)));
       row.append(icon("folder"), text);
@@ -4379,7 +4396,7 @@ function showPopup(items, pick) {
     button.tabIndex = -1;
     button.setAttribute("role", "option");
     button.setAttribute("aria-selected", String(i === view.popupAt));
-    button.append(el("span", "k", item.key), el("span", "d", item.detail || ""));
+    button.append(el("span", "k raw", item.key), el("span", item.message ? "d raw" : "d", item.detail || ""));
     button.addEventListener("mousedown", (event) => { event.preventDefault(); pick(item); });
     button.addEventListener("click", () => pick(item));
     popup.append(button);
@@ -4462,31 +4479,63 @@ function copyLast() {
 
 function help() {
   openDialog((box, done) => {
-    box.append(el("h2", "", "Keys and commands"));
-    const list = el("div", "list");
-    const rows = [["Enter", "send; while working, steer"], [`${MOD}Enter`, "queue until the current turn finishes"],
-      ["Shift+Enter", "a new line"],
-                  ["↑ ↓", "what you sent before"], ["Esc", "stop the model; close a menu or panel"],
-                  [NEW_KEY, "new session"], [`${MOD}K`, "sessions, projects and actions"],
-                  [`${MOD}B`, "show or hide the sidebar"],
-                  [`${MOD},`, "settings"], [`${MOD}/`, "this list"], ["F2", "rename this session"],
-                  ...(desktop ? [[`${MOD}F`, "find in this conversation"]] : []),
-                  ["@", "mention a file"], ["!command", "run in your own shell and share it"],
-                  ["!!command", "run without sharing"], ...COMMANDS.map(([k, d]) => [k, d]),
-                  ...view.commands.map((c) => [`/${c.name}`, `${c.description} (sent to the model)`])];
-    for (const [key, detail] of rows) {
-      const row = el("button");
-      row.type = "button";
-      row.append(el("span", "k", key), el("span", "d", detail));
-      list.append(row);
+    const head = el("header"), close = el("button", "icon");
+    close.setAttribute("aria-label", "Close");
+    close.append(icon("close"));
+    close.addEventListener("click", () => done(null));
+    head.append(icon("keyboard"), el("h2", "", "Keys and commands"), close);
+    const search = el("input");
+    search.type = "search";
+    search.placeholder = "Search keys and commands";
+    search.setAttribute("aria-label", search.placeholder);
+    const list = el("div", "guide-list");
+    list.tabIndex = 0;
+    const group = (title, rows, raw = false) => {
+      const section = el("section"), pairs = el("dl");
+      for (const [key, detail] of rows) {
+        const row = el("div"), term = el("dt");
+        term.append(el("kbd", "raw", key));
+        row.append(term, el("dd", raw ? "raw" : "", detail));
+        pairs.append(row);
+      }
+      section.append(el("h3", "", title), pairs);
+      list.append(section);
+    };
+    group("Writing messages", [
+      ["Enter", "Send or steer the current task"], ["Shift+Enter", "New line"],
+      [`${MOD}Enter`, "Queue until the current turn finishes"], ["↑ ↓", "Recall a sent message"],
+      ["Esc", "Close a menu or panel, or stop the current task"], ["@", "Mention a file"],
+      ["!command", "Run a shell command and share the output"], ["!!command", "Run without sharing the output"],
+    ]);
+    group("Navigation", [
+      ...(window.freehandWorkbench?.shortcuts() || []).map(({ keys, title }) => [keys, title]),
+      ...(!desktop ? [[NEW_KEY, "New conversation"]] : [[`${MOD}F`, "Find in this conversation"]]),
+      [`${MOD}/`, "Keys and commands"], ["F2", "Rename this conversation"],
+    ]);
+    group("Slash commands", COMMANDS);
+    if (view.commands.length) {
+      group("Commands sent to the model", view.commands.map(c => [`/${c.name}`, c.description]), true);
     }
-    box.append(list);
-    const row = el("div", "row");
-    const ok = el("button", "btn ink", "Close");
-    ok.addEventListener("click", () => done(null));
-    row.append(ok);
-    box.append(row);
-  });
+    const empty = el("p", "guide-empty", "No matches");
+    empty.setAttribute("role", "status");
+    empty.hidden = true;
+    list.append(empty);
+    search.addEventListener("input", () => {
+      const query = search.value.trim().toLowerCase();
+      for (const section of list.querySelectorAll("section")) {
+        for (const row of section.querySelectorAll("dl > div")) {
+          row.hidden = !row.textContent.toLowerCase().includes(query);
+        }
+        section.hidden = !section.querySelector("dl > div:not([hidden])");
+      }
+      empty.hidden = Boolean(list.querySelector("section:not([hidden])"));
+      list.scrollTop = 0;
+    });
+    const edit = el("button", "btn", "Customize shortcuts");
+    edit.addEventListener("click", () => { done(null); openSettings("shortcuts"); });
+    box.append(head, search, list, edit);
+    queueMicrotask(() => { if (box.open && search.isConnected) search.focus(); });
+  }, "key-guide");
 }
 
 // ---- model and effort ---------------------------------------------------------------------------------------------
@@ -6033,7 +6082,7 @@ new ResizeObserver(markStuck).observe($("sessions"));
 $("drawer-close").append(icon("close"));
 $("hide-side").append(icon("side"));
 $("settings").prepend(icon("gear"));
-const NEW_KEY = desktop ? `${MOD}N` : `⇧${MOD}O`;
+const NEW_KEY = desktop ? `${MOD}N` : MOD === "⌘" ? "⇧⌘O" : "Ctrl+Shift+O";
 $("new").querySelector("kbd").textContent = NEW_KEY;
 if (desktop) document.documentElement.classList.add("desktop", desktop.platform === "darwin" ? "mac" : "other");
 if (desktop?.platform === "win32" && desktop.showAppMenu) {
@@ -6060,6 +6109,8 @@ if (desktop?.platform === "win32" && desktop.showAppMenu) {
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
+$("key-guide").prepend(icon("keyboard"));
+$("key-guide").addEventListener("click", help);
 input.addEventListener("input", () => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();

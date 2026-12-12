@@ -17,8 +17,9 @@
   const syncKeys = () => {
     const keys = { ...defaultKeys, ...recall("freehand.keybindings", {}) };
     desktop?.setShortcuts?.(keys).catch(() => toast("Native shortcut settings could not be updated."));
-    const hint = $("new").querySelector("kbd");
-    if (hint) hint.textContent = keys.new.replace("Mod+", MOD);
+    $("new").querySelector("kbd").textContent = pretty(keys.new);
+    $("quick").querySelector("kbd").textContent = pretty(keys.switcher);
+    $("quick").title = `Sessions, projects and actions (${pretty(keys.switcher)})`;
   };
   let selected = "files";
   // a commit message being written outlives the Git panel being drawn again (a stage, an unstage, a refresh), one per
@@ -85,6 +86,17 @@
     if (MOD !== "⌘") return [...parts.map((p) => (p === "Mod" ? "Ctrl" : p)), key].join("+");
     return ["Alt", "Shift", "Mod"].filter((m) => parts.includes(m))
       .map((m) => ({ Alt: "⌥", Shift: "⇧", Mod: "⌘" })[m]).join("") + key;
+  };
+  const shortcuts = () => {
+    const bindings = recall("freehand.keybindings", {});
+    const names = { new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
+      settings: tr("Settings", "设置"), sidebar: tr("Show or hide the sidebar", "显示或隐藏侧边栏"),
+      terminal: tr("Terminal", "终端"), panel: tr("Side panel", "侧边面板"), files: tr("Files", "文件"),
+      git: "Git", tasks: tr("Activity", "活动"), health: tr("About", "关于") };
+    return Object.entries(defaultKeys).map(([id, fallback]) => {
+      const combo = bindings[id] || fallback;
+      return { id, title: names[id] || label(id), combo, keys: pretty(combo) };
+    });
   };
   const row = (...nodes) => { const n = el("div", "wb-row"); n.append(...nodes); return n; };
   const field = (title, value = "", type = "text") => {
@@ -2750,12 +2762,8 @@
     async shortcuts(body) {
       body.replaceChildren();
       const bindings = recall("freehand.keybindings", {});
-      for (const [id, fallback] of Object.entries(defaultKeys)) {
-        const title = { new: tr("New conversation", "新建会话"), switcher: tr("Go anywhere", "快速跳转"),
-          settings: tr("Settings", "设置"), sidebar: tr("Show or hide the sidebar", "显示或隐藏侧边栏"),
-          terminal: tr("Terminal", "终端"), panel: tr("Side panel", "侧边面板"), files: tr("Files", "文件"),
-          git: "Git", tasks: tr("Activity", "活动"), health: tr("About", "关于") }[id] || label(id);
-        const bind = button(pretty(bindings[id] || fallback), () => {
+      for (const { id, title, combo, keys } of shortcuts()) {
+        const bind = button(keys, () => {
           bind.textContent = tr("Press keys…", "请按键…");
           bind.classList.add("recording");
           recordingKey = true;
@@ -2766,20 +2774,21 @@
             recordingKey = false;
             bind.classList.remove("recording");
             if (!active(body)) return;
-            if (e.key === "Escape") { bind.textContent = pretty(bindings[id] || fallback); return; }
+            if (e.key === "Escape") { bind.textContent = pretty(bind.dataset.combo); return; }
             const combo = chord(e);
             if (!(e.altKey || e.ctrlKey || e.metaKey) || e.key.length !== 1
               || ["Mod+Q", "Mod+W", "Mod+R", "Mod+L", "Mod+T", "Mod+C", "Mod+V", "Mod+X", "Mod+Z", "Mod+A"]
                 .includes(combo)
               || Object.entries({ ...defaultKeys, ...bindings }).some(([k, v]) => k !== id && v === combo)) {
               toast("Choose a unique modified shortcut. Editing and system shortcuts are reserved.");
-              bind.textContent = pretty(bindings[id] || fallback); return;
+              bind.textContent = pretty(bind.dataset.combo); return;
             }
-            bindings[id] = combo; keep("freehand.keybindings", bindings); bind.textContent = pretty(combo); syncKeys();
+            bindings[id] = combo; keep("freehand.keybindings", bindings);
+            bind.dataset.combo = combo; bind.textContent = pretty(combo); syncKeys();
           };
           document.addEventListener("keydown", capture, true);
         }, "keys-button");
-        bind.dataset.combo = bindings[id] || fallback;
+        bind.dataset.combo = combo;
         bind.title = tr("Choose, then press the new keys. Esc keeps this one.", "点击后按下新的组合键，Esc 保持不变。");
         body.append(card(title, "", bind));
       }
@@ -2868,7 +2877,6 @@
     for (const [selector, labels] of Object.entries(translations)) {
       const node = document.querySelector(selector); if (node) node.textContent = tr(...labels);
     }
-    if (!view.state?.title && !$("title").isContentEditable) $("title").textContent = newConversationTitle();
     window.freehandLanguage?.(prefs.language);
     if (desktop?.platform === "win32") {
       desktop.setMenuLanguage?.(prefs.language)
@@ -2896,7 +2904,7 @@
     if (adding === "advanced") modelsView.advanced = "active";     // the default connection's full editor
     else if (adding) modelsView.adding = adding;
   };
-  window.freehandWorkbench = { open, render, feedback, editor, resetModels, selected: () => selected,
+  window.freehandWorkbench = { open, render, feedback, editor, resetModels, shortcuts, selected: () => selected,
     actions: () => sections.map((s) => ({
       label: label(s[0]), detail: settingsTab[s[0]] ? tr("Settings", "设置") : tr("Side panel", "侧边面板"),
       run: () => open(s[0]),

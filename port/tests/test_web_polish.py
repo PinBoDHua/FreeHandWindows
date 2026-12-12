@@ -60,6 +60,63 @@ def test_the_send_button_steps_back_while_there_is_nothing_to_send(page):
     page.wait_for("$('send').classList.contains('empty')")
 
 
+def test_key_guide_filters_localized_commands_and_current_bindings_without_touching_the_draft(page):
+    page.eval("keep('freehand.keybindings', {switcher:'Alt+9'}); freehandLanguage('zh'); "
+              "view.commands = [{name:'example', description:'Settings'}]; setInput('我的草稿'); grow()")
+    assert page.eval("$('title').textContent") == "新建会话"
+    page.set_viewport(320, 590)
+    ui.click(page, "#key-guide")
+    page.wait_for("document.activeElement.matches('.key-guide input') && dialog.textContent.includes('切换模型')")
+    assert page.eval("dialog.scrollWidth <= dialog.clientWidth")
+    assert page.eval("dialog.querySelector('dd.raw').textContent") == "Settings"
+    shown = "[...dialog.querySelectorAll('dl > div:not([hidden]) kbd')].map(k => k.textContent)"
+    page.call("Input.insertText", {"text": "切换模型"})
+    assert page.eval(shown) == ["/model"]
+    page.call("Input.insertText", {"text": "xyz"})
+    assert page.eval("dialog.querySelector('.guide-empty').checkVisibility()")
+    page.eval("dialog.querySelector('input').select()")
+    shortcut = page.eval("MOD === '⌘' ? '⌥9' : 'Alt+9'")
+    page.call("Input.insertText", {"text": shortcut.lower()})
+    assert page.eval(shown) == [shortcut]
+    ui.click(page, ".key-guide > .btn")
+    page.wait_for("Boolean(dialog.querySelector('.keys-button[data-combo=\"Alt+9\"]'))")
+    assert page.eval("input.value") == "我的草稿"
+    assert page.eval("view.session") is None
+
+
+def test_project_names_fit_the_picker_and_keep_their_spelling_in_chinese(page):
+    folder = "包含空格的 Windows 项目" * 5
+    path = "D:\\Work\\" + folder
+    page.set_viewport(320, 620)
+    page.eval(f"view.cwd = {json.dumps(path)}; view.overview.ready = true; log.replaceChildren(welcome(true)); "
+              "freehandLanguage('zh')")
+    assert page.eval("log.querySelector('.where b').textContent") == folder
+    assert page.eval("log.querySelector('.where').title") == path
+    assert page.eval("log.scrollWidth <= log.clientWidth && "
+                     "log.querySelector('.where svg:last-child').getBoundingClientRect().right <= log.clientWidth")
+    ui.click(page, ".where")
+    page.wait_for("document.activeElement.matches('.projects-menu')")
+    ui.key(page, "Escape")
+    page.eval(r"view.cwd = '\\\\server\\share\\Settings'; log.replaceChildren(welcome(true)); "
+              "setState({project:view.cwd, cwd:view.cwd, title:'Search'}); freehandLanguage('zh')")
+    assert page.eval("[$('crumb'), $('compose-project'), log.querySelector('.where b'), $('title')]"
+                     ".map(n => n.textContent)") == ["Settings", "Settings", "Settings", "Search"]
+    assert page.eval("$('compose-project').title") == r"\\server\share\Settings"
+    assert page.eval(r"baseName('/home/me/a\\b')") == r"a\b"
+
+
+def test_message_type_and_change_count_follow_appearance_without_translating_the_answer(page):
+    events = turn(["ls"])
+    events[0]["text"] = events[-3]["text"] = "1 file changed"
+    page.eval(f"drawHistory({json.dumps(events)}); freehandLanguage('zh'); "
+              "document.documentElement.style.setProperty('--user-font-size','18px')")
+    page.wait_for("log.querySelector('.note.changed .chip').textContent.includes('1 个文件有改动')")
+    assert page.eval("[...log.querySelectorAll('.you > .text, .say.final p')]"
+                     ".map(n => [n.textContent, getComputedStyle(n).fontSize])") == [["1 file changed", "18px"]] * 2
+    page.eval("freehandLanguage('en')")
+    assert page.eval("log.querySelector('.note.changed .chip').textContent.startsWith('1 file changed')")
+
+
 def test_a_message_without_a_model_opens_the_way_to_connect_one_and_stays(page):
     # the isolated home has no sign-in and no key: nothing to send the message with
     assert page.eval("view.overview.ready") is False

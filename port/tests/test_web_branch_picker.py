@@ -34,6 +34,27 @@ def in_view(page):
                      "&& r.bottom <= innerHeight - 8; })()")
 
 
+def test_long_branch_still_leaves_room_for_the_model_and_send_button(client, chrome_page):
+    page, cwd = chrome_page, client.hub.cwd
+    repo(cwd)
+    wb.git(cwd, "switch", "-c", "feature/long-name-for-a-small-window")
+    start(page, client, wb.create(client))
+    page.set_viewport(320, 620)
+    page.eval("freehandPanels.refresh({pr:false})")
+    page.wait_for("document.querySelector('.chip.branch').textContent.startsWith('feature/')")
+    page.eval("setInput('保留草稿'); grow()")
+    assert page.eval("""(() => {
+      const branch = document.querySelector('.chip.branch span'), model = $('model').querySelector('.name');
+      const icon = model.querySelector('.model-logo');
+      return branch.clientWidth >= 32 && model.clientWidth - (icon?.offsetWidth || 0) >= 40
+        && $('send').getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth;
+    })()""")
+    open_picker(page)
+    assert in_view(page)
+    key(page, "Escape")
+    assert page.eval("input.value") == "保留草稿"
+
+
 @pytest.mark.parametrize("existing", [False, True], ids=["new-worktree", "switch"])
 def test_all_branches_can_be_searched_and_main_selected(client, chrome_page, existing):
     cwd, page = client.hub.cwd, chrome_page

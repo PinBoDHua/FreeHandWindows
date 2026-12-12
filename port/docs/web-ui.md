@@ -10,14 +10,18 @@ add model tools, change messages, or introduce automatic agent workflows.
 - **Enter** sends a message; while working it steers the current task (live where the service supports it,
   otherwise at the next model step). **Cmd-Enter** on macOS, **Ctrl-Enter** elsewhere queues a separate follow-up
   until the current turn finishes. When idle, either sends immediately. **Shift-Enter** inserts a new line.
-  The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
-  stopping or a failed turn returns unstarted follow-ups to the input.
+  Hints below the composer change when a task starts. You can take back queued text and images before delivery.
+  Stopping or a failed turn returns unstarted follow-ups to the input.
+- Click the keyboard button below the composer or press **Cmd/Ctrl-/** to search **Keys and commands** by key,
+  command name or description. The guide shows your current bindings and lists commands sent to the model in a
+  separate section. Searching leaves the draft untouched. **Customize shortcuts** opens the shortcut settings.
 - The new-conversation page uses the README's outlined handwritten tagline beneath a large Freehand logo.
 - The first connection opens a compact service form. Where available, model discovery checks the connection
   before saving. A failed check stays beside the form for retry. After a successful connection the composer regains
   focus with its draft. Services that require manual setup can still open Models settings.
-- The composer shows the current project and model. With a draft during an active turn, the visible controls can
-  send text to the current task, queue a separate turn or stop the task.
+- The project picker on the start page and the conversation header show the folder name. Hover for the path.
+  The composer shows the model and, where space allows, the project. While a task runs, you can send a draft
+  to the current task, queue a separate turn or stop the task.
 
 ## Files and code
 
@@ -63,7 +67,7 @@ add model tools, change messages, or introduce automatic agent workflows.
   clicks inside it and confirmations stacked above it keep the window open.
   Its live Changes count uses the current message's checkpoint, including after Undo.
   Terminal also opens with Cmd/Ctrl-J.
-- The start page keeps the project picker, suggestions and composer together; the picker lists every project, the
+- The start page keeps the project picker and composer together. The picker lists every project, the
   one in use ticked. During a conversation the composer returns to the bottom.
 - The side panel's tabs (Changes, Files, Git, Preview) are a segmented control in its header; Activity opens from the
   sidebar. Opened from the header, the panel shows the tab last chosen while it has something to show (Preview only

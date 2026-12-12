@@ -40,7 +40,7 @@
     "Search": "搜索", "Filter sessions": "筛选会话", "Navigation": "导航",
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
-    "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
+    "Choose a model service": "选择模型服务", "Give the model a freehand.": "让模型放手去做。",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
     "Local file": "本地文件", "Attached files": "附件",
     "Add images or files (or paste, or drop them here)": "添加图片或文件（也可以粘贴或拖入）",
@@ -127,7 +127,7 @@
     "Give the model a freehand!": "放手让模型去做！",
     "Connect a model": "连接模型",
     "One loop, one bash tool, and a transcript the model edits itself.": "一个循环，一个 bash 工具，一份模型自己编辑的记录。",
-    "Work in": "工作于",
+    "Work in": "当前项目",
     "Keys and commands": "快捷键与命令",
     "Revert this file…": "还原此文件…",
     "The diff is long; only its beginning is shown.": "差异较长，仅显示开头部分。",
@@ -187,8 +187,7 @@
     "Enter steers · Ctrl+Enter queues · Esc stops": "Enter 引导 · Ctrl+Enter 排队 · Esc 停止",
     "Enter sends for the next step · ⌘Enter queues · Esc stops": "Enter 下一步读入 · ⌘Enter 排队 · Esc 停止",
     "Enter sends for the next step · Ctrl+Enter queues · Esc stops": "Enter 下一步读入 · Ctrl+Enter 排队 · Esc 停止",
-    "Enter sends · ⌘Enter queues · Shift+Enter new line": "Enter 发送 · ⌘Enter 排队 · Shift+Enter 换行",
-    "Enter sends · Ctrl+Enter queues · Shift+Enter new line": "Enter 发送 · Ctrl+Enter 排队 · Shift+Enter 换行",
+    "New line": "换行",
     "Queued messages were not sent; they are back in the input.": "排队消息未发送，已放回输入框。",
     "Steer (Enter)": "引导（Enter）",
     "send; while working, steer": "发送；工作时引导",
@@ -348,10 +347,9 @@
     "Use your ChatGPT plan": "使用你的 ChatGPT 订阅", "Paste an OpenAI API key": "粘贴 OpenAI API 密钥",
     "Billed to your API account": "按你的 API 账户计费", "Paste an Anthropic API key": "粘贴 Anthropic API 密钥",
     "Claude models": "Claude 系列模型", "Other providers": "其他服务商", "More services": "更多服务", "API key": "API 密钥",
-    "Pick the service you have an account with to start.": "选择一个你有账户的服务开始。",
     "Freehand talks to the service directly, with your own account or key.":
-      "Freehand 直接连接服务，使用你自己的账户或密钥。",
-    "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…": "DeepSeek、OpenRouter、Gemini、Kimi、通义千问…",
+      "Freehand 使用你的账户或密钥，直接连接所选服务。",
+    "DeepSeek, Gemini, Qwen…": "DeepSeek、Gemini、通义千问等",
     "Do you trust the files in this folder?": "你信任这个文件夹里的文件吗？",
     "Yes, I trust this folder": "是，我信任这个文件夹", "No": "否",
     "Its AGENTS.md and project skills are loaded": "会加载其中的 AGENTS.md 和项目技能",
@@ -523,13 +521,35 @@
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
+  Object.assign(zh, {
+    "Search keys and commands": "搜索快捷键或命令", "Customize shortcuts": "自定义快捷键",
+    "Writing messages": "消息输入", "Slash commands": "斜杠命令", "Commands sent to the model": "发送给模型的命令",
+    "Send or steer the current task": "发送消息或补充当前任务", "No matches": "没有匹配项",
+    "Queue until the current turn finishes": "排队，等当前任务结束后发送", "Recall a sent message": "调出已发送的消息",
+    "Close a menu or panel, or stop the current task": "关闭菜单或面板，或停止当前任务",
+    "Mention a file": "引用文件", "Run a shell command and share the output": "执行命令并将输出分享给模型",
+    "Run without sharing the output": "执行命令，不向模型分享输出", "Rename this conversation": "重命名当前会话",
+    "Branch in new chat": "从这里新建分支会话",
+    "start a new session in this folder": "在当前文件夹中开始新会话", "switch the model": "切换模型",
+    "reasoning effort": "调整推理强度", "what the files changed since your last message": "查看上条消息后的文件改动",
+    "put the files back as they were before your last message": "将文件恢复到发送上条消息前的状态",
+    "go back to before one of your messages": "回到某条消息之前", "look inside the model's context": "查看模型上下文",
+    "give this session a title": "重命名当前会话", "save this session as a web page": "将当前会话保存为网页",
+    "copy the model's last reply": "复制模型的上一条回复",
+    "pin this session to the top of its project, or unpin it": "置顶或取消置顶当前会话",
+    "archive this session (search still finds it)": "归档当前会话，之后仍可搜索",
+    "the skills a session here is told about": "查看此处会话可用的技能", "sign in, or add an API key": "登录或添加 API 密钥",
+    "theme, notifications and the rest": "主题、通知和其他设置", "keys and commands": "快捷键与命令",
+  });
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
-  const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea:not(#input),.file-name,.commit-row,"
+  const excluded = "#log .you,#log .step,code,pre,.math,textarea:not(#input),.file-name,.commit-row,"
     + ".palette-option,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const excludedText = excluded + ",#title";
+  // Once a turn folds, its file count and footer live inside the answer. Leave the rest of the answer alone.
+  const skip = node => node.closest(excluded)
+    || (node.closest("#log .say") && !node.closest(".say > .note.changed, .say > .foot"));
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
@@ -537,11 +557,11 @@
   const labeled = "[placeholder],[aria-label],[title]";
   function update(regions) {
     for (const root of regions) {
-      if (!root.isConnected || root.closest(excluded)) continue;
+      if (!root.isConnected || skip(root)) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
-        if (node.parentElement?.closest(excludedText)) continue;
+        if (skip(node.parentElement) || node.parentElement.closest("#title")) continue;
         let source = originals.get(node) || node.nodeValue;
         if (node.nodeValue !== source && node.nodeValue !== translate(source)) source = node.nodeValue;
         const translated = translate(source);
@@ -553,7 +573,7 @@
       const nodes = [...root.querySelectorAll(labeled)];
       if (root.matches(labeled)) nodes.push(root);
       for (const node of nodes) {
-        if (node.closest(excluded)) continue;
+        if (skip(node)) continue;
         for (const key of attributes) {
           const originalKey = "data-i18n-" + key;
           const now = node.getAttribute(key);
@@ -575,7 +595,7 @@
   const pending = new Set();
   function queue(node) {
     const region = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-    if (!region?.isConnected || region.closest(excluded)) return;
+    if (!region?.isConnected || skip(region)) return;
     if (region.closest(roots)) pending.add(region);
     else for (const root of region.querySelectorAll(roots)) pending.add(root);
   }
@@ -594,6 +614,7 @@
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
+    if (!view.state?.title && !$("title").isContentEditable) $("title").textContent = newConversationTitle();
     update(document.querySelectorAll(roots));
   };
 })();
