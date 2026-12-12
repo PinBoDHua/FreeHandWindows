@@ -41,6 +41,7 @@ from typing import Any, BinaryIO
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
 from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history, recent_history
+from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, host, providers
@@ -297,42 +298,33 @@ class _MentionIndex:
     def __init__(self, cwd: Path) -> None:
         self.cwd = cwd
         self._lock = threading.Lock()
-        self._cached: tuple[float, list[tuple[str, str, str]]] | None = None
+        self._cached: tuple[float, PathMatches] | None = None
 
-    def _entries(self) -> list[tuple[str, str, str]]:
+    def _entries(self) -> PathMatches:
         # Overlapping keystrokes in this folder can share a scan without holding up other folders.
         with self._lock:
             if self._cached is not None and time.monotonic() < self._cached[0]:
                 return self._cached[1]
-            names = [n.replace(os.sep, "/") for n in self._scan()[:FILES_MAX]]
-            entries = [(n, n.lower(), os.path.basename(n).lower()) for n in names]
+            entries = PathMatches(n.replace(os.sep, "/") for n in self._scan())
             self._cached = time.monotonic() + FILES_TTL, entries
             return entries
 
     def _scan(self) -> list[str]:
-        try:
-            # NUL delimiters preserve names that Git otherwise quotes and escapes.
-            command = host.git_command("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=self.cwd)
-            out = subprocess.run(command, stdin=subprocess.DEVNULL, cwd=self.cwd, capture_output=True,
-                                 encoding="utf-8", errors="replace", timeout=10)
-            if out.returncode == 0:
-                return [n for n in out.stdout.split("\0") if n]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+        files = git_files(self.cwd, FILES_MAX, timeout=10)
+        if files is not None:
+            return files
         names: list[str] = []
         for root, dirs, found in os.walk(self.cwd):
             dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
             relative = os.path.relpath(root, self.cwd)
-            names.extend(found if relative == "." else (os.path.join(relative, f) for f in found))
+            for name in found[:FILES_MAX - len(names)]:
+                names.append(name if relative == "." else os.path.join(relative, name))
             if len(names) >= FILES_MAX:
                 break
         return names
 
     def matches(self, q: str) -> list[str]:
-        q = q.lower()
-        hits = [entry for entry in self._entries() if q in entry[1]]
-        hits.sort(key=lambda entry: (q not in entry[2], not entry[2].startswith(q), len(entry[0])))
-        return [name for name, _, _ in hits[:30]]
+        return self._entries().matches(q)
 
 
 class Hub:

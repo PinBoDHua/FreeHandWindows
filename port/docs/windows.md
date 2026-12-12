@@ -136,7 +136,8 @@ emulation reparents out of the process tree, and the job also cleans them up whe
 - Settings and session files are replaced atomically. Windows refuses a rename while a reader has the file open
   (WinError 5/32) where other platforms replace it at once, so a save waits for the reader instead of failing; each
   writer uses a temporary name of its own, so two saves of one session cannot publish each other's bytes.
-- File lists shown to the page and `@` completion use `/` separators on every platform.
+- File lists and `@` completion display `/` separators on every platform. On Windows you can type either
+  `@.\src\main` or `@src/main` to find a file in the project, in both the terminal and the browser.
 - Windows encrypts `auth.json` using current-user DPAPI and migrates older stores on access. `freehand doctor`
   checks the ACL of the state directory and the main credential, session, draft and service paths, including a custom
   `FREEHAND_HOME`. For a dedicated folder you own, `freehand doctor --fix-permissions` can restrict those paths to your

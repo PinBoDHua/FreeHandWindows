@@ -17,6 +17,7 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
+from freehand.file_index import PathMatches, git_files
 from freehand.runtime import host
 from freehand.runtime.agent import image_part, truncate_middle
 
@@ -97,55 +98,37 @@ class FileIndex:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.files: list[str] = []
-        self.dirs: list[str] = []
-        self.loaded = 0.0
+        self._paths = PathMatches((), terminal=True)
+        self._expires = 0.0
 
     def list(self) -> list[str]:
-        if time.time() - self.loaded > 15:
-            self.files, self.loaded = self._scan(), time.time()
+        if time.monotonic() >= self._expires:
+            self.files = self._scan()
             # the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
-            self.dirs = sorted({f.rsplit("/", i)[0] + "/" for f in self.files
-                                for i in range(1, f.count("/") + 1)})
+            dirs = {f.rsplit("/", i)[0] + "/" for f in self.files for i in range(1, f.count("/") + 1)}
+            self._paths = PathMatches([*self.files, *dirs], terminal=True)
+            self._expires = time.monotonic() + 15
         return self.files
 
     def _scan(self) -> list[str]:
-        try:
-            # NUL delimiters preserve names that Git otherwise quotes, including tabs, quotes and backslashes.
-            command = host.git_command("ls-files", "-z", "-co", "--exclude-standard", cwd=self.root)
-            out = subprocess.run(command, stdin=subprocess.DEVNULL, cwd=self.root, capture_output=True,
-                                 text=True, encoding="utf-8", errors="replace", timeout=5)
-            if out.returncode == 0:
-                return [f for f in out.stdout.split("\0") if f and not GENERATED.search(f)][:MAX_FILES]
-        except (OSError, subprocess.SubprocessError):
-            pass
+        names = git_files(self.root, MAX_FILES, timeout=5, skip=GENERATED)
+        if names is not None:
+            return names
         found: list[str] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
             rel = os.path.relpath(dirpath, self.root).replace(os.sep, "/")
-            found += [p for p in (f if rel == "." else f"{rel}/{f}" for f in filenames) if not GENERATED.search(p)]
-            if len(found) >= MAX_FILES:
-                break
-        return found[:MAX_FILES]
+            for name in filenames:
+                path = name if rel == "." else f"{rel}/{name}"
+                if not GENERATED.search(path):
+                    found.append(path)
+                    if len(found) >= MAX_FILES:
+                        return found
+        return found
 
     def matches(self, query: str, limit: int = 30) -> list[str]:
-        q = query.lower()
-
-        def rank(path: str) -> int | None:
-            p, base = path.lower(), path.rsplit("/", 1)[-1].lower()
-            if p.startswith(q):
-                return 0
-            if base.startswith(q):
-                return 1
-            if q in base:
-                return 2
-            if q in p:
-                return 3
-            it = iter(p)
-            return 4 if all(ch in it for ch in q) else None     # the letters in order: a loose fuzzy match
-
-        files = self.list()
-        scored = [(r, len(p), p) for p in files + self.dirs for r in [rank(p.rstrip("/"))] if r is not None]
-        return [p for _, _, p in sorted(scored)[:limit]]
+        self.list()
+        return self._paths.matches(query, limit)
 
 
 class ProjectHistory(FileHistory):

@@ -4400,7 +4400,7 @@ function hidePopup() {
 }
 
 async function suggest() {
-  const mine = ++fileQuery, draft = draftKey();
+  fileQuery += 1;
   fileSuggestPending = false;
   const before = input.value.slice(0, input.selectionStart);
   if (/^\/[\w-]*$/.test(before)) {
@@ -4426,6 +4426,9 @@ async function suggest() {
   const mention = before.match(/(^|\s)@([^\s@]*)$/);
   const workdir = view.state?.cwd || view.cwd;
   if (mention && workdir) {
+    // The previous picker captured an older cursor position. It must not replace newly typed text.
+    if (view.popupItems.length) hidePopup();
+    const mine = fileQuery, draft = draftKey();
     fileSuggestPending = true;
     const { files } = await api(`/api/files?cwd=${encodeURIComponent(workdir)}&q=${encodeURIComponent(mention[2])}`)
       .catch(() => ({ files: [] }));
@@ -4434,6 +4437,10 @@ async function suggest() {
     if (draft !== draftKey() || document.activeElement !== input
         || input.value.slice(0, input.selectionStart) !== before) return;
     showPopup(files.map((f) => ({ key: f })), (item) => {
+      if (mine !== fileQuery || draft !== draftKey() || input.value.slice(0, input.selectionStart) !== before) {
+        hidePopup();
+        return;
+      }
       const start = before.length - mention[2].length - 1;
       setInput(input.value.slice(0, start) + item.key + " " + input.value.slice(input.selectionStart),
                start + item.key.length + 1);
@@ -6060,6 +6067,12 @@ input.addEventListener("input", () => {
 });
 input.addEventListener("keydown", (event) => {
   if (composing(event)) return;
+  // While the replacement menu loads, an attempt to pick a file must not submit the draft or move focus.
+  if (fileSuggestPending && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
+      && (event.key === "Tab" || event.key === "Enter")) {
+    event.preventDefault();
+    return;
+  }
   const menu = view.popupItems.length > 0;
   if (!menu && !fileSuggestPending && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
       && (event.key === "Tab" || event.key === "ArrowRight") && window.freehandSuggestions?.accept()) {

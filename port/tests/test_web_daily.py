@@ -236,6 +236,22 @@ def test_slow_file_suggestions_cannot_return_after_the_person_moves_on(daily, cl
     assert daily.eval("input.value") == before
 
 
+def test_file_completion_cannot_insert_an_earlier_match_while_typing(daily):
+    hold_requests(daily, "path.startsWith('/api/files?')")
+    daily.call("Input.insertText", {"text": " @app"})
+    daily.eval("held[0].resolve({files:['app.js']})")
+    daily.wait_for("view.popupItems.length === 1")
+    daily.call("Input.insertText", {"text": "le"})
+    assert daily.eval("fileSuggestPending && $('popup').hidden && !view.popupItems.length")
+    key(daily, "Tab")
+    key(daily, "Enter")
+    assert daily.eval("document.activeElement === input && input.value.endsWith('@apple')")
+    daily.eval("held[1].resolve({files:['apple.txt']})")
+    daily.wait_for("view.popupItems[0]?.key === 'apple.txt'")
+    key(daily, "Tab")
+    assert daily.eval("input.value") == "Unsent daily draft apple.txt "
+
+
 def test_terminal_failure_offers_retry_without_losing_the_draft(daily):
     terminal_requests(daily)
     key(daily, "j", 2)
