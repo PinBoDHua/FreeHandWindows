@@ -1490,8 +1490,11 @@ class Interactive:
         if snap is not None:
             snap.wait()
 
+    def image_limit(self) -> int:
+        return int(self.agent.cfg.get("image_max_bytes") or 4_000_000)
+
     def add_image(self, data: bytes, label: str) -> str:
-        limit = int(self.agent.cfg.get("image_max_bytes") or 4_000_000)
+        limit = self.image_limit()
         if not image_mime(data):
             self.flash(f"{label} is not a png, jpeg, gif or webp image")
             return ""
@@ -1516,7 +1519,11 @@ class Interactive:
         return re.sub(r"\[Image #\d+\] ?", "", text)
 
     def paste_image(self) -> str | None:
-        data = inputs.clipboard_image()
+        try:
+            data = inputs.clipboard_image(self.image_limit())
+        except ValueError as exc:
+            self.flash(f"Clipboard image was not attached ({exc})")
+            return None
         if not data:
             self.flash("No image on the clipboard (" + ("Cmd+V" if sys.platform == "darwin" else "Ctrl+V") + " pastes text)")
             return None
@@ -1526,7 +1533,12 @@ class Interactive:
     def on_paste(self, data: str) -> str:
         path = inputs.image_path(data, self.cwd)
         if path:
-            token = self.add_image(path.read_bytes(), path.name)
+            try:
+                image = inputs.read_image_file(path, self.image_limit())
+            except ValueError as exc:
+                self.flash(f"{path.name} was not attached ({exc})")
+                return data
+            token = self.add_image(image, path.name)
             if token:
                 self.image_paths[len(self.images)] = str(path)
                 return token + " "
@@ -1762,9 +1774,8 @@ class Interactive:
                 label, data = self.images[n]
                 images.append((label, data))
                 labels.append(f"[Image #{n}] {label} · {size_text(len(data))}")
-        found, problems = inputs.find_images(text, self.cwd, int(self.agent.cfg.get("image_max_bytes") or 4_000_000))
-        for path, _ in found:
-            data = path.read_bytes()
+        found, problems = inputs.image_files(text, self.cwd, self.image_limit())
+        for path, data in found:
             images.append((path.name, data))
             labels.append(f"{short_path(path)} · {size_text(len(data))}")
         return text, images, labels, problems

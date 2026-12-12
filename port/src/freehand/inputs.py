@@ -18,8 +18,9 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 from freehand.file_index import PathMatches, git_files
+from freehand.file_response import open_regular_file
 from freehand.runtime import host
-from freehand.runtime.agent import image_part, truncate_middle
+from freehand.runtime.agent import image_mime, image_part, truncate_middle
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
              ".tox", ".next", "target"}
@@ -31,8 +32,9 @@ GENERATED = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_ca
 # names screenshots "Screenshot 2026-11-03 at 11.27.37\u202fAM.png", and a terminal escapes the plain spaces of a
 # dragged-in file but not that one. Windows keeps backslashes (folder separators); POSIX lets a backslash escape
 # the next character, which is how a dragged file's spaces arrive.
-_UNQUOTED_TITLE = (r"(?:[^\s'\"]|[\u00a0\u202f]|\\.)+" if os.name != "nt"
+_UNQUOTED_TITLE = (r"(?:[^\s'\"\\]|[\u00a0\u202f]|\\.)+" if os.name != "nt"
                   else r"(?:[^\s'\"]|\\[ \t]|[\u00a0\u202f])+")
+IMAGE_SUFFIX = re.compile(r"\.(?:png|jpe?g|gif|webp)", re.I)
 IMAGE_RE = re.compile(r"""'([^']+?\.(?:png|jpe?g|gif|webp))'|"([^"]+?\.(?:png|jpe?g|gif|webp))"|"""
                       rf"""({_UNQUOTED_TITLE}\.(?:png|jpe?g|gif|webp))(?=$|[\s,.;:)!?])""", re.I)
 
@@ -50,10 +52,10 @@ def existing(raw: str, cwd: Path) -> Path | None:
     before AM/PM also finds the file macOS wrote with a narrow no-break space there, and the other way round."""
     if os.name == "nt" and re.match(r"^/[A-Za-z]/", raw):       # a Git Bash path: /c/Users/... -> C:/Users/...
         raw = raw[1].upper() + ":" + raw[2:]
-    path = Path(raw).expanduser()
-    path = path if path.is_absolute() else cwd / path
-    # On Windows an offline network share can raise even during an existence check.
-    with contextlib.suppress(OSError):
+    # Offline shares can fail an existence check, and a pasted ~name need not name a local user.
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
+        path = Path(raw).expanduser()
+        path = path if path.is_absolute() else cwd / path
         if path.is_file():
             return path
         for a, b in ((" ", "\u202f"), ("\u202f", " ")):
@@ -189,10 +191,28 @@ class InputCompleter(Completer):
                 yield Completion("@" + path, start_position=-len(word), display=path)
 
 
-def find_images(text: str, cwd: Path, max_bytes: int = 4_000_000) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
-    """Image files named in a message (dragged into the terminal, quoted, or typed). Returns the images that were
-    read, as (path, input_image part), and a note for each named image that could not be attached."""
-    images: list[tuple[Path, dict[str, Any]]] = []
+def read_image_file(path: Path, max_bytes: int) -> bytes:
+    """Validate the open file and return the same bounded bytes that will be attached."""
+    try:
+        with open_regular_file(path.resolve(strict=True)) as (stream, size):
+            if size > max_bytes:
+                raise ValueError("too large")
+            data = stream.read(size + 1)
+    except (OSError, RuntimeError):
+        raise ValueError("could not be read") from None
+    if len(data) != size:
+        raise ValueError("file changed while reading")
+    if not image_mime(data):
+        raise ValueError("not a valid image")
+    return data
+
+
+def image_files(text: str, cwd: Path, max_bytes: int) -> tuple[list[tuple[Path, bytes]], list[str]]:
+    """Find named images without encoding a copy of every attachment while composing the message."""
+    # Avoid trying a whole path pattern at every character of a long paste without image filenames.
+    if not IMAGE_SUFFIX.search(text):
+        return [], []
+    images: list[tuple[Path, bytes]] = []
     problems: list[str] = []
     seen: set[Path] = set()
     for match in IMAGE_RE.finditer(text):
@@ -202,27 +222,25 @@ def find_images(text: str, cwd: Path, max_bytes: int = 4_000_000) -> tuple[list[
             continue
         seen.add(path)
         try:
-            too_large = path.stat().st_size > max_bytes
-        except OSError:
-            too_large = True
-        if too_large:
-            problems.append(f"{path} was not attached (too large)")
-            continue
-        data = path.read_bytes()
-        part = image_part(data) if len(data) <= max_bytes else None
-        if part:
-            images.append((path, part))
-        else:
-            problems.append(f"{path} was not attached ({'too large' if len(data) > max_bytes else 'not a valid image'})")
+            images.append((path, read_image_file(path, max_bytes)))
+        except ValueError as exc:
+            problems.append(f"{path} was not attached ({exc})")
     return images, problems
 
 
-def clipboard_image() -> bytes | None:
+def find_images(text: str, cwd: Path,
+                max_bytes: int = 4_000_000) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
+    """Return named images as input_image parts, plus notes for files that could not be attached."""
+    images, problems = image_files(text, cwd, max_bytes)
+    return [(path, part) for path, data in images if (part := image_part(data))], problems
+
+
+def clipboard_image(max_bytes: int = 4_000_000) -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
     sips); Linux with wl-paste on Wayland or xclip on X11."""
     try:
         if sys.platform == "win32":
-            return _windows_clipboard_image()
+            return _windows_clipboard_image(max_bytes)
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
                 for cls, name in (("PNGf", "clip.png"), ("TIFF", "clip.tiff")):
@@ -236,8 +254,7 @@ def clipboard_image() -> bytes | None:
                             subprocess.run(["sips", "-s", "format", "png", path, "--out", png], capture_output=True,
                                            timeout=10)
                             path = png
-                        data = Path(path).read_bytes()
-                        return data or None
+                        return read_image_file(Path(path), max_bytes)
             return None
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
             types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5).stdout
@@ -254,7 +271,7 @@ def clipboard_image() -> bytes | None:
     return None
 
 
-def _windows_clipboard_image() -> bytes | None:
+def _windows_clipboard_image(max_bytes: int) -> bytes | None:
     """The clipboard's bitmap, saved as PNG by Windows PowerShell (the clipboard is a Win32 STA API, which the
     PowerShell host already is)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -273,7 +290,7 @@ def _windows_clipboard_image() -> bytes | None:
             except (OSError, subprocess.SubprocessError):
                 continue
             if path.is_file():
-                return path.read_bytes() or None
+                return read_image_file(path, max_bytes)
     return None
 
 

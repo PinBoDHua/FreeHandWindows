@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -240,6 +241,31 @@ def test_a_too_large_image_is_not_read_before_it_is_rejected(tmp_path, monkeypat
     monkeypatch.setattr(Path, "read_bytes", guard)
     images, problems = inputs.find_images(f"look at {path}.", tmp_path, max_bytes=10)
     assert images == [] and problems == [f"{path} was not attached (too large)"]
+
+
+@pytest.mark.parametrize("delta", [-1, 1])
+def test_image_files_reject_a_size_change_during_a_bounded_read(tmp_path, monkeypatch, delta):
+    file = tmp_path / "shot.png"
+    file.touch()
+
+    class Stream:
+        def read(self, count):
+            assert count == len(PNG) + 1
+            return (PNG + b"x")[:len(PNG) + delta]
+
+    @contextmanager
+    def changed(path):
+        assert path == file.resolve()
+        yield Stream(), len(PNG)
+
+    monkeypatch.setattr(inputs, "open_regular_file", changed)
+    images, problems = inputs.image_files("shot.png", tmp_path, len(PNG))
+    assert not images and problems == [f"{file} was not attached (file changed while reading)"]
+
+
+def test_pasted_text_without_image_extensions_skips_path_parsing(tmp_path, monkeypatch):
+    monkeypatch.setattr(inputs, "IMAGE_RE", None)
+    assert inputs.image_files("x" * 100_000, tmp_path, 100) == ([], [])
 
 
 @pytest.mark.parametrize("data, limit, reason", [(b"not an image", 100, "not a valid image"), (PNG, 1, "too large")])

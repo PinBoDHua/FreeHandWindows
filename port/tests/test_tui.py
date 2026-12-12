@@ -5,6 +5,7 @@ import io
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -45,6 +46,52 @@ def test_pasted_text_and_images_become_placeholders_that_expand_when_sent(tmp_pa
     assert text.startswith("look line 0\n") and "line 29" in text and "[Image #1]" in text
     assert [label for label, _ in images] == ["shot.png", "clipboard"] and not problems
     assert labels[0].startswith("[Image #1] shot.png")
+
+
+def test_composing_uses_the_validated_image_bytes_without_reopening_or_encoding(tmp_path, monkeypatch):
+    path = tmp_path / "shot.png"
+    path.write_bytes(PNG)
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    original = inputs.open_regular_file
+    opened = []
+
+    @contextmanager
+    def replace_after_read(file):
+        opened.append(file)
+        with original(file) as stream:
+            yield stream
+        file.write_bytes(b"replaced")
+
+    monkeypatch.setattr(inputs, "open_regular_file", replace_after_read)
+    monkeypatch.setattr(inputs, "image_part", None)
+    _, images, _, problems = app.compose("shot.png and shot.png")
+    assert images == [("shot.png", PNG)] and not problems and opened == [path.resolve()]
+
+
+def test_dropped_and_typed_images_report_read_errors_and_preserve_input(tmp_path, monkeypatch):
+    path = tmp_path / "截图 1.png"
+    path.write_bytes(PNG)
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
+    notices = []
+    monkeypatch.setattr(app, "flash", notices.append)
+    raw = f'"{path}"'
+
+    def unavailable(file):
+        raise PermissionError
+
+    monkeypatch.setattr(inputs, "open_regular_file", unavailable)
+    assert app.on_paste(raw) == raw and "could not be read" in notices[-1]
+    text, images, _, problems = app.compose(raw)
+    assert text == raw and not images and "could not be read" in problems[0]
+
+    @contextmanager
+    def oversized(file):
+        yield None, len(PNG)  # Any attempted read fails the test.
+
+    app.agent.cfg["image_max_bytes"] = len(PNG) - 1
+    monkeypatch.setattr(inputs, "open_regular_file", oversized)
+    assert app.on_paste(raw) == raw and "too large" in notices[-1]
+    assert not app.images and not app.image_paths
 
 
 def test_clipboard_image_on_macos(monkeypatch):
