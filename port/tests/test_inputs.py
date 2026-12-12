@@ -5,6 +5,7 @@ import os
 
 import re
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -330,6 +331,32 @@ def test_an_image_path_in_a_message_is_attached(tmp_path):
     parts = srv.requests[0]["input"][-1]["content"]
     assert parts[0]["text"].endswith("what is in shot.png?") and parts[1]["type"] == "input_image"
     assert "shot.png·40bytes" in re.sub(r"\s", "", drv.out)              # long paths wrap; under 1 KB in bytes
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 7, 16, 120, 4000])
+@pytest.mark.parametrize("windows", [True, False])
+def test_streaming_shell_output_preserves_multibyte_characters_crlf_and_truncation(limit, windows):
+    raw = ("开头\r\n进度\r50%\r完成🙂\r\r\n" * 30 + "末尾\r").encode() + b"\xe2\x82"
+    expected = raw.decode("utf-8", "replace")
+    if windows:
+        expected = expected.replace("\r\n", "\n")
+    for width in (1, 3, 20, len(raw)):
+        capture = inputs._ShellOutput(limit, "utf-8", None, windows=windows)
+        for start in range(0, len(raw), width):
+            capture.write(raw[start:start + width])
+            if limit:
+                assert capture.text.tell() <= 2 * limit
+        assert capture.finish() == inputs.truncate_middle(expected, limit, None)
+
+
+def test_large_shell_output_bounds_live_tail_and_keeps_exact_final_text(tmp_path, monkeypatch):
+    script = "import sys; sys.stdout.buffer.write(b'begin' + b'x' * 2000000 + b'end')"
+    monkeypatch.setattr(inputs.host, "shell_command", lambda command: [sys.executable, "-c", script])
+    chunks = []
+    code, text = inputs.run_shell("no shell needed", tmp_path, 11, output=chunks)
+    assert code == 0 and text == "begin\n…[1999997 chars truncated]…\nxxxend"
+    assert sum(map(len, chunks)) <= inputs.LIVE_TAIL_BYTES + 65536
+    assert len(chunks) <= 200 and inputs.shown_so_far(chunks).endswith("xxxend")
 
 
 def test_stopping_a_command_does_not_wait_for_a_descendant_that_holds_its_output(tmp_path):

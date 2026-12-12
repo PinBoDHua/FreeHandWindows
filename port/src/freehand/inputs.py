@@ -1,9 +1,10 @@
 """What the person types: slash-command and @file completion, image paths in a message, and `!command`."""
 from __future__ import annotations
 
+import codecs
 import contextlib
+import io
 import os
-import queue
 import re
 import shutil
 import subprocess
@@ -305,6 +306,51 @@ def image_path(text: str, cwd: Path) -> Path | None:
     return _image_file(raw, cwd, shell_escaped=not quoted)
 
 
+LIVE_TAIL_BYTES = 200_000
+
+
+class _ShellOutput:
+    """Keep the same head, tail and character count as truncating the fully decoded output."""
+
+    def __init__(self, limit: int, encoding: str, live: list[bytes] | None, *, windows: bool) -> None:
+        self.limit = limit
+        self.decoder = codecs.getincrementaldecoder(encoding)("replace")
+        self.windows = windows
+        self.pending_cr = ""
+        self.live = live
+        self.live_size = sum(map(len, live or []))
+        self.text = io.StringIO()
+        self.omitted = 0
+
+    def write(self, chunk: bytes, *, final: bool = False) -> None:
+        if self.live is not None and chunk:
+            self.live.append(chunk)
+            self.live_size += len(chunk)
+            while len(self.live) > 200 or self.live_size - len(self.live[0]) >= LIVE_TAIL_BYTES:
+                self.live_size -= len(self.live.pop(0))
+        text = self.decoder.decode(chunk, final=final)
+        if self.windows:
+            # CRLF and multibyte characters can straddle separate pipe reads.
+            text = self.pending_cr + text
+            self.pending_cr = ""
+            if not final and text.endswith("\r"):
+                self.pending_cr, text = "\r", text[:-1]
+            text = text.replace("\r\n", "\n")
+        self.text.write(text)
+        # Compact in batches so a stream of tiny writes doesn't copy the entire tail on each write.
+        if self.limit > 0 and self.text.tell() > 2 * self.limit:
+            current = self.text.getvalue()
+            head = self.limit // 2
+            self.omitted += len(current) - self.limit
+            self.text = io.StringIO()
+            self.text.write(current[:head])
+            self.text.write(current[-(self.limit - head):])
+
+    def finish(self) -> str:
+        self.write(b"", final=True)
+        return truncate_middle(self.text.getvalue(), self.limit, None, omitted=self.omitted)
+
+
 def run_shell(command: str, cwd: Path, max_chars: int = 40000,
               started: Any = None, output: list[bytes] | None = None,
               cancel: threading.Event | None = None) -> tuple[int, str]:
@@ -313,38 +359,38 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live.
     *cancel* is set by a stop from another thread: the wait ends at once even when a descendant keeps the output pipe
     open (Git Bash's `sleep` survives `taskkill /T` often enough to matter)."""
+    capture = _ShellOutput(max_chars, host.shell_output_encoding(), output, windows=os.name == "nt")
     proc = subprocess.Popen(host.shell_command(command), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, **host.group_kwargs())
     if started:
         started(proc)
-    chunks = output if output is not None else []
-    inbox: queue.Queue[bytes | None] = queue.Queue()
+    done = threading.Event()
+    lock = threading.Lock()
 
     def drain() -> None:
         assert proc.stdout is not None
         try:
             with proc.stdout:
-                while cancel is None or not cancel.is_set():
+                while not done.is_set():
                     chunk = proc.stdout.read1(65536)
                     if not chunk:
                         break
-                    inbox.put(chunk)
+                    with lock:
+                        if done.is_set():
+                            break
+                        capture.write(chunk)
         except (OSError, ValueError):
             pass
         finally:
-            inbox.put(None)
+            done.set()
 
     threading.Thread(target=drain, name="freehand-shell-reader", daemon=True).start()
     try:
-        while cancel is None or not cancel.is_set():
-            try:
-                chunk = inbox.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if chunk is None:
+        while not done.wait(0.1):
+            if cancel is not None and cancel.is_set():
                 break
-            chunks.append(chunk)
         if cancel is not None and cancel.is_set():
+            done.set()
             stop_shell(proc)
             try:
                 proc.wait(timeout=10)
@@ -355,15 +401,14 @@ def run_shell(command: str, cwd: Path, max_chars: int = 40000,
         else:
             proc.wait()                           # the command ended; a background child it left waits as before
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
+        done.set()
         stop_shell(proc)
         raise
-    text = b"".join(chunks).decode(host.shell_output_encoding(), "replace")
-    if os.name == "nt":                        # native Windows programs write CRLF; the screen reads LF
-        text = text.replace("\r\n", "\n")
-    return proc.returncode, truncate_middle(text, max_chars, None)
+    with lock:
+        return proc.returncode, capture.finish()
 
 
-def shown_so_far(chunks: list[bytes], limit: int = 200_000) -> str:
+def shown_so_far(chunks: list[bytes], limit: int = LIVE_TAIL_BYTES) -> str:
     """The end of what a running command has written, as text, for its live tail: a line a progress bar redraws
     with carriage returns as it now stands."""
     text = b"".join(chunks[-200:])[-limit:].decode(host.shell_output_encoding(), "replace").replace("\r\n", "\n")

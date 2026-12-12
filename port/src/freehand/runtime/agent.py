@@ -562,12 +562,13 @@ def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": parts}
 
 
-def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
-    if limit <= 0 or len(text) <= limit:
+def truncate_middle(text: str, limit: int, full_path: str | None, *, omitted: int = 0) -> str:
+    """Include characters already dropped from the middle by a streaming reader in the final count."""
+    if limit <= 0 or (not omitted and len(text) <= limit):
         return text
     head = limit // 2
     tail = limit - head
-    removed = len(text) - head - tail
+    removed = len(text) - head - tail + omitted
     where = f"; full output: {full_path}" if full_path else ""
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
 
