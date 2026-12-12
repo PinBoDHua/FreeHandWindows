@@ -110,8 +110,8 @@ class Terminal:
             command = [executable, "-ls"]
         elif kind == "powershell":
             command = [executable, "-NoLogo", "-Command", "-"]
-            if not power_shell_7:
-                self._encoding = "oem"              # Windows PowerShell uses the system console code page
+            # With redirected handles in a hidden console, pwsh also uses the console code page for stdin/stdout.
+            self._encoding = "oem"
         else:
             command = [executable, "/d", "/q"]
             self._encoding = "oem"

@@ -56,9 +56,10 @@ description tells the model so. Install Git for Windows for POSIX commands (`ls`
 nohup, …). `FREEHAND_SHELL=bash|powershell|cmd` chooses explicitly. When Bash is explicitly selected, commands
 report missing Bash and point to `FREEHAND_BASH`.
 
-Command output is decoded in the shell's own encoding: Git Bash and PowerShell 7 write UTF-8, while Windows
-PowerShell 5.1 and cmd.exe use the console OEM code page. Non-ASCII output, localised error messages and file names
-therefore reach the model intact, and the live tail of a running command uses the same decoding.
+Git Bash command output uses UTF-8. For commands in a hidden Windows console and for the line-mode terminal,
+Freehand uses the console OEM code page for PowerShell 7, Windows PowerShell 5.1 and cmd.exe. If your code page
+cannot represent a character in a line-mode command, try a Git Bash tab or **Open console**. The interactive
+ConPTY terminal uses UTF-8 for every shell.
 
 Commands get a process group of their own (and a hidden console), so a timeout or **Esc** stops the command and every
 child it started (`taskkill /T /F`). The session's environment is filtered as on other platforms;

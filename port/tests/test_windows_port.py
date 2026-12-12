@@ -214,6 +214,26 @@ def test_line_terminal_runs_commands_terminated_by_browser_enter(tmp_path, monke
         terminal.close()
 
 
+@pytest.mark.parametrize("profile", ["powershell", "pwsh"])
+def test_line_powershell_round_trips_the_hidden_consoles_code_page(tmp_path, monkeypatch, profile):
+    from freehand.terminals import Terminal, windows_terminal_profiles
+
+    selected = windows_terminal_profiles(tmp_path).get(profile)
+    if not selected:
+        pytest.skip(f"{profile} unavailable")
+    monkeypatch.setattr(host, "conpty_supported", lambda: False)
+    sample = "中文éあ".encode("oem", "replace").decode("oem")
+    terminal = Terminal(tmp_path, "owner", selected)
+    try:
+        terminal.write(f"[Console]::WriteLine('roundtrip-{sample}')\r")
+        terminal.write("exit\r")
+        assert terminal.process.wait(timeout=15) == 0
+        wait_until(lambda: terminal.process.stdout.closed, what="PowerShell output to drain")
+        assert f"roundtrip-{sample}\r\n" in terminal.read()["output"]
+    finally:
+        terminal.close()
+
+
 def test_selected_git_bash_starts_in_the_workspace_with_its_own_environment(tmp_path, monkeypatch):
     from freehand.terminals import Terminal, windows_terminal_profiles
 
