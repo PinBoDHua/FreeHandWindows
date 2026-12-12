@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 import pytest
 
-from freehand import session, workbench, workbench_state
+from freehand import server, session, workbench, workbench_state
 from freehand.runtime import auth
 from freehand.snapshots import SnapshotError
 from repl_driver import wait_until
@@ -54,7 +54,7 @@ def test_the_external_console_starts_in_its_own_sessions_workspace(client, monke
 
     sid = create(client)
     calls = []
-    monkeypatch.setattr(host, "shell", lambda: ("cmd", "cmd.exe"))
+    monkeypatch.setattr(host, "shell", lambda cwd=None: ("cmd", "cmd.exe"))
     monkeypatch.setattr(subprocess, "Popen", lambda argv, **options: calls.append((argv, options)))
     status, body = post(client, "terminal-external", sid)
     assert status == 200 and body["ok"]
@@ -788,15 +788,34 @@ def test_editor_argv_and_busy_folder_writes(client, monkeypatch):
     c = client.hub.controller(sid)
     (c.cwd / "a space.py").write_text("pass\n")
     calls = []
+    monkeypatch.setattr(workbench.host, "resolve_program", lambda name, cwd: "installed/" + name)
     monkeypatch.setattr(workbench, "run", lambda cwd, args, timeout=20: calls.append(args) or "")
     assert post(client, "editor", sid, editor="code", path="a space.py", line=7)[0] == 200
-    assert calls == [["code", "--goto", str(c.cwd / "a space.py") + ":7"]]
+    assert calls == [["installed/code", "--goto", str(c.cwd / "a space.py") + ":7"]]
+    assert post(client, "editor", sid, editor="zed", path="a space.py", line=7)[0] == 200
+    assert calls[-1] == ["installed/zed", str(c.cwd / "a space.py")]
     assert post(client, "editor", sid, editor="arbitrary-executable")[0] == 400
     c.busy = True
     try:
         assert post(client, "save-as", sid, path="a space.py", destination=str(c.cwd.parent / "out"))[0] == 409
     finally:
         c.busy = False
+
+
+def test_editor_lookup_failure_is_actionable_on_both_routes(client, monkeypatch):
+    sid = create(client)
+    cwd = client.hub.controller(sid).cwd
+    (cwd / "sample.py").touch()
+
+    def missing(name, folder):
+        assert name == "code" and folder == cwd
+        raise FileNotFoundError
+
+    monkeypatch.setattr(workbench.host, "resolve_program", missing)
+    monkeypatch.setattr(server, "sys", SimpleNamespace(platform="win32"))
+    for status, data in (post(client, "editor", sid, editor="code", path="sample.py"),
+                         client.request(f"/api/sessions/{sid}/file-action", {"action": "editor", "path": "sample.py"})):
+        assert status == 409 and "PATH" in data["error"]
 
 
 def test_app_inbox_keeps_outcomes_and_usage_is_local(client):

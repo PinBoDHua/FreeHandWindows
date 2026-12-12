@@ -564,14 +564,14 @@ def copy_to_clipboard(text: str, output: Any) -> None:
     """The system clipboard (the Windows API; pbcopy, xclip or wl-copy elsewhere); otherwise OSC 52, which asks the
     terminal itself (also over ssh). A classic Windows console ignores OSC 52, so the API is what makes Copy work."""
     import base64
-    import shutil
     import subprocess
     if host.set_clipboard_text(text):
         return
     for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
-        if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
+        executable = host.path_executable(cmd[0])
+        if executable and not os.environ.get("SSH_CONNECTION"):
             try:
-                subprocess.run(cmd, input=text.encode(), timeout=2, check=True)
+                subprocess.run([executable, *cmd[1:]], input=text.encode(), timeout=2, check=True)
                 return
             except (OSError, subprocess.SubprocessError):
                 break
@@ -854,7 +854,12 @@ class InputArea:
         fd, path = tempfile.mkstemp(prefix="freehand-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        argv = editor_command(path, text)
+        try:
+            argv = editor_command(path, text)
+        except (OSError, ValueError):
+            os.unlink(path)
+            self.flash("Could not find the editor. Check $VISUAL or $EDITOR.", 4.0)
+            return
         out = self.app.output
 
         def run() -> int | None:

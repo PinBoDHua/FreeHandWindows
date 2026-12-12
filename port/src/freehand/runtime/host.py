@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
+from itertools import chain
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 IS_WINDOWS = os.name == "nt"
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -80,23 +81,46 @@ def _windows_path() -> Iterator[Path]:
             yield path
 
 
-def path_executable(name: str, cwd: Path | None = None) -> str | None:
-    """Find a system tool on PATH without Windows' implicit search of the current directory."""
-    if not IS_WINDOWS:
-        return shutil.which(name)
+def _windows_executable(candidates: Iterable[Path], cwd: Path | None = None) -> str | None:
+    """Exclude both the launch folder and the requested workspace, including aliases of either."""
     excluded = {Path.cwd().resolve()}
     if cwd is not None:
         excluded.add(cwd.resolve())
-    for directory in _windows_path():
-        candidate = directory / (name + ".exe")
+    for candidate in candidates:
+        if not candidate.is_absolute() or str(candidate).startswith("\\\\"):
+            continue
         try:
-            if candidate.is_file() and directory.resolve() not in excluded:
+            if candidate.is_file() and candidate.parent.resolve() not in excluded:
                 resolved = candidate.resolve(strict=True)
-                if resolved.parent not in excluded:
+                if resolved.parent not in excluded and not str(resolved).startswith("\\\\"):
                     return str(resolved)
         except (OSError, RuntimeError):
             continue
     return None
+
+
+def path_executable(name: str, cwd: Path | None = None) -> str | None:
+    """System tools such as Git and PowerShell must be native executables on Windows."""
+    if not IS_WINDOWS:
+        return shutil.which(name)
+    return _windows_executable((directory / (name + ".exe") for directory in _windows_path()), cwd)
+
+
+def find_program(name: str, cwd: Path | None = None, *, extra_dirs: Iterable[Path] = ()) -> str | None:
+    """Search for a command, including Windows batch shims, in PATH order."""
+    if not IS_WINDOWS:
+        return shutil.which(name)
+    if not name:
+        return None
+    if os.path.dirname(name):
+        # A path supplied by the person is explicit, even when relative (e.g. .\tools\editor.cmd).
+        path = os.path.abspath(name)
+        return shutil.which(path) or (path if Path(path).is_file() else None)
+    extensions = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").lower().split(os.pathsep)
+    supported = (".com", ".exe", ".bat", ".cmd")
+    names = [name] if name.lower().endswith(supported) else [name + ext for ext in extensions if ext in supported]
+    directories = chain(_windows_path(), extra_dirs)
+    return _windows_executable((folder / file for folder in directories for file in names), cwd)
 
 
 def git_command(*args: str, cwd: Path | None = None) -> list[str]:
@@ -107,23 +131,20 @@ def git_command(*args: str, cwd: Path | None = None) -> list[str]:
     return [executable, "-c", "core.fsmonitor=false", *args]
 
 
-def bash_path() -> str | None:
+def bash_path(cwd: Path | None = None) -> str | None:
     """The POSIX bash the tool should use, or None. WSL's launcher is not one: its paths are the VM's, not these."""
     explicit = os.environ.get("FREEHAND_BASH")
     if explicit:
-        found = explicit if Path(explicit).is_file() else shutil.which(explicit)
+        if IS_WINDOWS:
+            found = find_program(explicit, cwd)
+        else:
+            found = explicit if Path(explicit).is_file() else shutil.which(explicit)
         return found if found and not _WSL_BASH.search(found) else None
     if IS_WINDOWS:
-        for directory in _windows_path():
-            candidate = directory / "bash.exe"
-            if not _WSL_BASH.search(str(candidate)) and candidate.is_file():
-                return str(candidate)
-        for candidate in _git_bash_candidates():
-            return str(candidate)
+        candidates = chain((directory / "bash.exe" for directory in _windows_path()), _git_bash_candidates())
+        return _windows_executable((p for p in candidates if not _WSL_BASH.search(str(p))), cwd)
     # A POSIX host with no bash still has sh, whose -l and -c flags suffice for the tool.
-    if not IS_WINDOWS:
-        return shutil.which("bash") or shutil.which("sh") or "/bin/sh"
-    return None
+    return shutil.which("bash") or shutil.which("sh") or "/bin/sh"
 
 
 def winpty_path() -> str | None:
@@ -131,14 +152,7 @@ def winpty_path() -> str | None:
     (mintty/Git Bash), where prompt_toolkit's Windows backend cannot draw by itself."""
     if not IS_WINDOWS:
         return None
-    found = shutil.which("winpty")
-    if found:
-        return found
-    for bash in _git_bash_candidates():
-        candidate = Path(bash).with_name("winpty.exe")
-        if candidate.is_file():
-            return str(candidate)
-    return None
+    return path_executable("winpty") or _windows_executable(p.with_name("winpty.exe") for p in _git_bash_candidates())
 
 
 _FILE_TYPE_PIPE = 3
@@ -221,10 +235,10 @@ def reexec_under_winpty(argv: list[str]) -> int | None:
     return subprocess.call([winpty, *executable, *argv], env={**os.environ, "FREEHAND_WINPTY": "1"})
 
 
-def powershell_path(*, windows_only: bool = False) -> str | None:
+def powershell_path(cwd: Path | None = None, *, windows_only: bool = False) -> str | None:
     """PowerShell 7 when installed, else Windows PowerShell."""
     for name in (("powershell",) if windows_only else ("pwsh", "powershell")):
-        found = shutil.which(name)
+        found = path_executable(name, cwd)
         if found:
             return found
     if IS_WINDOWS:
@@ -236,32 +250,39 @@ def powershell_path(*, windows_only: bool = False) -> str | None:
     return None
 
 
-def shell() -> tuple[str, str]:
+def cmd_path() -> str:
+    configured = os.environ.get("COMSPEC")
+    if configured and Path(configured).is_absolute():
+        return configured
+    return str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "cmd.exe")
+
+
+def shell(cwd: Path | None = None) -> tuple[str, str]:
     """(kind, executable) of the shell the bash tool runs. `FREEHAND_SHELL` overrides the choice: bash, powershell,
     pwsh or cmd. On native Windows bash means Git for Windows' POSIX shell, never WSL: the workdir and the files the
     model edits stay the ones on this side of the VM boundary."""
     choice = (os.environ.get("FREEHAND_SHELL") or "").strip().lower()
     if choice in ("bash", "sh", "git-bash", "gitbash"):
-        found = bash_path()
+        found = bash_path(cwd)
         if found:
             return ("bash" if not _is_plain_sh(found) else "sh"), found
         return "bash", ""
     elif choice in ("powershell", "pwsh"):
-        found = powershell_path()
+        found = powershell_path(cwd)
         if found:
             return "powershell", found
     elif choice in ("cmd", "cmd.exe"):
-        return "cmd", os.environ.get("COMSPEC") or "cmd.exe"
+        return "cmd", cmd_path() if IS_WINDOWS else os.environ.get("COMSPEC") or "cmd.exe"
     if not IS_WINDOWS:
         found = bash_path() or "/bin/sh"
         return ("sh" if _is_plain_sh(found) else "bash"), found
-    found = bash_path()
+    found = bash_path(cwd)
     if found:
         return ("sh" if _is_plain_sh(found) else "bash"), found
-    found = powershell_path()
+    found = powershell_path(cwd)
     if found:
         return "powershell", found
-    return "cmd", os.environ.get("COMSPEC") or "cmd.exe"
+    return "cmd", cmd_path()
 
 
 def _is_plain_sh(path: str) -> bool:
@@ -405,7 +426,7 @@ def command_runner(command: str, cwd: Path, private: tuple[Path, ...]) -> Iterat
         project == path or project in path.parents or path in project.parents for path in private
     ):
         raise IsolationError("Select a local workspace outside Freehand's state directory for isolated commands.")
-    docker = next((p / "docker.exe" for p in _windows_path() if (p / "docker.exe").is_file()), None)
+    docker = path_executable("docker", project)
     if docker is None:
         raise IsolationError("Isolated commands require Docker Desktop's Linux engine and docker.exe on PATH.")
     target = to_posix_path(project)
@@ -498,7 +519,7 @@ def group_kwargs(*, new_group: bool = True, no_window: bool = True) -> dict[str,
 
 def _taskkill(pid: int, force: bool) -> None:
     executable = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
-    argv = [str(executable) if executable.is_file() else "taskkill", "/PID", str(pid), "/T"]
+    argv = [str(executable), "/PID", str(pid), "/T"]
     if force:
         argv.append("/F")
     with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -723,19 +744,21 @@ def read_text_retry(path: Path | str, encoding: str = "utf-8", *, timeout: float
             time.sleep(0.01)
 
 
-def resolve_program(command: str) -> str:
-    """A program name as the OS will start it. On Windows `code`, `npx` and an editor on PATH are often a .cmd shim,
-    which CreateProcess cannot start by name: shutil.which finds the shim (and the PATH entry, as before, elsewhere)."""
-    found = shutil.which(command)
-    if found or not IS_WINDOWS or command.lower() not in ("bash", "bash.exe", "sh", "sh.exe"):
+def resolve_program(command: str, cwd: Path | None = None) -> str:
+    """Never pass an unresolved name back to CreateProcess, which would search the launch folder again."""
+    if IS_WINDOWS and command.lower() in ("bash", "bash.exe"):
+        found = bash_path(cwd)
+    else:
+        found = find_program(command, cwd)
+    if found or not IS_WINDOWS:
         return found or command
-    bash = bash_path()
-    if not bash:
-        return command
-    if command.lower().startswith("bash"):
-        return bash
-    alternate = Path(bash).with_name("sh.exe")
-    return str(alternate) if alternate.is_file() else command
+    if command.lower() in ("sh", "sh.exe"):
+        bash = bash_path(cwd)
+        if bash:
+            alternate = _windows_executable([Path(bash).with_name("sh.exe")], cwd)
+            if alternate:
+                return alternate
+    raise FileNotFoundError("Program not found. Check PATH or specify the path to the executable.")
 
 
 def set_clipboard_text(text: str) -> bool:

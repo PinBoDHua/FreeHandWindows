@@ -859,7 +859,7 @@ class Workbench:
             selected = None
             if (profile := data.get("profile")) is not None:
                 require(isinstance(profile, str), "Choose an available terminal profile.")
-                selected = windows_terminal_profiles().get(profile)
+                selected = windows_terminal_profiles(cwd).get(profile)
                 require(selected, "Choose an available terminal profile.")
             term = Terminal(cwd, c.dir.name, selected)
             term.name = name[:60] if isinstance(name, str) else ""
@@ -883,7 +883,7 @@ class Workbench:
             require(sys.platform == "win32", "This action is available on Windows.", 409)
             require(not self.closing, "The local service is closing.", 409)
             selected = (self.session_terminal(c.dir.name, data["id"]).windows_shell if "id" in data else None)
-            selected = selected or host.shell()
+            selected = selected or host.shell(cwd)
             subprocess.Popen(host.interactive_shell_command(selected), cwd=cwd,
                              creationflags=subprocess.CREATE_NEW_CONSOLE, env=windows_terminal_env(selected[0]),
                              close_fds=True)
@@ -893,10 +893,13 @@ class Workbench:
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
             target = inside(cwd, data.get("path") or ".")
             line = int(data.get("line") or 1)
-            editor = host.resolve_program(editor)     # on Windows `code` and `zed` may be .cmd shims
-            args = [editor, str(target)]
+            try:
+                executable = host.resolve_program(editor, cwd)
+            except OSError:
+                raise WorkbenchError(f"Could not find {editor}. Check that it is installed and on PATH.", 409) from None
+            args = [executable, str(target)]
             if target.is_file() and editor != "zed":
-                args = [editor, "--goto", f"{target}:{max(1, line)}"]
+                args = [executable, "--goto", f"{target}:{max(1, line)}"]
             run(cwd, args)
             return {"ok": True}
         if action in ("save-as", "promote"):

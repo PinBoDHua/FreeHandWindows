@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -25,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__
-from freehand.runtime import auth
+from freehand.runtime import auth, host
 
 CODEX_TIMEOUT_S = 15
 INSTALL_TIMEOUT_S = 300
@@ -40,11 +39,14 @@ _lock = threading.Lock()
 def find_codex() -> str | None:
     """The Codex CLI: on PATH, or where npm puts global programs, which a server started from the desktop (with the
     short PATH of a graphical session) would not find by PATH alone."""
-    found = shutil.which("codex")
+    if host.IS_WINDOWS:
+        appdata = os.environ.get("APPDATA")
+        return host.find_program("codex", extra_dirs=[Path(appdata) / "npm"] if appdata else [])
+    found = host.find_program("codex")
     if found:
         return found
     places = [Path.home() / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
-    node = shutil.which("node")
+    node = host.path_executable("node")
     if node:
         places.insert(0, Path(os.path.realpath(node)).parent)
     for place in places:
@@ -54,10 +56,10 @@ def find_codex() -> str | None:
 
 
 def find_npm() -> str | None:
-    found = shutil.which("npm")
-    if found:
+    found = host.find_program("npm")
+    if found or host.IS_WINDOWS:
         return found
-    node = shutil.which("node")
+    node = host.path_executable("node")
     beside = Path(os.path.realpath(node)).parent / "npm" if node else None
     return str(beside) if beside and os.access(beside, os.X_OK) else None
 

@@ -155,6 +155,7 @@ def test_native_browser_and_editor_actions_are_explicit_and_type_checked(client,
         assert client.request(at, {'path': path, 'action': 'editor', 'editor': editor})[0] == 200
         assert launches[-1][0] == ['/usr/bin/open', '-a', app, str(folder / data['name'])]
     monkeypatch.setattr(server, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(server.host, 'resolve_program', lambda name, cwd: name)
     for editor in ('code', 'cursor', 'windsurf', 'zed'):
         assert client.request(at, {'path': path, 'action': 'editor', 'editor': editor})[0] == 200
         assert seen[-1] == [editor, str(folder / data['name'])]

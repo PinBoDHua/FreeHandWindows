@@ -101,14 +101,13 @@ class Stdio:
         value = str if spec.get("_literal") else expand
         env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
-        # CreateProcess does not apply PATHEXT: a bare `npx` (a .cmd shim) is on PATH but cannot be started by name.
-        if argv:
-            argv[0] = host.resolve_program(argv[0])
         try:
+            argv[0] = host.resolve_program(argv[0], Path(spec["cwd"]) if spec.get("cwd") else None)
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=spec.get("cwd") or None, **host.group_kwargs())
         except OSError as exc:
-            raise McpError(f"could not start `{' '.join(argv)}` ({exc.strerror or exc})") from None
+            # Arguments may contain credentials. Only identify the program in diagnostics.
+            raise McpError(f"could not start `{argv[0]}` ({exc.strerror or exc})") from None
         # A .cmd shim's real server is a grandchild; the job keeps it findable (and killable) however the shim exits.
         self.job = host.ProcessJob()
         self.job.assign(self.proc)

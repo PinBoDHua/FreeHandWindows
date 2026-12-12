@@ -57,7 +57,7 @@ def test_find_git_bash_next_to_git_on_path(tmp_path, monkeypatch):
 
 def test_explicit_bash_does_not_switch_to_powershell(monkeypatch):
     monkeypatch.setenv("FREEHAND_SHELL", "bash")
-    monkeypatch.setattr(host, "bash_path", lambda: None)
+    monkeypatch.setattr(host, "bash_path", lambda cwd=None: None)
     assert host.shell() == ("bash", "")
     with pytest.raises(FileNotFoundError, match="Bash was selected"):
         host.shell_command("echo hello")
@@ -501,6 +501,60 @@ def test_a_bare_program_name_resolves_to_its_windows_batch_shim(tmp_path, monkey
     assert os.path.normcase(host.resolve_program("myeditor")) == os.path.normcase(str(shim))
 
 
+def test_windows_program_lookup_respects_pathext_and_skips_working_folders(tmp_path, monkeypatch):
+    launch, project, tools = (tmp_path / name for name in ("launch", "项目", "installed tools"))
+    for folder in (launch, project, tools, launch / "relative"):
+        folder.mkdir()
+        (folder / "helper.cmd").touch()
+        (folder / "helper.exe").touch()
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("PATH", os.pathsep.join(("", ".", "relative", str(launch), str(project), f'"{tools}"')))
+    monkeypatch.setenv("PATHEXT", ".CMD;.EXE")
+    assert Path(host.resolve_program("helper", project)) == tools / "helper.cmd"
+    assert Path(host.resolve_program("helper.exe", project)) == tools / "helper.exe"
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    assert Path(host.resolve_program("helper", project)) == tools / "helper.exe"
+    assert Path(host.resolve_program(r".\helper.cmd")) == launch / "helper.cmd"
+    monkeypatch.setenv("PATH", os.pathsep.join((".", str(launch), str(project))))
+    with pytest.raises(FileNotFoundError):
+        host.resolve_program("helper", project)
+
+
+def test_windows_shells_and_helpers_ignore_local_names(tmp_path, monkeypatch):
+    from freehand import limits, terminals
+
+    project = tmp_path / "project"
+    tools = tmp_path / "installed tools"
+    for folder in (project, tools):
+        folder.mkdir()
+        for name in ("pwsh.exe", "powershell.exe", "winpty.exe", "codex.cmd", "npm.cmd", "bash.exe"):
+            (folder / name).touch()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(project), str(tools))))
+    monkeypatch.delenv("FREEHAND_BASH", raising=False)
+    monkeypatch.delenv("COMSPEC", raising=False)
+    assert Path(host.winpty_path()) == tools / "winpty.exe"
+    assert Path(host.powershell_path()) == tools / "pwsh.exe"
+    profiles = terminals.windows_terminal_profiles()
+    for profile, file in (("pwsh", "pwsh.exe"), ("powershell", "powershell.exe"), ("bash", "bash.exe")):
+        assert Path(profiles[profile][1]) == tools / file
+    assert Path(profiles["cmd"][1]).is_absolute()
+    assert Path(limits.find_codex()) == tools / "codex.cmd"
+    assert Path(limits.find_npm()) == tools / "npm.cmd"
+
+
+def test_mcp_missing_program_never_retries_by_name(tmp_path, monkeypatch):
+    from freehand import mcp
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    (tmp_path / "my-server.cmd").touch()
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+    with pytest.raises(mcp.McpError, match="could not start") as error:
+        mcp.Stdio({"command": "my-server", "args": ["--private-option"]})
+    assert "private-option" not in str(error.value)
+
+
 def test_git_output_is_decoded_as_utf8_on_a_python_with_a_legacy_locale(tmp_path):
     """The installed 3.12 CLI and CI run with the ANSI code page; git writes UTF-8 paths."""
     work = tmp_path / "椤圭洰璇存槑"
@@ -761,7 +815,7 @@ def test_windows_line_terminal_bounds_input_when_the_child_is_not_reading(tmp_pa
         return popen([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
 
     monkeypatch.setattr(host, "conpty_supported", lambda: False)
-    monkeypatch.setattr(host, "shell", lambda: ("bash", sys.executable))
+    monkeypatch.setattr(host, "shell", lambda cwd=None: ("bash", sys.executable))
     monkeypatch.setattr(terminals, "subprocess", SimpleNamespace(Popen=start_child, PIPE=subprocess.PIPE,
                         STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired))
     terminal = terminals.Terminal(tmp_path, "owner")

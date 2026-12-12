@@ -163,6 +163,11 @@ A stdio server command may be a `.cmd` or `.bat` shim (the documented `npx` is o
 `PATH` and `PATHEXT` before starting it, because CreateProcess cannot start the bare name. The same resolution is used
 for the editors the file actions open (`code`, `cursor`, `windsurf`, `zed`).
 
+For a bare command name, Freehand searches absolute local directories on `PATH`, skipping the launch directory
+and the working folder passed to the lookup. Windows shims can use `.com`, `.exe`, `.bat` or `.cmd` in `PATHEXT`
+order. If a tool is missing, add its installation folder to `PATH` and restart Freehand. To run a local MCP
+server intentionally, configure its full path. Freehand omits command arguments from startup error messages.
+
 ## Desktop app
 
 The Windows targets are an NSIS installer and a portable executable:

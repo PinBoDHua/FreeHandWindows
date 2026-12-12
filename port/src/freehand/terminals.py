@@ -7,7 +7,6 @@ import os
 import queue
 import re
 import select
-import shutil
 import signal
 import struct
 import subprocess
@@ -25,14 +24,14 @@ OUTPUT_LIMIT = 1_000_000
 INPUT_LIMIT = 65_536
 
 
-def windows_terminal_profiles() -> dict[str, tuple[str, str]]:
+def windows_terminal_profiles(cwd: Path | None = None) -> dict[str, tuple[str, str]]:
     if os.name != "nt":
         return {}
     candidates = (
-        ("bash", "bash", host.bash_path()),
-        ("pwsh", "powershell", shutil.which("pwsh")),
-        ("powershell", "powershell", host.powershell_path(windows_only=True)),
-        ("cmd", "cmd", shutil.which(os.environ.get("COMSPEC") or "cmd.exe")),
+        ("bash", "bash", host.bash_path(cwd)),
+        ("pwsh", "powershell", host.path_executable("pwsh", cwd)),
+        ("powershell", "powershell", host.powershell_path(cwd, windows_only=True)),
+        ("cmd", "cmd", host.cmd_path()),
     )
     return {profile: (kind, executable) for profile, kind, executable in candidates if executable}
 
@@ -88,7 +87,7 @@ class Terminal:
             os.close(slave)
 
     def _start_windows(self, cwd: Path) -> None:
-        self.windows_shell = self.windows_shell or host.shell()
+        self.windows_shell = self.windows_shell or host.shell(cwd)
         kind, executable = self.windows_shell
         power_shell_7 = kind == "powershell" and Path(executable).stem.lower() == "pwsh"
         self.profile = "pwsh" if power_shell_7 else "bash" if kind == "sh" else kind

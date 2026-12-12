@@ -376,7 +376,8 @@ def test_the_editor_opens_at_the_end_of_what_is_typed(tmp_path, monkeypatch):
         monkeypatch.setenv("VISUAL", str(exe))
         assert tui.editor_command("/tmp/x.md", "first\nabcde") == [str(exe), arg, "/tmp/x.md"]
     monkeypatch.setenv("VISUAL", "code --wait")
-    assert tui.editor_command("/tmp/x.md", "a") == ["code", "--wait", "/tmp/x.md"]
+    monkeypatch.setattr(tui.host, "resolve_program", lambda name: "installed/" + name)
+    assert tui.editor_command("/tmp/x.md", "a") == ["installed/code", "--wait", "/tmp/x.md"]
 
 
 # ---- 9. the footer and shell mode ------------------------------------------------------------------------------------

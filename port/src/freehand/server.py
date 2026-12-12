@@ -251,7 +251,8 @@ def file_preview(path: Path) -> dict[str, Any]:
     return {**info, "kind": "html" if info["can_browse"] else "text", "size": len(data), "text": text}
 
 
-def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor: str = "code") -> None:
+def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor: str = "code",
+                       cwd: Path | None = None) -> None:
     info = linked_file_info(path)
     if action not in ("open", "reveal", "preview", "browser", "editor"):
         raise ApiError(400, "Unknown file action.")
@@ -267,12 +268,15 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     if action == "editor":
         apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
         # GUI installations on macOS need not install the optional shell command.
-        args = (["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin"
-                else [host.resolve_program(editor), str(path)])          # Windows: a bare `code` is a .cmd shim
+        try:
+            args = (["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin"
+                    else [host.resolve_program(editor, cwd), str(path)])
+        except OSError:
+            raise ApiError(409, f"Could not find {apps[editor]}. Check that it is installed and on PATH.") from None
     elif sys.platform == "darwin":
         args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
     elif sys.platform == "win32":
-        args = ["explorer.exe", "/select,", str(path)]
+        args = [str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe"), "/select,", str(path)]
     else:
         args = ["xdg-open", str(path.parent) if action == "reveal" else target]
     try:
@@ -1396,7 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = linked_file(c, data.get("path", ""))
                 action = str(data.get("action", ""))
                 url = hub.html_previews.url(path) if action == "browser" and path.suffix.lower() in HTML_FILES else ""
-                linked_file_action(path, action, browser_url=url, editor=str(data.get("editor", "code")))
+                linked_file_action(path, action, browser_url=url, editor=str(data.get("editor", "code")), cwd=c.cwd)
                 return {"ok": True}
             if action == "message":
                 images = []

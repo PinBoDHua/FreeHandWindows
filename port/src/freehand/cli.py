@@ -1140,7 +1140,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         clip = ("osascript" if sys.platform == "darwin"
                 else shutil.which("wl-paste") or shutil.which("xclip") or "none")
-    row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if shutil.which('node') else 'no'}")
+    row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if host.path_executable('node') else 'no'}")
     if sys.platform == "win32":
         working = False
         if host.conpty_supported():

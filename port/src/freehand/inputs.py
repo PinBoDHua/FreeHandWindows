@@ -280,7 +280,7 @@ def _windows_clipboard_image() -> bytes | None:
         script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
                   "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
                   f"if ($img -ne $null) {{ $img.Save('{quoted}', [System.Drawing.Imaging.ImageFormat]::Png) }}")
-        for executable in (shutil.which("powershell"), shutil.which("pwsh")):
+        for executable in (host.powershell_path(windows_only=True), host.path_executable("pwsh")):
             if not executable:
                 continue
             try:
