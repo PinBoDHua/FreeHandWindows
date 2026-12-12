@@ -2074,9 +2074,11 @@ function drawHistoryPage(data, turns, id, current) {
     older.disabled = true;
     try {
       const next = turns + historyPageSize;
-      const state = view.state;
+      // The stream's initial hello replaces the state object without changing the transcript.
+      const sequence = view.seq;
       const page = await api(`/api/sessions/${id}?history_turns=${next}`);
-      if (!current() || view.session !== id || !older.isConnected || view.state !== state || atWork(page.state)) return;
+      if (!current() || view.session !== id || !older.isConnected || view.seq !== sequence
+          || atWork(view.state) || atWork(page.state)) return;
       const distance = log.scrollHeight - log.scrollTop;
       drawHistoryPage(page, next, id, current);
       view.stuck = false;

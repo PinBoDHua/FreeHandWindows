@@ -216,7 +216,7 @@ class Controller:
         self.lock = threading.RLock()
         self.busy = False
         self.stopping = False
-        self._interrupted_event: dict[str, Any] | None = None
+        self._final_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
         self.queued: list[str] = []
         self.waiting: list[dict[str, Any]] = []
@@ -641,11 +641,13 @@ class Controller:
                 self.waiting.clear()
                 self.deferred.clear()
                 problem = self.apply_pending()
+                # Both "Stopped" and "Try again" allow an immediate rewind. Finish cleanup before either appears.
+                final, self._final_event = self._final_event, None
+                if final is not None:
+                    self.retry = self.transport_notice = None
                 state = self.state()
-                # A visible "Stopped" receipt must mean rewind is safe, not that cleanup is still busy.
-                stopped, self._interrupted_event = self._interrupted_event, None
-                if stopped is not None:
-                    self.emit({**stopped, "state": state})
+                if final is not None:
+                    self.emit({**final, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
 
     def apply_pending(self) -> str | None:
@@ -720,9 +722,9 @@ class Controller:
             if ready.is_set() and self._turn_tools > 0:
                 self.report_changes(snap.get("commit"))
             # the person's own messages as typed go back to the input (not_sent also holds shared `!` output)
-            self._interrupted_event = {"type": "turn_end", "status": "interrupted", "summary": "",
-                                       "not_sent": dropped, "give_back": list(self.queued),
-                                       "returned_images": returned_images, "kept": bool(kept)}
+            self._final_event = {"type": "turn_end", "status": "interrupted", "summary": "",
+                                 "not_sent": dropped, "give_back": list(self.queued),
+                                 "returned_images": returned_images, "kept": bool(kept)}
             return False
         except SessionBusy:
             ready.wait()
@@ -735,15 +737,19 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
+            self._final_event = {"type": "turn_end", "status": "error", "summary": repr(exc)}
             return False
         finally:
             self.agent.tools_gate = None
         ready.wait()
         self.report_changes(snap.get("commit"))
         elapsed_s = round(time.time() - t0, 1)
-        self.emit({"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                   "elapsed_s": elapsed_s})
+        event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
+                 "elapsed_s": elapsed_s}
+        if status == "error":
+            self._final_event = event
+        else:
+            self.emit(event)
         hooks.run_event("post_turn", {"session": self.dir.name, "cwd": str(self.cwd), "status": status,
                                       "elapsed_s": elapsed_s}, cwd=self.cwd, blocking=False)
         if status in ("replied", "done") and not self.titling and session.auto_titles():

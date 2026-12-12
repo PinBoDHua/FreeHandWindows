@@ -252,6 +252,22 @@ def test_file_completion_cannot_insert_an_earlier_match_while_typing(daily):
     assert daily.eval("input.value") == "Unsent daily draft apple.txt "
 
 
+@pytest.mark.parametrize("new_message", [False, True])
+def test_loading_older_messages_survives_a_greeting_but_preserves_newer_messages(daily, new_message):
+    hold_requests(daily, "path.includes('history_turns=')")
+    daily.eval("drawHistoryPage({history:[], older_history:true}, 24, view.session, () => true); "
+               "log.querySelector('.older-history').click()")
+    daily.wait_for("held.length === 1")
+    daily.eval("show({type:'hello', state:{...view.state}})")
+    if new_message:
+        daily.eval("show({type:'user',text:'New message',n:0}); "
+                   "show({type:'idle',state:{...view.state,busy:false}})")
+    daily.eval("held[0].resolve({state:{...view.state},history:[{type:'user',text:'Earlier message',n:0}]})")
+    daily.wait_for("!log.querySelector('.older-history:disabled')")
+    assert daily.eval("log.textContent.includes('New message')") is new_message
+    assert daily.eval("log.textContent.includes('Earlier message')") is not new_message
+
+
 def test_terminal_failure_offers_retry_without_losing_the_draft(daily):
     terminal_requests(daily)
     key(daily, "j", 2)

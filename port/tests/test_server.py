@@ -199,6 +199,7 @@ def test_empty_chat_replies_keep_working_or_report_a_persistent_error(project, m
         assert "".join(e["delta"] for e in seen if e["type"] == "text") == "Finished."
     else:
         assert len(srv.requests) == 3 and "no final answer" in end["summary"]
+        assert end["state"]["busy"] is False and end["state"]["retry"] is None
         saved = next(e for e in data["history"] if e["type"] == "turn_end")
         assert saved["status"] == "error" and saved["summary"] == end["summary"]
 
@@ -1299,7 +1300,8 @@ def test_two_folders_of_one_name_are_told_apart_by_the_folder_above(tmp_path, cl
     assert names[str(tmp_path.resolve())] == tmp_path.name                    # a name met once stays as it is
 
 
-def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
+@pytest.mark.parametrize("outcome", ["interrupted", "error", "exception"])
+def test_stopped_or_failed_receipt_is_already_idle_and_can_rewind(project, monkeypatch, outcome):
     from freehand.runtime.agent import Cancelled
 
     client = project
@@ -1316,19 +1318,24 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
         c.agent.save_transcript()
         assert c._last_snap.wait(5)
         started.set()
+        if outcome == "exception":
+            raise OSError("unavailable")
+        if outcome == "error":
+            return "error", "unavailable"
         assert c.agent._cancel.wait(5)
         on_cancel()                         # as the real one does, before the stop reaches the controller
         raise Cancelled()
 
     def stopped(event):
-        if event.get("status") == "interrupted":
+        if event.get("status") in ("interrupted", "error"):
             observed.append((c.busy, c.stopping, event.get("state")))
 
     monkeypatch.setattr(c.agent, "submit", submit)
     c.listeners.append(stopped)
     c.send("A message to take back")
     assert started.wait(5)
-    c.interrupt()
+    if outcome == "interrupted":
+        c.interrupt()
     c.worker.join(5)
     assert observed and observed[0][:2] == (False, False)
     assert observed[0][2]["busy"] is False
