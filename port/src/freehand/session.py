@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import platform
@@ -20,7 +21,7 @@ from typing import Any, Iterator
 
 from freehand import modelmetadata
 from freehand.runtime import auth, host, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, plan_signs
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -318,6 +319,27 @@ def save_setting_entry(key: str, name: str, value: Any) -> bool:
     return True
 
 
+def configure_session(agent: Agent, key: str, value: Any, *, expected: dict[str, Any] | None = None) -> None:
+    """Serialize the browser and terminal's edits with turns, including conversion of the transcript."""
+    with agent._session_lock():
+        agent.sync()
+        if expected is not None and agent.cfg != expected:
+            return
+        changes = {key: value}
+        if key == "model":
+            gw = agent.cfg.get("gateway")
+            if gw:
+                changes.update(gateway_route(value, gw))
+            changes.update(model_changes({**agent.cfg, **changes}, value))
+        elif key == "reasoning_effort" and value not in model_efforts(agent.cfg):
+            raise ValueError("The selected effort is unavailable for the current model.")
+        agent.change_settings(changes)
+        if key in ("model", "reasoning_effort"):
+            save_session_setting(agent.cfg, key, value)
+        elif key != "context_window":
+            save_setting(key, value)
+
+
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
     """A model selected in an older connection must not overwrite a different new-session default."""
     with _settings_lock():
@@ -389,13 +411,13 @@ def service_of(provider: str, api_base: str) -> str | None:
     return None
 
 
-def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list[str]:
+def set_default_provider(name: str, extra: dict[str, Any] | None = None, *, deployment: str | None = None) -> list[str]:
     """Make *name* the provider of new sessions (with optional preset keys like api_base / api_key_env / model).
     Prior connections are retained as profiles; removed active keys are returned for the CLI notice."""
     from freehand import connections
     with _settings_lock():
         data = read_settings()
-        updated, dropped = connections.switch_provider(data, name, extra or {})
+        updated, dropped = connections.switch_provider(data, name, extra or {}, deployment=deployment)
         write_settings(updated)
         return dropped
 
@@ -431,6 +453,28 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
             f"  freehand login openai      save an OpenAI API key (or set {env})\n"
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
+
+
+def discover_with_plan(cfg: dict[str, Any]) -> bool:
+    """Background discovery must never forward a sign-in, even with an explicit chatgpt mode on a custom URL."""
+    official = providers.get(providers.RESPONSES).api_base
+    return (not cfg.get("gateway") and str(cfg.get("api_base") or "").rstrip("/") == official
+            and plan_signs(cfg))
+
+
+def discovery_target(cfg: dict[str, Any], submitted_key: str | None = None) -> tuple[str, str | None, bool]:
+    """Bind the model list address and its credential together. A gateway has a single list across providers."""
+    gw = cfg.get("gateway")
+    if gw:
+        return str(gw["api_base"]), providers.api_key(str(gw.get("api_key_env") or "")), False
+    base = str(cfg.get("api_base") or "")
+    if discover_with_plan(cfg):
+        # A refresh cut short after the server rotates the token signs the person out. Keep its normal timeout.
+        return base, auth.Store().access_token(), True
+    if cfg.get("auth") in ("none", "google", "chatgpt"):
+        return base, None, False
+    env = providers.key_env(cfg, providers.get(cfg.get("provider")))
+    return base, submitted_key or providers.api_key(str(env or "")), False
 
 
 def models_cache() -> dict[str, Any]:
@@ -660,6 +704,31 @@ def _file_version(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def conversation_version(d: Path) -> str:
+    """Bind a choice by message number to the transcript and message index shown to the person."""
+    version = hashlib.sha256(os.fsencode(d))
+    for name in ("transcript.json", "messages.json", "log/journal.jsonl"):
+        try:
+            version.update(str(_file_version(d / name)).encode())
+        except FileNotFoundError:
+            version.update(b"-")
+    return version.hexdigest()
+
+
+class StalePreview(Exception):
+    def __init__(self) -> None:
+        super().__init__("This preview is out of date. Check the changes again before restoring.")
+
+
+@contextlib.contextmanager
+def edit(agent: Any, *, restore: Path | None = None, version: str | None = None) -> Iterator[None]:
+    with agent._session_lock(restore=restore):
+        agent.sync()
+        if version is not None and version != conversation_version(agent.h):
+            raise StalePreview()
+        yield
+
+
 def _session_record(path: Path) -> tuple[Any, float]:
     try:
         version = _file_version(path)
@@ -756,6 +825,19 @@ def find(prefix: str) -> Path | None:
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
          rewind_users: int | None = None) -> Path:
+    lock = host.FileLock(host.session_lock_path(d), blocking=False)
+    if not lock.acquire():
+        raise RuntimeError("The model is working in this session. Wait for it to finish before forking.")
+    try:
+        if not d.is_dir():
+            raise FileNotFoundError("This session was removed.")
+        return fork_locked(d, items, messages, rewind_users)
+    finally:
+        lock.release()
+
+
+def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict[str, Any]] | None,
+                rewind_users: int | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
@@ -769,9 +851,11 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         except (OSError, ValueError):
             items = []
     src = info(d)
+    project = project_path(src)
+    worktree = {**src["worktree"], "project": project} if src.get("worktree") and project else None
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
-                 project=project_path(src) is not None)
-    for name in ("config.json", "prompt.md", "snapshots.json"):
+                 project=project is not None, worktree=worktree)
+    for name in ("config.json", "prompt.md"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
     for name in ("images", "snapshots.git"):
@@ -795,8 +879,20 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         except (FileNotFoundError, ValueError):
             messages = []
     _atomic_write_json(new / "messages.json", messages)
+    if (d / "snapshots.json").exists():
+        checkpoints = json.loads(host.read_text_retry(d / "snapshots.json"))
+        kept = {m["commit"] for m in messages if m.get("commit")}
+        # The shared workspace belongs to the parent too. Inherited checkpoints are for history and diffs only.
+        _atomic_write_json(new / "snapshots.json", [
+            {**e, "owner": e.get("owner") or d.name} for e in checkpoints if e.get("commit") in kept])
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
+    # Keep the conversation's counters for context, but attribute only new calls to this branch.
+    journal = new / "log" / "journal.jsonl"
+    meta["inherited_usage"] = {key: meta.get(key, 0) for key in
+                               ("model_calls", "input_tokens", "cached_tokens", "cache_write_tokens",
+                                "output_tokens", "cost_usd")}
+    meta["inherited_usage"]["journal_bytes"] = journal.stat().st_size if journal.exists() else 0
     _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
     copy.log_to_stderr = False
@@ -809,32 +905,51 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
-def trash(d: Path) -> Path:
-    """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
-    not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    (d / ".state").mkdir(exist_ok=True)
-    lock = host.FileLock(host.session_lock_path(d), blocking=False)
-    if not lock.acquire():
-        raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                           "first") from None
-    try:
-        return _move_to_trash(d)
-    finally:
-        lock.release()
-
-
-def _move_to_trash(d: Path) -> Path:
+def trash(d: Path, *, permanent: bool = False) -> Path:
+    """Move a session as a unit before removing anything. Keep all ownership locks outside the directory."""
     import shutil
-    target = auth.home() / "trash" / d.name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        target = target.with_name(f"{d.name}-{int(time.time())}")
-    # Write the timestamp before the session becomes visible to gc.
-    (d / TRASHED_AT).touch()
-    shutil.move(str(d), str(target))
-    return target
+
+    from freehand.runtime import calltrace
+
+    with contextlib.ExitStack() as stack:
+        for path, reason in ((host.session_lock_path(d), "the model is working in that session"),
+                             (host.acp_lock_path(d), "the session is connected to an ACP client"),
+                             (host.metadata_lock_path(d), "the session metadata is being updated")):
+            lock = host.FileLock(path, blocking=False)
+            if not lock.acquire():
+                raise RuntimeError(f"{reason}. Stop it first.")
+            stack.callback(lock.release)
+        if not d.is_dir() or d.is_symlink():
+            raise RuntimeError("The session folder is unavailable.")
+        target = auth.home() / "trash" / d.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target = target.with_name(f"{d.name}-{time.time_ns()}")
+        # GC must see the new retention date from the moment the directory becomes visible.
+        marker = d / TRASHED_AT
+        prior = marker.stat() if marker.exists() else None
+        marker.touch()
+        try:
+            # A concurrent history or thumbnail read can briefly deny a directory rename on Windows.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    d.rename(target)
+                    break
+                except PermissionError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.01)
+        except OSError:
+            if prior:
+                os.utime(marker, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+            else:
+                marker.unlink(missing_ok=True)
+            raise
+        if permanent:
+            shutil.rmtree(target)
+            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+        return target
 
 
 def set_title(d: Path, title: str) -> None:
@@ -845,14 +960,22 @@ def update_session_json(d: Path, **changes: Any) -> dict[str, Any]:
     """Change fields of session.json without losing a concurrent change: a title and the ACP binding can land at
     the same moment from different processes, and both are read-modify-write updates."""
     path = d / "session.json"
-    with host.FileLock(d / ".state" / "session.json.lock", blocking=True):
+    with host.FileLock(host.metadata_lock_path(d)):
+        if not d.is_dir():
+            raise FileNotFoundError("This session was removed.")
         try:
             data = json.loads(host.read_text_retry(path))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             data = {}
         if not isinstance(data, dict):
-            data = {}
-        data.update(changes)
+            raise ValueError("Invalid session metadata.")
+        for key, value in changes.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+        if data.get("archived"):
+            data.pop("pinned", None)
         _atomic_write_json(path, data)
         return data
 

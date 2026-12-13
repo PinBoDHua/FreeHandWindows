@@ -42,6 +42,7 @@
       this.x = 0; this.y = 0; this.pendingWrap = false;
       this.top = 0; this.bottom = this.rows - 1;
       this.saved = { x: 0, y: 0, attr: PLAIN };
+      this.savedMain = null;
       this.cursorVisible = true; this.appCursor = false; this.bracketedPaste = false;
       this.state = "text"; this.params = ""; this.osc = "";
       this.title = "";
@@ -81,7 +82,18 @@
       adjust(this.main, true); if (this.alt) adjust(this.alt, false);
       this.rows = rows; this.top = 0; this.bottom = rows - 1;
       this.x = Math.min(this.x, cols - 1); this.y = Math.min(this.y, rows - 1); this.pendingWrap = false;
+      this.clampCursor(this.saved);
+      if (this.savedMain) this.clampCursor(this.savedMain);
       this.version++;
+    }
+    clampCursor(cursor) {
+      cursor.x = Math.max(0, Math.min(cursor.x, this.cols - 1));
+      cursor.y = Math.max(0, Math.min(cursor.y, this.rows - 1));
+    }
+    restoreCursor() {
+      ({ x: this.x, y: this.y, attr: this.attr } = this.saved);
+      this.clampCursor(this);
+      this.pendingWrap = false;
     }
     scrollUp(n = 1, top = this.top, bottom = this.bottom) {
       for (let i = 0; i < n; i++) {
@@ -161,7 +173,7 @@
         case "]": this.state = "osc"; this.osc = ""; return;
         case "(": case ")": case "*": case "+": this.state = "charset"; return;
         case "7": this.saved = { x: this.x, y: this.y, attr: this.attr }; return;
-        case "8": ({ x: this.x, y: this.y, attr: this.attr } = this.saved); this.pendingWrap = false; return;
+        case "8": this.restoreCursor(); return;
         case "D": this.newline(); return;
         case "E": this.x = 0; this.newline(); return;
         case "M": if (this.y === this.top) this.scrollDown(); else if (this.y > 0) this.y--; return;
@@ -223,7 +235,7 @@
           break;
         }
         case "s": this.saved = { x: this.x, y: this.y, attr: this.attr }; break;
-        case "u": ({ x: this.x, y: this.y, attr: this.attr } = this.saved); break;
+        case "u": this.restoreCursor(); break;
         case "m": this.sgr(raw === "" ? [0] : args); break;
         case "n": if (args[0] === 6) this.respond(`\x1b[${this.y + 1};${this.x + 1}R`);
           else if (args[0] === 5) this.respond("\x1b[0n"); break;
@@ -240,12 +252,16 @@
         else if (m === 1049 || m === 1047 || m === 47) {
           if (on && !this.alt) {
             if (m === 1049) this.saved = { x: this.x, y: this.y, attr: this.attr };
+            this.savedMain = this.saved;
+            this.saved = { x: 0, y: 0, attr: PLAIN };
             this.alt = this.grid(this.rows); this.lines = this.alt;
             this.top = 0; this.bottom = this.rows - 1;
           } else if (!on && this.alt) {
             this.alt = null; this.lines = this.main;
             this.top = 0; this.bottom = this.rows - 1;
-            if (m === 1049) ({ x: this.x, y: this.y, attr: this.attr } = this.saved);
+            this.saved = this.savedMain;
+            this.savedMain = null;
+            if (m === 1049) this.restoreCursor();
           }
         }
       }

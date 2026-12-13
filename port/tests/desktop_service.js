@@ -8,6 +8,7 @@ const source = fs.readFileSync(path.join(root, "main.js"), "utf8");
 const OLD = "http://127.0.0.1:8123/?token=test-only-old";
 const NEW = "http://127.0.0.1:8124/?token=test-only-new";
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+const scopeA = "a".repeat(64), scopeB = "b".repeat(64);
 function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
@@ -16,13 +17,17 @@ function deferred() {
 
 function harness(first, platform = "darwin") {
   const h = { outputs: [first], starts: [], loads: [], notices: [], events: [], pings: 0,
-    health: { busy: true }, recovery: {}, saved: {}, flush: async () => true,
+    health: { busy: true }, recovery: {}, saved: {}, flush: async () => true, scope: scopeA,
+    bins: [], dialogs: [], choices: [], replays: [],
     handlers: {}, menuBuilds: 0, desktopState: { session: "#session/s1" },
     displays: [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }] };
   const renderer = vm.createContext({
     document: { body: { inert: false }, documentElement: { lang: "en" } }, notice: (text) => h.notices.push(text),
     keepDraft() { h.events.push("keep"); },
-    saveDrafts() { h.events.push("save"); h.recovery = { "freehand.drafts": { s1: "unsent draft" } }; },
+    saveDrafts() {
+      h.events.push("save");
+      if (!h.cleanRenderer) h.recovery["freehand.drafts"] = { s1: "unsent draft" };
+    },
     window: { freehandStorage: { async flush() {
       h.events.push("flush");
       const result = await h.flush();
@@ -74,22 +79,35 @@ function harness(first, platform = "darwin") {
         if (h.health instanceof Error) throw h.health;
         return { ok: !h.unavailable, json: async () => h.health };
       }
+      if (route === "/api/workbench/state-scope") return { ok: true, json: async () => ({ scope: h.scope }) };
       assert.equal(route, "/api/workbench/state", "automatic replacement must use ensure, not force a shutdown");
+      assert.equal(JSON.parse(options.body).scope, h.scope);
       h.events.push("replay");
-      if (h.replayRefused) return { ok: false, json: async () => ({ error: "Draft storage unavailable" }) };
+      if (h.replayRefused || (h.rejectLarge && JSON.parse(options.body).changes["freehand.draftImages"]?.large)) {
+        return { ok: false, json: async () => ({ error: "Draft storage unavailable" }) };
+      }
       h.saved = JSON.parse(options.body).changes;
+      h.replays.push([h.scope, h.saved]);
       return { ok: true, json: async () => ({}) };
     },
     require(name) {
       if (name === "electron") return {
         app: { isPackaged: true, getPath: () => "/unused", requestSingleInstanceLock: () => false, quit() {} },
+        dialog: {
+          showMessageBox: async () => ({ response: h.dialogs.shift() ?? 4 }),
+          showOpenDialog: async () => ({ canceled: !h.choices.length, filePaths: [h.choices.shift()] }),
+        },
         BrowserWindow: FakeWindow,
         screen: { getAllDisplays: () => h.displays },
         ipcMain: { on() {}, handle(name, handler) { h.handlers[name] = handler; } },
         Menu: { buildFromTemplate: (items) => ({ items, popup: (options) => { h.popup = options; } }),
           setApplicationMenu(menu) { h.menuBuilds++; h.menu = menu; }, getApplicationMenu: () => h.menu },
       };
-      if (name === "node:fs") return { readFileSync(file) {
+      if (name === "node:fs") return {
+        constants: fs.constants, accessSync(file) {
+          if (!h.bundled || file !== path.join(root, "freehand", "freehand.exe")) throw new Error("missing");
+        },
+        readFileSync(file) {
         assert.equal(file, path.join("/unused", "state.json"));
         return JSON.stringify(h.desktopState);
       }, mkdirSync() {}, writeFileSync(file, data) {
@@ -101,14 +119,28 @@ function harness(first, platform = "darwin") {
       if (name === "./package.json") return { freehandDevelopment: true };
       if (name === "./notice") return { createNotices: () => ({ close() {} }) };
       if (name === "./recovery") return {
-        read: async () => {
+        read: async (file) => {
+          if (h.backups) return h.backups.get(path.basename(file)) || {};
+          if (path.basename(file) === "draft-recovery.json") return {};
+          assert.equal(path.basename(file), `draft-recovery-${h.scope}.json`);
           if (h.unreadableBackup) throw new Error("Damaged backup");
           return h.recovery;
-        }, ack: async () => { h.recovery = {}; },
+        },
+        save: async (file, changes) => h.backups.set(path.basename(file), changes),
+        ack: async (file, changes) => {
+          if (h.backups) h.backups.delete(path.basename(file));
+          else for (const [key, patch] of Object.entries(changes)) {
+            if (patch && typeof patch === "object") {
+              for (const part of Object.keys(patch)) delete h.recovery[key][part];
+              if (Object.keys(h.recovery[key]).length) continue;
+            }
+            delete h.recovery[key];
+          }
+        },
         async settled() { if (h.diskGate) await h.diskGate.promise; },
       };
       if (name === "node:child_process") return { spawn(bin, args, options) {
-        assert.equal(bin, "/fake/freehand");
+        h.bins.push(bin);
         assert.deepEqual(Array.from(args), ["web", "--background"]);
         assert.equal(options.cwd, "/home");
         assert.equal(options.windowsHide, true);
@@ -137,6 +169,7 @@ function harness(first, platform = "darwin") {
   });
   vm.runInContext(source, context, { timeout: 1000 });
   h.launch = () => context.launchWithRecovery();
+  h.useBundle = () => { delete context.process.env.FREEHAND_BIN; h.bundled = true; };
   h.buildMenu = () => context.buildMenu();
   h.restart = () => context.restartService(false);
   h.state = () => vm.runInContext("({address, allowedOrigin, serviceStale, restarting})", context);
@@ -146,6 +179,66 @@ function harness(first, platform = "darwin") {
 }
 
 async function check() {
+  for (const bundled of [true, false]) {
+    const h = harness(bundled ? new Error("broken bundle") : {url:NEW}, "win32");
+    h.useBundle();
+    h.bundled = bundled;
+    if (bundled) h.outputs.push({url:NEW});
+    h.dialogs.push(1);
+    h.choices.push("/selected/freehand");
+    await h.launch();
+    assert.equal(h.bins.at(-1), "/selected/freehand");
+    assert.equal(h.desktopState.cli, "/selected/freehand");
+    assert.equal(h.loads.length, 1);
+  }
+  for (const cancel of [true, false]) {
+    const h = harness(new Error("invalid executable"), "win32");
+    h.useBundle();
+    h.bundled = false;
+    h.dialogs.push(1, 4);
+    if (!cancel) h.choices.push("/selected/broken");
+    await h.launch();
+    assert.equal(h.bins.length, cancel ? 0 : 1);
+    assert.equal(h.desktopState.cli, undefined);
+  }
+  {
+    const h = harness({ url: OLD }, "win32");
+    h.backups = new Map([["draft-recovery.json", { "freehand.drafts": { s1: "legacy" } }]]);
+    await h.launch();
+    assert.match(h.notices.at(-1), /no data folder ID/);
+    const event = { sender: h.window.webContents, senderFrame: { url: OLD } };
+    const unsent = { "freehand.drafts": { s1: "A draft" } };
+    await h.handlers["save-ui-state"](event, unsent, scopeA);
+    h.outputs.push({ url: NEW }, { url: OLD }, { url: NEW });
+    h.scope = scopeB;
+    await h.restart();
+    assert.deepEqual(h.replays, []);
+    event.senderFrame.url = NEW;
+    assert.throws(() => h.handlers["ack-ui-state"](event, unsent, scopeA), /folder changed/);
+    assert.throws(() => h.handlers["save-ui-state"](event, unsent, scopeA), /folder changed/);
+    h.scope = scopeA;
+    await h.restart();
+    await h.restart();
+    assert.deepEqual(h.replays, [[scopeA, unsent]]);
+    assert.deepEqual([...h.backups.keys()], ["draft-recovery.json"]);
+  }
+  {
+    const h = harness({ url: OLD }, "win32");
+    h.rejectLarge = true;
+    h.cleanRenderer = true;
+    h.recovery = { "freehand.drafts": { s1: "text" }, "freehand.draftImages": { large: ["big"], small: ["ok"] } };
+    await h.launch();
+    assert.deepEqual(h.replays, [[scopeA, { "freehand.drafts": { s1: "text" } }],
+      [scopeA, { "freehand.draftImages": { small: ["ok"] } }]]);
+    assert.deepEqual(h.recovery, { "freehand.draftImages": { large: ["big"] } });
+    assert.match(h.notices.at(-1), /drafts are still in the desktop backup/);
+    h.rejectLarge = false;
+    h.outputs.push({ url: NEW });
+    await h.restart();
+    assert.equal(h.replays.length, 3);
+    assert.deepEqual(h.saved, { "freehand.draftImages": { large: ["big"] } });
+    assert.deepEqual(h.recovery, {});
+  }
   for (const unreadable of [true, false]) {
     const h = harness({ url: OLD, stale: false }, "win32");
     h.unreadableBackup = unreadable;

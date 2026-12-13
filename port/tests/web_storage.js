@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function browser() {
+function browser(scope, prior) {
   const requests = [], reports = [], timers = new Map(), intervals = [], events = new Map();
   let count = 0;
   class Storage {
@@ -16,8 +16,9 @@ function browser() {
     removeItem(key) { this.data.delete(key); }
   }
   const localStorage = new Storage();
+  if (prior) localStorage.data = new Map(prior);
   const context = vm.createContext({
-    Storage, localStorage, console, Blob, AbortController,
+    Storage, localStorage, console, Blob, AbortController, freehandStorageScope: scope,
     crypto: { randomUUID: () => "test-window" },
     CustomEvent: class { constructor(type, data) { this.type = type; this.detail = data.detail; } },
     setTimeout(fn, ms) { const id = ++count; timers.set(id, { fn, ms }); return id; },
@@ -46,6 +47,44 @@ function browser() {
 }
 
 const cases = {
+  async scoped_recovery() {
+    const a = browser("A"), saved = [], acked = [];
+    a.context.freehandDesktop = {
+      saveUIState: async (_, scope) => saved.push(scope),
+      ackUIState: async (_, scope) => acked.push(scope),
+    };
+    a.put("freehand.drafts", { s1: "A only" });
+    const savedA = a.flush();
+    assert.equal(a.requests[0].body.scope, "A");
+    a.ok();
+    assert.equal(await savedA, true);
+    assert.deepEqual(saved, ["A"]);
+    assert.deepEqual(acked, ["A"]);
+    const b = browser("B", a.localStorage.data);
+    assert.equal(b.localStorage.getItem("freehand.drafts"), null);
+    assert.equal(await b.flush(), true);
+    assert.equal(b.requests.length, 0);
+    const again = browser("A", b.localStorage.data);
+    assert.deepEqual(JSON.parse(again.localStorage.getItem("freehand.drafts")), {s1:"A only"});
+  },
+  async isolate_attachments() {
+    const b = browser();
+    b.put("freehand.draftImages", { A: [{ data: "large image" }] });
+    b.put("freehand.drafts", { B: "new text" });
+    const done = b.flush();
+    assert.deepEqual(b.requests[0].body.changes, { "freehand.drafts": { B: "new text" } });
+    b.ok(0);
+    await tick();
+    b.requests[1].reject(new Error("quota exceeded"));
+    assert.equal(await done, false);
+    b.put("freehand.drafts", { B: "latest text" });
+    const retry = b.flush();
+    assert.deepEqual(b.requests[2].body.changes, { "freehand.drafts": { B: "latest text" } });
+    b.ok(2);
+    await tick();
+    b.ok();
+    assert.equal(await retry, true);
+  },
   async desktop_backup_close() {
     const b = browser();
     let finish;

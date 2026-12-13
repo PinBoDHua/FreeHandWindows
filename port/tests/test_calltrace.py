@@ -90,6 +90,30 @@ def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, ca
     assert json.loads(capsys.readouterr().out) == srv.requests[1]
 
 
+def test_alternating_writers_refresh_trace_sequence_and_prefix(tmp_path):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+    from fakes import FakeResponses
+    replies = ["first answer", "second answer", "last answer"]
+    service = FakeResponses([[say(answer)] for answer in replies])
+    try:
+        session.save_setting("api_base", service.url)
+        directory = session.create(tmp_path, interactive=True)
+        a, b = Agent(directory), Agent(directory)
+        a.start()
+        b.start()
+        for i, agent in enumerate((a, b, a)):
+            assert agent.submit(f"question {i}") == ("replied", replies[i])
+    finally:
+        service.close()
+    reader = calltrace.Reader(calltrace.trace_dir(directory))
+    assert list(reader.requests) == [1, 2, 3]
+    for n in range(1, 4):
+        assert reader.check(n) and reader.body(n) == service.requests[n - 1]
+        assert len(reader.responses[n]) == 1
+        assert replies[n - 1] in json.dumps(reader.output(n))
+
+
 def test_removing_a_session_removes_its_trace(tmp_path):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)

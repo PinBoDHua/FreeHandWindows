@@ -73,7 +73,7 @@ def activate(data: dict, cid: str) -> None:
     data["active_connection"] = cid
 
 
-def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[str]]:
+def switch_provider(settings: dict, name: str, extra: dict, *, deployment: str | None = None) -> tuple[dict, list[str]]:
     data = materialize(settings)
     config = {"provider": name, **{k: v for k, v in extra.items() if v is not None}}
     changed = identity(config) != identity(config_of(data))
@@ -81,6 +81,9 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
     found = next((cid for cid, p in data["connections"].items()
                   if identity(p["config"]) == identity(config)), None)
     if found:
+        # A preset's suggested model is only a default. An explicit deployment replaces the saved choice.
+        if deployment:
+            data["connections"][found]["config"]["model"] = deployment
         activate(data, found)
     else:
         cid = uuid.uuid4().hex[:12]

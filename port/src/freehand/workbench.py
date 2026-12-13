@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import contextlib
+import hashlib
 import heapq
 import io
 import json
@@ -22,7 +23,7 @@ from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, limits, session, workbench_state
+from freehand import __version__, limits, session, stats, workbench_state
 from freehand.file_response import open_regular_file
 from freehand.runtime import auth, host
 from freehand.terminals import Terminal, windows_terminal_env, windows_terminal_profiles
@@ -561,6 +562,8 @@ class Workbench:
             return connections.overview()
         if action == "state":
             return workbench_state.read()
+        if action == "state-scope":
+            return {"scope": workbench_state.scope()}
         if action == "health":
             return {"version": __version__, "pid": os.getpid(), "started": self.started,
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
@@ -615,6 +618,13 @@ class Workbench:
                             "status": state, "seen": seen.get(s["id"], 0),
                             "summary": str(ended.get("summary") or "") if outcome == state else ""})
                 c = self.hub.controllers.get(s["id"])
+                if action == "usage":
+                    usage = stats.session_usage(s, row["model"])
+                    if not usage:
+                        continue
+                    row.update(usage=usage, cost=sum(u["cost"] for u in usage),
+                               cost_known=all(u["cost_known"] for u in usage),
+                               input=sum(u["input"] for u in usage), output=sum(u["output"] for u in usage))
                 if row["busy"]:                         # for Activity: since when, and what it is at now
                     live = (c.agent.meta if c else None) or meta
                     row.update({"since": (c and (c.asked_at or c.elsewhere_since)) or s.get("asked") or s["updated"],
@@ -647,7 +657,9 @@ class Workbench:
             for path in sorted(root.glob("*/SKILL.md")):
                 if path.is_symlink() or path.parent.is_symlink() or path.stat().st_size > 1_000_000:
                     continue
-                rows.append({"name": path.parent.name, "text": path.read_text(encoding="utf-8"), "path": str(path)})
+                raw = path.read_bytes()
+                rows.append({"name": path.parent.name, "text": raw.decode("utf-8"), "path": str(path),
+                             "version": hashlib.sha256(raw).hexdigest()})
             return {"items": rows}
         if action in ("git-summary", "scripts"):
             _, cwd, project = self.place(data)
@@ -767,6 +779,8 @@ class Workbench:
             require(data.get("confirm") is True, "Confirm the installation first.")
             return limits.install(str(data.get("service") or ""))
         if action == "state":
+            require("scope" not in data or data["scope"] == workbench_state.scope(),
+                    "These drafts belong to another data folder.", 409)
             return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
         if action == "restore":
             name = data.get("id")
@@ -774,7 +788,7 @@ class Workbench:
             require((source / "session.json").is_file(), "Not a session.")
             target = session.sessions_dir() / name
             require(not target.exists(), "A session already has this name; nothing was overwritten.", 409)
-            shutil.move(str(source), str(target))
+            source.rename(target)
             return {"id": name}
         if action == "cleanup":
             path = managed_directory(auth.home() / "workspaces", data.get("id"))
@@ -822,19 +836,30 @@ class Workbench:
             require(path.parent == root.resolve() and not path.is_symlink(), "Invalid skill folder.")
             target = path / "SKILL.md"
             require(not target.is_symlink(), "A linked skill cannot be edited here.")
-            if data.get("remove"):
-                require(data.get("confirm") is True, "Confirm removal.")
-                target.unlink()
-            else:
-                text = data.get("text")
-                require(isinstance(text, str) and 0 < len(text.encode()) <= 1_000_000,
-                  "Skill text is empty or too large.")
-                require(not target.exists() or data.get("replace") is True,
-                  "This skill exists. Confirm replacement.", 409)
-                path.mkdir(parents=True, exist_ok=True)
-                temp = path / ".SKILL.md.tmp"
-                temp.write_text(text, encoding="utf-8")
-                host.replace_file(temp, target)
+            with session._settings_lock():
+                exists = target.exists()
+                if exists:
+                    require(data.get("remove") or data.get("replace") is True,
+                            "This skill exists. Confirm replacement.", 409)
+                    require(target.stat().st_size <= 1_000_000
+                            and hashlib.sha256(target.read_bytes()).hexdigest() == data.get("version"),
+                            "This skill changed. Reopen it and review the current version.", 409)
+                else:
+                    require(not data.get("version") and not data.get("remove"), "This skill was removed.", 409)
+                if data.get("remove"):
+                    require(data.get("confirm") is True, "Confirm removal.")
+                    target.unlink()
+                else:
+                    text = data.get("text")
+                    require(isinstance(text, str) and 0 < len(text.encode()) <= 1_000_000,
+                            "Skill text is empty or too large.")
+                    path.mkdir(parents=True, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=path, delete=False) as temp:
+                        temp.write(text.encode())
+                    try:
+                        host.replace_file(Path(temp.name), target)
+                    finally:
+                        Path(temp.name).unlink(missing_ok=True)
             return {"ok": True}
         if action == "repair-config":
             with session._settings_lock():
@@ -851,6 +876,10 @@ class Workbench:
             return {"items": save_scripts(project, data.get("items"))}
         c, cwd = self.context(data)
         if action == "terminal":
+            if "setup_project" in data:
+                info = session.info(c.dir)
+                require(info.get("worktree") and session.project_path(info) == data["setup_project"],
+                        "The setup script belongs to a different worktree project.", 409)
             require(not self.closing, "The local service is closing.", 409)
             require(len(self.terminals) < 12, "Close a terminal before opening another (maximum 12).", 409)
             command, name = data.get("command"), data.get("name")
@@ -984,6 +1013,7 @@ class Workbench:
                     return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or "")),
                             "commit": out}
                 if operation == "merge-back":
+                    self.idle_folder(gitflow.main_worktree(root))
                     return gitflow.merge_back(root)
                 return {"output": out}
             elif operation == "commit":

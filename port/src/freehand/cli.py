@@ -123,7 +123,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     current = settings.get("provider") or providers.RESPONSES
     same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")
     if default or (not same_service and not others):                # the only credential there is: use it
-        dropped = session.set_default_provider(provider, extra)
+        dropped = session.set_default_provider(provider, extra, deployment=model)
         said.append(f"New sessions use {label}" + (f" (removed the previous provider's {', '.join(dropped)} from "
                                                    f"{session.settings_path()})." if dropped else "."))
         return said, False
@@ -184,7 +184,7 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
         places = ask_places(args, label)
         if places is None:
             return 1
-        if preset.get("deployment"):
+        if preset.get("deployment") and (args.deployment or sys.stdin.isatty()):
             model = (args.deployment or read_line(f"{label} deployment name", str(preset.get("model") or ""))).strip()
     except KeyboardInterrupt:
         print()
@@ -378,8 +378,9 @@ def cmd_models(args: argparse.Namespace) -> int:
         else:
             print("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
         return 0
-    settings, gw = session.load_settings(), None if args.provider else session.gateway()
-    name = args.provider or settings.get("provider") or providers.RESPONSES
+    overrides = {"provider": args.provider} if args.provider else {}
+    cfg = session.new_config(Path.cwd(), interactive=False, overrides=overrides)
+    name, gw = cfg["provider"], cfg.get("gateway")
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -392,26 +393,19 @@ def cmd_models(args: argparse.Namespace) -> int:
             print(model["slug"])
         return 0
     prov = providers.get(name)
-    mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
-    base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
-    env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
-                                 or (mine and settings.get("api_key_env"))}, prov) or "")
-    if not base:
+    if not cfg.get("api_base"):
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
     try:
-        if name == providers.RESPONSES and not gw and auth.Store().has_login():
-            # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
-            # leaves a retired token behind and the next refresh signs the person out.
-            token = auth.Store().access_token()
-            models = auth.list_models(token, base)
-            session.refresh_models(token, base, timeout=5)
+        base, key, plan = session.discovery_target(cfg)
+        if plan:
+            models = auth.list_models(key, base)
+            session.refresh_models(key, base, timeout=5)
         else:
-            key = providers.api_key(env)
-            if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
-                print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
+            if not key and not gw and cfg.get("auth") != "none" and base.rstrip("/") == prov.api_base.rstrip("/"):
+                print(session.credentials_problem(cfg) or f"Set {cfg.get('api_key_env')}.", file=sys.stderr)
                 return 1
-            if name == providers.ANTHROPIC:
+            if name == providers.ANTHROPIC and not gw:
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -464,10 +458,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     cfg = sess.new_config(Path.cwd(), interactive=False, overrides=overrides)
     prov_name = str(cfg.get("provider") or providers.RESPONSES)
     store = auth.Store()
-    acct = store.active()
-    use_chatgpt = (prov_name == providers.RESPONSES
-                   and str(cfg.get("api_base") or "").rstrip("/") == runtime.DEFAULT_CONFIG["api_base"].rstrip("/")
-                   and bool(acct and acct.get("refresh_token")) and not overrides.get("api_key_env"))
+    acct = store.active() if not overrides.get("api_key_env") and sess.discover_with_plan(cfg) else None
+    use_chatgpt = bool(acct and acct.get("refresh_token"))
     if use_chatgpt:
         assert acct is not None
         print(f"Freehand {__version__} check: Sign in with ChatGPT as {acct.get('email') or acct['subject']}")
@@ -492,7 +484,7 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         base = str(cfg.get("api_base") or "")
         env = str(cfg.get("api_key_env") or "")
-        key = providers.api_key(env)
+        key = providers.api_key(env) if cfg.get("auth") in ("api_key", "auto") else None
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
@@ -570,7 +562,7 @@ def ask_trust(cwd: Path) -> bool | None:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
+              resume: str | None = None, fork: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
@@ -596,6 +588,13 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
+        try:
+            ui.session_workdir(d)
+            if fork:
+                d = session.fork(d)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Could not resume this session: {exc}", file=sys.stderr)
+            return 2
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # a session keeps the API it was started with
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
@@ -612,9 +611,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         agent.load_config()
         problem = session.credentials_problem(agent.cfg)
         if problem:                                  # before any request: the service would only answer 401
-            from freehand.runtime import calltrace
-            shutil.rmtree(d, ignore_errors=True)
-            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+            ui.discard(d)
             print(problem, file=sys.stderr)
             if as_json:                              # a script reading the events still gets its result line
                 print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
@@ -694,10 +691,16 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     from freehand import session, ui
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
     resumed = d is not None
-    if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
+    if d is not None:
+        try:
+            cwd = ui.session_workdir(d)
+            if getattr(args, "fork", False):
+                before = d.name
+                d = session.fork(d)
+                print(f"Forked {before} into {d.name}.", file=sys.stderr)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Could not resume this session: {exc}", file=sys.stderr)
+            return 2
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
@@ -732,10 +735,11 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             return 0
         if not args.yes and input(f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
             return 1
-        import shutil
-        from freehand.runtime import calltrace
-        shutil.rmtree(d)
-        shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+        try:
+            session.trash(d, permanent=True)
+        except (RuntimeError, OSError) as exc:
+            print(f"Could not delete {d.name}: {exc}", file=sys.stderr)
+            return 1
         print(f"Deleted {d.name}")
         return 0
     rows = session.all_sessions()
@@ -855,7 +859,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         for kind, items in (("env", args.env), ("headers", args.header)):
             bad = [i for i in items if "=" not in i]
             if bad:
-                print(f"{bad[0]!r} is not NAME=VALUE.", file=sys.stderr)
+                print("Each environment variable or header must be NAME=VALUE.", file=sys.stderr)
                 return 2
             pairs[kind] = dict(i.split("=", 1) for i in items)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.server):
@@ -904,7 +908,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         with mcp.open_client(args.server, spec, timeout=args.timeout) as client:
             if action == "call":
                 result = client.call(args.tool, arguments)
-                print(mcp.result_text(result))
+                output = mcp.result_text(result)
+                print(mcp.redact_diagnostics(output, spec) if result.get("isError") else output)
                 return 1 if result.get("isError") else 0
             tools = client.tools()
             if args.json:
@@ -1506,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2
     if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":

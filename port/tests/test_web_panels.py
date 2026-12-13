@@ -46,6 +46,14 @@ def test_the_terminal_moves_its_cursor_erases_and_overwrites_as_a_shell_expects(
     assert screen("abc\x1b[1G\x1b[2@") == "  abc"                                # insert blanks
 
 
+@pytest.mark.parametrize("save,restore", [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u"),
+                                         ("\x1b[?1049h", "\x1b[?1049l")])
+def test_terminal_restores_a_saved_cursor_inside_the_resized_grid(save, restore):
+    after = f"(s.resize(12, 30), s.write({json.dumps(restore)}), s.write('XY'), [s.y, s.x, s.text()])"
+    y, x, text = screen("\x1b[24;80H" + save, rows=24, cols=80, then=after)
+    assert 0 <= y < 12 and 0 <= x < 30 and text.endswith("Y")
+
+
 def test_colours_and_attributes_are_kept_per_cell():
     cells = screen("\x1b[1;31mR\x1b[0m\x1b[38;5;208mO\x1b[38;2;1;2;3mT\x1b[7mI",
                    then="s.lines[0].slice(0, 4).map((c) => [c.ch, c.attr.fg, c.attr.bold, c.attr.inverse])")

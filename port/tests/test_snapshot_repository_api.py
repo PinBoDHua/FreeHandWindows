@@ -30,6 +30,7 @@ def test_restore_api_reports_the_protected_path_without_partial_changes(project,
     c = nested_turn(project)
     before, entries, messages = contents(c.cwd), c.snaps.entries(), c.messages()
     transcript, notes = list(c.agent.items), list(c.agent.notes)
+    body = {**body, **c.changes(), "version": c.state()["version"]}
     status, data = project.request(f"/api/sessions/{c.dir.name}/{route}", body)
     assert status == 409 and "nested Git repository at tools/helper" in data["error"]
     assert "No files were changed; checkpoints were kept" in data["error"]
@@ -46,16 +47,18 @@ def test_rewind_preview_disables_file_restore_but_conversation_only_still_works(
     assert status == 200 and data["files"] == []
     assert "nested Git repository at tools/helper" in data["off"]
     assert contents(c.cwd) == before and c.snaps.entries() == entries
-    status, data = project.request(f"/api/sessions/{c.dir.name}/rewind", {"n": 0, "what": "conversation"})
+    body = {"n": 0, "what": "conversation", "version": data["version"]}
+    status, data = project.request(f"/api/sessions/{c.dir.name}/rewind", body)
     assert status == 200 and data["conversation"] and data["files"] == 0
     assert contents(c.cwd) == before and c.snaps.entries() == entries
 
 
 def test_selective_restore_still_works_after_a_blocked_undo(project):
     c = nested_turn(project)
-    assert project.request(f"/api/sessions/{c.dir.name}/undo", {})[0] == 409
+    assert project.request(f"/api/sessions/{c.dir.name}/undo", c.changes())[0] == 409
     before, entries = contents(c.cwd / "tools"), c.snaps.entries()
-    status, data = project.request(f"/api/sessions/{c.dir.name}/revert-files", {"paths": ["homepage.html"]})
+    body = {**c.changes(), "paths": ["homepage.html"]}
+    status, data = project.request(f"/api/sessions/{c.dir.name}/revert-files", body)
     assert status == 200 and data["files"] == [{"status": "M", "path": "homepage.html"}]
     assert (c.cwd / "homepage.html").read_text() == "<h1>Original homepage</h1>\n"
     assert contents(c.cwd / "tools") == before and c.snaps.entries() == entries

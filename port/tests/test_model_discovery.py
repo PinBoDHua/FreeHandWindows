@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -23,6 +25,55 @@ import test_workbench as wb
 
 client = wb.client
 PRIVATE = "fixture-private-response"
+OFFICIAL = "https://api.openai.com/v1"
+CUSTOM = "https://custom.example/v1"
+GATEWAY = "https://gateway.example/v1"
+
+
+@pytest.mark.parametrize("settings,target,kind", [
+    ({"auth": "chatgpt"}, OFFICIAL, "plan"),
+    ({"auth": "auto", "api_base": OFFICIAL + "/"}, OFFICIAL, "plan"),
+    ({"auth": "api_key", "api_key_env": "WORK"}, OFFICIAL, "work"),
+    ({"auth": "auto", "api_key_env": "WORK"}, OFFICIAL, "work"),
+    ({"auth": "api_key", "api_base": CUSTOM, "api_key_env": "WORK"}, CUSTOM, "work"),
+    ({"auth": "none", "api_base": CUSTOM, "api_key_env": "WORK"}, CUSTOM, "none"),
+    ({"provider": "openai-chat", "auth": "none", "api_base": CUSTOM}, CUSTOM, "none"),
+    ({"gateway": {"api_base": GATEWAY, "api_key_env": "GW"}, "api_key_env": "WORK"}, GATEWAY, "gateway"),
+    ({"gateway": {"api_base": GATEWAY}, "api_key_env": "WORK"}, GATEWAY, "none"),
+])
+@pytest.mark.parametrize("entry", ["cli", "picker", "startup"])
+def test_discovery_authorization_stays_with_its_target(monkeypatch, tmp_path, settings, target, kind, entry):
+    reads, requests = [], []
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: reads.append("check") or True)
+    monkeypatch.setattr(auth.Store, "access_token", lambda self: reads.append("access") or "plan")
+    monkeypatch.setenv("WORK", "work")
+    monkeypatch.setenv("GW", "gateway")
+
+    def capture(request, **kwargs):
+        header = request.get_header("Authorization")
+        source = {None: "none", **{"Bearer " + k: k for k in ("work", "plan", "gateway")}}
+        requests.append((request.full_url, source.get(header, "unexpected")))
+        return io.BytesIO(b'{"models": []}')
+
+    monkeypatch.setattr(auth, "open_same_origin", capture)
+    monkeypatch.setattr(urllib.request, "urlopen", capture)
+    session.write_settings(settings)
+    cfg = session.new_config(tmp_path, interactive=True)
+    if entry == "cli":
+        assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
+    elif entry == "picker":
+        ui._fetch_models(cfg)
+    else:
+        monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+        terminal = object.__new__(ui.Interactive)
+        terminal.agent = SimpleNamespace(cfg=cfg)
+        terminal.refresh_models_later()
+    if entry == "startup" and kind != "plan":
+        assert not requests
+    else:
+        assert requests and set(requests) == {(target + "/models", kind)}
+    if kind != "plan":
+        assert not reads
 
 
 @pytest.fixture
@@ -50,6 +101,7 @@ def model_service():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.status = 401
     server.silent = False
+    server.paths = paths
     server.base = f"http://127.0.0.1:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -179,5 +231,6 @@ def test_cli_times_out_without_retrying_a_silent_service(client, model_service, 
     start = time.monotonic()
     result = command()
     assert 4 <= time.monotonic() - start < 10
+    assert len(model_service.paths) == 1
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip() == "Connection check timed out. Try again later."

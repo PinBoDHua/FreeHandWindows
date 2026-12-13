@@ -286,8 +286,8 @@
         button(tr("Try again", "重试"), () => open(key)));
     }
   }
-  // Spending through the period as one rising line: what was spent by each day, each session counted whole on the
-  // day it was last used (by month for all time). A shape of the spending, not an invoice.
+  // Use the same calendar boundaries for both the chart and the totals.
+  const weekDays = 7;
   const money = (n) => n > 0 && n < 0.01 ? "<$0.01"
     : `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   function usageBuckets(found, period) {
@@ -301,7 +301,7 @@
       for (let m = 0; m < 12; m++) { const d = new Date(now.getFullYear(), m, 1);
         buckets.push({ key: key(d / 1000), label: name(d), cost: 0 }); }
     } else {
-      const days = period === "week" ? 7 : now.getDate();
+      const days = period === "week" ? weekDays : now.getDate();
       for (let i = days - 1; i >= 0; i--) { const d = new Date(now); d.setDate(now.getDate() - i);
         buckets.push({ key: key(d / 1000), label: name(d), cost: 0 }); }
     }
@@ -1193,6 +1193,8 @@
     async usage(body) {
       const data = await request("usage");
       if (!active(body)) return;
+      const records = data.items.flatMap((s) => s.usage
+        ? s.usage.map((u) => ({ id: s.id, service: s.service, ...u })) : [s]);
       let period = "week";
       // The page is about one service at a time: what a plan covered is not money spent with a key. It opens on the
       // service of the conversation in view (or the one a new conversation would use).
@@ -1214,20 +1216,20 @@
         const d = new Date();
         if (p === "year") d.setFullYear(d.getFullYear() - back, 0, 1);
         else if (p === "month") d.setMonth(d.getMonth() - back, 1);
-        else d.setDate(d.getDate() - 7 * (back + 1));
+        else d.setDate(d.getDate() + 1 - weekDays * (back + 1));
         d.setHours(0, 0, 0, 0);
         return d.getTime() / 1000;
       };
       const result = el("div", "usage-result"), draw = () => {
         periods.querySelectorAll("button").forEach((b, i) => b.classList.toggle("on", PERIODS[i][0] === period));
         const from = since(period);
-        const found = data.items.filter((s) => s.updated >= from && mine(s));
+        const found = records.filter((s) => s.updated >= from && s.updated <= Date.now() / 1000 && mine(s));
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
         {
           const start = since(period, 1), stop = period === "week" ? from : start + (Date.now() / 1000 - from);
-          const earlier = data.items.filter((s) => s.updated >= start && s.updated < stop && mine(s))
+          const earlier = records.filter((s) => s.updated >= start && s.updated < stop && mine(s))
             .reduce((n, s) => n + (s.cost || 0), 0);
           if (earlier > 0) change = cost / earlier - 1;
         }
@@ -1259,8 +1261,9 @@
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
-        figures.append(stat(tr("Conversations", "会话"), found.length.toLocaleString()),
-          stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length) : "—"),
+        const conversations = new Set(found.map((s) => s.id)).size;
+        figures.append(stat(tr("Conversations", "会话"), conversations.toLocaleString()),
+          stat(tr("Per conversation", "平均每个会话"), conversations ? money(cost / conversations) : "—"),
           stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
           stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
         overview.append(figures);
@@ -1299,9 +1302,8 @@
       filter.hidden = !services.length;
       body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
-        text(tr("A conversation counts in the period it was last used in, whole; this is not an invoice. Not every "
-          + "service reports its quota, and none is made up here.", "会话按最后使用时间整体计入；这不是账单。并非所有服务"
-          + "都会报告额度，这里不会编造。"), "lede fine-print"));
+        text(tr("Usage follows call dates when available. Older sessions may use their last activity date.",
+          "用量按调用日期统计。缺少调用记录的旧会话按最后活跃日期统计。"), "lede fine-print"));
       draw();
     },
     async trash(body) {
@@ -2678,11 +2680,13 @@
       name.setAttribute("aria-label", tr("Skill name", "技能名称"));
       content.input.rows = 14;
       content.input.placeholder = "---\nname: release-notes\ndescription: Write release notes from the git log\n---\n";
-      let editing = false;
+      let editing = null;
       const sheet = el("div", "settings-block skill-editor");
       sheet.hidden = true;
       const edit = (skill) => {
-        name.value = skill ? skill.name : ""; content.input.value = skill ? skill.text : ""; editing = Boolean(skill);
+        name.value = skill?.name || "";
+        content.input.value = skill?.text || "";
+        editing = skill;
         sheet.hidden = false;
         (skill ? content.input : name).focus();
       };
@@ -2701,7 +2705,8 @@
         button(tr("Edit", "编辑"), () => edit(skill)),
         button(tr("Remove…", "移除…"), async () => {
           if (await danger("Remove skill?", skill.name, "Remove")) {
-            await post("skill", { name: skill.name, remove: true, confirm: true }); await open("skills");
+            await post("skill", { name: skill.name, version: skill.version, remove: true, confirm: true });
+            await open("skills");
           }
         }, "danger")));
       const nameRow = card(tr("Name", "名称"), tr("Letters, digits and dashes", "字母、数字和连字符"), name);
@@ -2709,10 +2714,11 @@
         actions(tr("Review a skill before you save it: conversations follow it.", "保存前请检查：会话会照做。"),
           button(tr("Cancel", "取消"), () => { sheet.hidden = true; }, "quiet-btn"),
           button(tr("Save skill", "保存技能"), async () => {
-            const exists = data.items.some((s) => s.name === name.value.trim());
-            if (exists && !editing && !await danger("Replace skill?", "New conversations can discover these "
-              + "instructions.", "Replace")) return;
-            await post("skill", { name: name.value.trim(), text: content.input.value, replace: editing || exists });
+            const target = name.value.trim(), text = content.input.value;
+            const existing = data.items.find(s => s.name === target);
+            if (existing && existing !== editing && !await danger(`Replace skill “${target}”?`,
+              "New conversations can discover these instructions.", "Replace")) return;
+            await post("skill", { name: target, text, replace: Boolean(existing), version: existing?.version });
             await open("skills"); toast("Skill saved");
           }, "ink")));
       body.replaceChildren(heading(tr("Your skills", "你的技能"),

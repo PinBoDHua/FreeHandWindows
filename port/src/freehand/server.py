@@ -537,15 +537,7 @@ class Hub:
         """Pin a session to the top of its project, or archive it out of the list (search still finds it). Kept in
         its session.json, as its title is."""
         c = self.controller(sid)
-        path = c.dir / "session.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if on:
-            data[name] = True
-        else:
-            data.pop(name, None)
-        if name == "archived" and on:
-            data.pop("pinned", None)                         # an archived session is out of the list, pins too
-        session._atomic_write_json(path, data)
+        session.update_session_json(c.dir, **{name: True if on else None})
         c.emit({"type": "flags", "state": c.state()})       # the other tabs
 
     def search(self, q: str, limit: int = 40, *, found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -836,28 +828,25 @@ class Hub:
 
     def _remove(self, sid: str) -> None:
         c = self.controller(sid)
-        c.idle()
-        if c.locked_elsewhere():
-            raise ApiError(409, "This session is working in another process. Stop it before deleting it.")
         owned = [t for t in list(self.workbench.terminals.values()) if t.owner == sid]
         if any(t.process.poll() is None for t in owned):
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
+        with c.lock:
+            c.idle()
+            if c.shell_proc is not None or (c._last_snap is not None and not c._last_snap.is_set()):
+                raise ApiError(409, "Wait for the session's commands and snapshots to finish.")
+            try:
+                session.trash(c.dir)
+            except (OSError, RuntimeError) as exc:
+                raise ApiError(409, f"Could not move this session to trash: {exc}") from None
+            c.closed = True
+        with self.lock:
+            self.controllers.pop(sid, None)
+        c.emit({"type": "deleted"})
+        c.suggestions.cancel()
         for terminal in owned:
             terminal.close()
             self.workbench.terminals.pop(terminal.id, None)
-        c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
-        c.suggestions.cancel()
-        with self.lock:
-            self.controllers.pop(sid, None)
-        trash = auth.home() / "trash"
-        trash.mkdir(parents=True, exist_ok=True)
-        target = trash / sid
-        if target.exists():
-            target = trash / f"{sid}-{int(time.time())}"
-        # Write the timestamp before the session becomes visible to gc.
-        (c.dir / session.TRASHED_AT).touch()
-        shutil.move(str(c.dir), str(target))
 
     def files(self, cwd: Path, q: str) -> list[str]:
         """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
@@ -1137,7 +1126,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"ticket": hub.issue_ticket(scope, str(query.get("held") or "")), "expires_in": TICKET_TTL_S})
         elif parts == ["api", "workbench", "bootstrap.js"]:
             values = json.dumps(workbench.workbench_state.read(), ensure_ascii=True).replace("<", "\\u003c")
-            self.reply(200, ("window.freehandSavedState=" + values + ";").encode(), "text/javascript; charset=utf-8")
+            scope = json.dumps(workbench.workbench_state.scope())
+            script = f"window.freehandSavedState={values};window.freehandStorageScope={scope};"
+            self.reply(200, script.encode(), "text/javascript; charset=utf-8")
         elif len(parts) == 3 and parts[:2] == ["api", "workbench"]:
             self.json(hub.workbench.get(parts[2], query))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "pdf":
@@ -1195,7 +1186,9 @@ class Handler(BaseHTTPRequestHandler):
             limit = query.get("history_turns", "")
             if limit and not re.fullmatch(r"[1-9][0-9]{0,6}", limit):
                 raise ApiError(400, "Invalid history page size.")
-            page = recent_history(c.dir, int(limit)) if limit else {"history": history(c.dir)}
+            with c.lock:
+                page = recent_history(c.dir, int(limit)) if limit else {"history": history(c.dir)}
+                page["event_seq"] = c.seq
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
@@ -1228,7 +1221,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 hub.workbench.idle_folder(Path(c.agent.cfg.get("workdir") or c.cwd))
             except (ControlError, workbench.WorkbenchError):
-                preview = {"files": [], "off": "Another conversation is working in this folder. "
+                preview = {"version": preview["version"], "files": [],
+                           "off": "Another conversation is working in this folder. "
                            "Only the conversation will be undone."}
             self.json(preview)
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "context":
@@ -1256,7 +1250,8 @@ class Handler(BaseHTTPRequestHandler):
         with c.lock:
             missed = c.replay_after(after) if after is not None else None
             c.listeners.append(inbox.put)
-            hello_seq = c.seq
+            # A disconnect during replay must resume from the last delivered event, including before the first.
+            hello_seq = after if missed else c.seq
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1308,6 +1303,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(exc.payload, exc.status)
         except workbench.WorkbenchError as exc:
             self.json({"error": str(exc), "code": exc.code}, exc.status)
+        except session.StalePreview as exc:
+            self.json({"error": str(exc), "code": "stale_preview"}, 409)
         except (ControlError, session.SettingsError) as exc:
             self.json({"error": str(exc), "code": "refused", "detail": getattr(exc, "detail", "")}, 409)
         except Exception as exc:  # noqa: BLE001
@@ -1419,20 +1416,26 @@ class Handler(BaseHTTPRequestHandler):
                 mode = data.get("mode", "steer")
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
-                return {"result": c.send(hub.expand(c, str(data.get("text") or "")), images, mode=mode)}
+                message_id = data.get("message_id", "")
+                if not isinstance(message_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{0,64}", message_id):
+                    raise ApiError(400, "Invalid message ID.")
+                return {"result": c.send(hub.expand(c, str(data.get("text") or "")), images,
+                                         mode=mode, message_id=message_id)}
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
-            if action == "revert-files":
+            if action in ("undo", "revert-files", "put-back"):
+                hub.workbench.idle_folder(c.snaps.workdir)
+                if action == "put-back":
+                    return {**c.put_back(), "state": c.state()}
+                expected = (str(data.get("commit")), str(data.get("to")))
+                if not all(re.fullmatch(r"[0-9a-f]{40,64}", value) for value in expected):
+                    raise session.StalePreview()
+                if action == "undo":
+                    return {**c.undo(expected=expected), "state": c.state()}
                 paths = data.get("paths")
                 if not (isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)):
                     raise ApiError(400, "Choose the files to put back.")
-                return c.revert_files(paths)
-            if action == "put-back":
-                hub.workbench.idle_folder(Path(c.agent.cfg.get("workdir") or c.cwd))
-                return {**c.put_back(), "state": c.state()}
-            if action == "undo":
-                hub.workbench.idle_folder(Path(c.agent.cfg.get("workdir") or c.cwd))
-                return {**c.undo(), "state": c.state()}
+                return c.revert_files(paths, expected=expected)
             if action == "rewind":
                 c.idle()
                 if data.get("what") in ("code", "both"):
@@ -1444,7 +1447,8 @@ class Handler(BaseHTTPRequestHandler):
                                        "or stop that conversation first.", code="folder_busy") from None
                 n = int(data.get("n", -1))
                 asked = [e for e in history(c.dir) if e["type"] == "user" and e.get("n") == n]
-                done = c.rewind(n, str(data.get("what")), force=data.get("force") is True)
+                done = c.rewind(n, str(data.get("what")), force=data.get("force") is True,
+                                version=str(data.get("version") or ""), review=data.get("review"))
                 # the message's images, for the input (or to send again): they stay in the session's folder
                 pictures = asked[0].get("pictures", []) if asked and done["conversation"] else []
                 return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir)}

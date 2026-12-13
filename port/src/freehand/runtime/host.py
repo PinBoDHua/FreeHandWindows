@@ -8,6 +8,7 @@ one tool runs (POSIX `bash -lc` everywhere except native Windows) and process-gr
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import secrets
@@ -598,12 +599,22 @@ def _lock_key(path: Path) -> str:
         return str(path.absolute())
 
 
-class FileLock:
-    """An advisory lock on a file that works the same on POSIX (flock) and Windows (msvcrt.locking).
+def _lock_shared_windows(fd: int) -> None:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
-    Windows has no shared locks, so `shared=True` is an exclusive lock too: a reader that only wants to know whether
-    a writer holds it still learns that, which is what `is_locked()` uses it for.
-    """
+    # The CRT's read lock is also exclusive. LockFileEx without LOCKFILE_EXCLUSIVE_LOCK allows concurrent turns.
+    lock = ctypes.WinDLL("kernel32", use_last_error=True).LockFileEx
+    lock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
+    lock.restype = wintypes.BOOL
+    overlapped = (ctypes.c_void_p * 5)()  # zero offset, synchronous handle
+    if not lock(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, overlapped):  # LOCKFILE_FAIL_IMMEDIATELY
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+class FileLock:
+    """An advisory lock on a file that works the same on POSIX and Windows."""
 
     def __init__(self, path: Path | str, *, blocking: bool = True, shared: bool = False) -> None:
         self.path, self.blocking, self.shared = Path(path), blocking, shared
@@ -621,7 +632,10 @@ class FileLock:
                 # The first byte can be locked past EOF, without a write racing another process's lock.
                 while True:
                     try:
-                        msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
+                        if self.shared:
+                            _lock_shared_windows(self._fd)
+                        else:
+                            msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
                         break
                     except OSError:
                         if not self.blocking:
@@ -863,17 +877,26 @@ def configure_stdio() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
 
+def _directory_lock(path: Path, name: str) -> Path:
+    # A locked file must not prevent moving the session or become part of a project's snapshot.
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(path.resolve()))).hexdigest()[:20]
+    return Path(tempfile.gettempdir()) / "freehand-locks" / f"{name}-{digest}.lock"
+
+
 def session_lock_path(session_dir: Path) -> Path:
-    """Where a session's inter-process lock lives. POSIX keeps it inside .state, as older versions did. Windows uses
-    a hashed file under the system temporary directory: a locked file inside a session (or beside it) cannot be moved
-    to the trash, and a lock beside it inside a project folder would be indexed by the snapshot Git."""
-    session_dir = Path(session_dir)
-    if IS_WINDOWS:
-        import hashlib
-        import tempfile
-        digest = hashlib.sha256(str(session_dir.resolve()).encode("utf-8")).hexdigest()[:20]
-        return Path(tempfile.gettempdir()) / "freehand-locks" / f"{session_dir.name}-{digest}.lock"
-    return session_dir / ".state" / "session.lock"
+    return _directory_lock(Path(session_dir), Path(session_dir).name)
+
+
+def workspace_lock_path(cwd: Path) -> Path:
+    return _directory_lock(cwd, "workspace")
+
+
+def acp_lock_path(session_dir: Path) -> Path:
+    return _directory_lock(session_dir, "acp")
+
+
+def metadata_lock_path(session_dir: Path) -> Path:
+    return _directory_lock(session_dir, "metadata")
 
 
 def _process_table() -> dict[int, tuple[int, str]]:

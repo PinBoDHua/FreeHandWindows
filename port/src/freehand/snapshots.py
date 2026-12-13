@@ -23,10 +23,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterator
 
 from freehand.runtime import host
 from freehand.runtime.agent import write_json
+from freehand.session import StalePreview
 
 TIMEOUT_S = 30
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
@@ -50,8 +51,9 @@ class SnapshotTimeout(SnapshotError):
 class SnapshotConflict(SnapshotError):
     """Someone changed the same lines a turn changed. Nothing was restored; force=True overwrites *paths*."""
 
-    def __init__(self, paths: list[str]) -> None:
+    def __init__(self, paths: list[str], review: str) -> None:
         self.paths = paths
+        self.review = review
         shown = ", ".join(paths[:10]) + (f" and {len(paths) - 10} more" if len(paths) > 10 else "")
         super().__init__(f"{shown} changed after the agent edited {'them' if len(paths) > 1 else 'it'}, in the same "
                          "places. Nothing was restored, so those changes are kept.")
@@ -100,6 +102,7 @@ class Snapshots:
         self.disabled: str | None = None
         self._permanent_disabled = False
         self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
+        self._replacement: dict[str, Any] = {}
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
         self._ignore_case: bool | None = None
@@ -368,8 +371,12 @@ class Snapshots:
             with self._locked():
                 commit = self._commit(f"before: {label[:200]}")
                 entries = self.entries()
-                entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                                "owner": self.index.parent.name})
+                entry = {"commit": commit, "label": label[:200], "time": time.time(), "owner": self.index.parent.name}
+                # Remember an existing writer even if it crashes before recording the end of its turn.
+                active = [other["commit"] for other in self._other_turns(active_only=True) if not other.get("end")]
+                if active:
+                    entry["overlap"] = active
+                entries.append(entry)
                 self._save(entries)
         except (OSError, SnapshotError) as exc:
             reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
@@ -377,6 +384,14 @@ class Snapshots:
             return None
         self.disabled = None
         return commit
+
+    def discard(self, commit: str) -> None:
+        """A stopped scan may finish after a newer turn has already begun."""
+        with self._locked():
+            entries = self.entries()
+            kept = [e for e in entries if e.get("commit") != commit or e.get("end")]
+            if len(kept) != len(entries):
+                self._save(kept)
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -387,6 +402,24 @@ class Snapshots:
                     entry.update(end=end, end_time=time.time())
             self._save(entries)
 
+    def _other_turns(self, *, active_only: bool = False) -> Iterator[dict[str, Any]]:
+        for index in self.index.parent.parent.glob("*/snapshots.json"):
+            if index == self.index:
+                continue
+            if active_only and not host.is_locked(host.session_lock_path(index.parent)):
+                continue
+            try:
+                cfg = json.loads(host.read_text_retry(index.parent / "config.json"))
+                if not isinstance(cfg, dict) or Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
+                    continue
+                others = json.loads(host.read_text_retry(index))
+            except (OSError, ValueError, TypeError):
+                continue
+            if isinstance(others, list):
+                for other in others:
+                    if isinstance(other, dict) and other.get("owner") == index.parent.name and other.get("commit"):
+                        yield other
+
     def plan(self, entries: list[dict[str, Any]]) -> tuple[str, list[tuple[str, str, Any, str]]] | None:
         """What going back before *entries* (oldest first) does to each file they changed, as (path, how, result,
         source). The turns' own edits are taken back newest first, as `git revert` would, so what changed between
@@ -396,26 +429,22 @@ class Snapshots:
         the files now. None for older checkpoints without an end boundary."""
         if not entries or not all(e.get("end") for e in entries):
             return None  # Older snapshots have no end boundary; their original semantics are retained.
+        if any(e.get("owner", self.index.parent.name) != self.index.parent.name for e in entries):
+            raise SnapshotError("File checkpoints inherited from a parent conversation are read-only.")
         first, last = entries[0], entries[-1]
         # Checkpoints can overlap across processes. A whole-folder snapshot cannot establish authorship then.
-        root = self.index.parent.parent
-        for index in root.glob("*/snapshots.json"):
-            if index == self.index:
+        owned_commits = {e["commit"] for e in entries}
+        active = {commit for e in entries for commit in e.get("overlap", [])}
+        for other in self._other_turns():
+            if other["commit"] in owned_commits:
                 continue
-            try:
-                others = json.loads(host.read_text_retry(index))
-                cfg = json.loads((index.parent / "config.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
-                continue
-            for other in others:
-                if other.get("owner") != index.parent.name or other.get("commit") in {e["commit"] for e in entries}:
-                    continue
-                if other.get("time", 0) < last["end_time"] and other.get("end_time", float("inf")) > first["time"]:
-                    raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
-                                        "ambiguous; review the diff and restore individual changes in Git, or use "
-                                        "separate worktrees for parallel work.")
+            start = other.get("time", 0)
+            # An abandoned checkpoint is not an infinite interval. Its own undo still requires a known end.
+            end = other.get("end_time", start)
+            if other["commit"] in active or (start < last["end_time"] and end > first["time"]):
+                raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
+                                    "ambiguous; review the diff and restore individual changes in Git, or use "
+                                    "separate worktrees for parallel work.")
         now = self._commit("before safe restore")
         owned = sorted({p for e in entries for _, p in self._pairs(self._git(
             "diff", "--name-status", "--no-renames", "-z", e["commit"], e["end"]))})
@@ -447,7 +476,9 @@ class Snapshots:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
         wanted, found = set(paths), {}
         for i in range(0, len(paths), 200):
-            for row in self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths[i:i + 200]).split("\0"):
+            rows = self._git("--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--",
+                             *paths[i:i + 200])
+            for row in rows.split("\0"):
                 meta, _, path = row.partition("\t")
                 if path in wanted:
                     mode, _, oid = meta.split(" ")
@@ -488,16 +519,16 @@ class Snapshots:
     def changes_since(self, commit: str) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,
         D deleted since the checkpoint."""
-        now = self._commit("now")
-        out = self._git("diff", "--name-status", "--no-renames", "-z", commit, now)
-        parts = [p for p in out.split("\0") if p]
-        return [(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
+        return self._changes(commit, self._commit("now"))
+
+    def _changes(self, commit: str, now: str) -> list[tuple[str, str]]:
+        return self._pairs(self._git("diff", "--name-status", "--no-renames", "-z", commit, now))
 
     def diff(self, commit: str, to: str | None = None, max_chars: int = 400_000, path: str = "",
              paths: list[str] | None = None) -> dict[str, Any]:
         """What changed between *commit* and *to* (the files now when None): each file with its status and line
         counts, and the unified diff (cut at *max_chars*). *path* narrows it to a file or a folder."""
-        spec = ["--", path] if path else ["--", *(f":(literal){p}" for p in paths)] if paths else []
+        spec = ["--", *(f":(literal){p}" for p in ([path] if path else paths or []))]
         with self._locked():
             to = to or self._commit("now")
             status = dict(reversed(pair) for pair in self._pairs(
@@ -520,11 +551,13 @@ class Snapshots:
         parts = [p for p in out.split("\0") if p]
         return [(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
 
-    def undo(self, require_end: bool = False,
-             force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
+    def undo(self, require_end: bool = False, force: bool = False, *, review: str | None = None,
+             expected: tuple[str, str] | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
         """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
         with self._locked():
             entries = self.entries()
+            if expected and (not entries or expected[0] != entries[-1]["commit"]):
+                raise StalePreview()
             if not entries:
                 return None
             last = entries[-1]
@@ -532,11 +565,15 @@ class Snapshots:
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
                                     "inspect the diff and restore individual files in Git instead.")
-            changes = self._restore(last["commit"]) if planned is None else self._apply(*planned, force=force)
+            changes = (self._restore(last["commit"]) if planned is None else
+                       self._apply(*planned, [last], force, review, expected[1] if expected else None))
             self._save(entries[:-1])
         return last, changes
 
     def preview_restore_to(self, commit: str) -> list[dict[str, Any]]:
+        return self.review_restore_to(commit)[0]
+
+    def review_restore_to(self, commit: str) -> tuple[list[dict[str, Any]], str]:
         """What rewinding to *commit* would do to each file, without doing it: its status and line counts, and
         whether someone else's change in it is "kept" or in "conflict" with the turns' own edits."""
         with self._locked():
@@ -562,9 +599,17 @@ class Snapshots:
                 elif path in stats:
                     row.update({k: stats[path][k] for k in ("binary", "added", "deleted")})
                 files.append(row)
-            return files
+            return files, self._review(entries[at:], steps, current)
 
-    def restore_to(self, commit: str, require_end: bool = False, force: bool = False) -> list[tuple[str, str]]:
+    @staticmethod
+    def _review(entries: list[dict[str, Any]], steps: list[tuple[str, str, Any, str]],
+                current: dict[str, Any]) -> str:
+        # New private commits can describe identical files. Bind the decision to contents and turn boundaries.
+        versions = [(path, how, current.get(path)) for path, how, _, _ in steps]
+        return hashlib.sha256(json.dumps([entries, versions], sort_keys=True).encode()).hexdigest()
+
+    def restore_to(self, commit: str, require_end: bool = False, force: bool = False,
+                   *, review: str | None = None) -> list[tuple[str, str]]:
         """Rewind: take back the edits of the turns from *commit* on, which and the later checkpoints are dropped.
         A change someone else made to the same lines stops it (SnapshotConflict) unless *force*; the files as they
         were are then in `overwritten` for restore_paths()."""
@@ -574,40 +619,56 @@ class Snapshots:
             planned = self.plan(entries[at:])
             if require_end and planned is None:
                 raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
-            changes = self._restore(commit) if planned is None else self._apply(*planned, force=force)
+            changes = (self._restore(commit) if planned is None else
+                       self._apply(*planned, entries[at:], force, review))
             self._save(entries[:at])
         return changes
 
-    def _apply(self, now: str, steps: list[tuple[str, str, Any, str]], force: bool = False) -> list[tuple[str, str]]:
+    def _apply(self, now: str, steps: list[tuple[str, str, Any, str]], entries: list[dict[str, Any]],
+               force: bool, review: str | None, expected: str | None = None) -> list[tuple[str, str]]:
+        if expected is not None and (not expected or self._changes(expected, now)):
+            raise StalePreview()
+        current = self._tree(now, [path for path, *_ in steps])
+        revision = self._review(entries, steps, current)
+        if (force or review is not None) and review != revision:
+            raise StalePreview()
         conflicts = [path for path, how, _, _ in steps if how == "conflict"]
         if conflicts and not force:
-            raise SnapshotConflict(conflicts)
-        current = self._tree(now, [path for path, *_ in steps])
+            raise SnapshotConflict(conflicts, revision)
         changes = [(_status(current.get(path), result), path) for path, _, result, _ in steps]
         self._check_restore(changes)
         by_source: dict[str, list[str]] = {}
+        self._prepare_paths(changes)
         for path, _, result, source in steps:
-            if result is None:
-                self._remove(path)
-            elif isinstance(result, bytes):
-                self._clear_dir(path)
+            if isinstance(result, bytes):
                 (self.workdir / path).parent.mkdir(parents=True, exist_ok=True)
                 (self.workdir / path).write_bytes(result)
-            else:
-                self._clear_dir(path)
+            elif result is not None:
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
-            for i in range(0, len(paths), 200):
-                self._git("checkout", source, "--", *paths[i:i + 200])
+            self._checkout(source, paths)
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
+        self._replacement = {p: result for p, how, result, _ in steps if how == "conflict" and result}
         return changes
 
-    def restore_paths(self, commit: str, paths: list[str]) -> list[tuple[str, str]]:
+    def restore_paths(self, commit: str, paths: list[str], *, expected: str | None = None) -> list[tuple[str, str]]:
         """Put back only *paths*, of the files that changed since *commit*; the checkpoint stays."""
         wanted = set(paths)
         with self._locked():
-            return self._restore(commit, [c for c in self.changes_since(commit) if c[1] in wanted])
+            now = self._commit("now")
+            if expected is not None:
+                entries = self.entries()
+                if not entries or entries[-1]["commit"] != commit or not expected:
+                    raise StalePreview()
+                owner = self.index.parent.name
+                if not entries[-1].get("end") or entries[-1].get("owner", owner) != owner:
+                    raise SnapshotError("Only completed turns from this conversation can restore files.")
+                if self._tree(expected, paths) != self._tree(now, paths):
+                    raise StalePreview()
+            if self.overwritten == (commit, paths) and self._tree(now, paths) != self._replacement:
+                raise StalePreview()
+            return self._restore(commit, [c for c in self._changes(commit, now) if c[1] in wanted])
 
     def restore(self, commit: str) -> list[tuple[str, str]]:
         """Put back every file that changed since *commit*. Returns those changes."""
@@ -615,7 +676,24 @@ class Snapshots:
             return self._restore(commit)
 
     def _check_restore(self, changes: list[tuple[str, str]]) -> None:
-        """Gitlinks save commit IDs, not the repositories that a directory replacement would erase."""
+        """Verify the entire disk footprint before removing anything. Git omits ignored files and empty folders."""
+        removals = {self.workdir / name for status, name in changes if status == "A"}
+        parents = {p for target in removals for p in target.parents}
+
+        def inspect(path: Path) -> int:
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                return 0
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return stat.S_IFLNK
+            return info.st_mode
+
+        def refuse(path: Path) -> None:
+            name = path.relative_to(self.workdir).as_posix()
+            raise SnapshotError(f"Cannot replace {name}: it is outside the reviewed changes. "
+                                "No files were changed; checkpoints were kept.")
+
         def check(directory: Path) -> None:
             try:
                 (directory / ".git").lstat()
@@ -632,35 +710,52 @@ class Snapshots:
 
         checked: set[Path] = set()
         try:
-            for _, path in changes:
+            for status, path in changes:
                 target = self.workdir / path
                 # Old file paths can now be inside a repository, even when that repository is not selected.
-                for parent in target.parents:
+                for parent in reversed(target.relative_to(self.workdir).parents):
+                    parent = self.workdir / parent
                     if parent == self.workdir or parent in checked:
-                        break
+                        continue
+                    mode = inspect(parent)
+                    if mode and not stat.S_ISDIR(mode) and parent not in removals:
+                        refuse(parent)
                     check(parent)
                     checked.add(parent)
-                if target.is_dir() and not target.is_symlink():
-                    # Do not follow links: removing a link does not remove the repository it points to.
-                    for directory, _, _ in os.walk(target, onerror=unreadable, followlinks=False):
-                        check(Path(directory))
+                mode = inspect(target)
+                if stat.S_ISDIR(mode):
+                    extra = None
+                    for directory, dirs, files in os.walk(target, onerror=unreadable, followlinks=False):
+                        folder = Path(directory)
+                        check(folder)
+                        for name in dirs[:]:
+                            child = folder / name
+                            if not stat.S_ISDIR(inspect(child)):
+                                dirs.remove(name)
+                                files.append(name)
+                            elif child not in parents:
+                                extra = child
+                        for name in files:
+                            if folder / name not in removals:
+                                refuse(folder / name)
+                    if extra:
+                        refuse(extra)
+                elif mode and status == "D":
+                    refuse(target)
         except OSError as exc:
             raise SnapshotError(f"Cannot check restore paths: {exc}. "
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
         try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target, onerror=self._make_writable)    # a read-only file below must not stop an undo
-            else:
-                try:
-                    target.unlink()
-                except PermissionError:
-                    if os.name != "nt" or target.is_symlink():
-                        raise
-                    self._make_writable(os.unlink, str(target), None)
+            try:
+                target.unlink()
+            except PermissionError:
+                if os.name != "nt" or target.is_symlink() or target.is_dir():
+                    raise
+                target.chmod(stat.S_IWRITE)
+                target.unlink()
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -670,35 +765,29 @@ class Snapshots:
             parent.rmdir()
             parent = parent.parent
 
-    @staticmethod
-    def _make_writable(function: Any, path: str, _error: Any) -> None:
-        """rmtree's retry: Windows keeps a read-only file from being removed; clear the bit and try the step again."""
-        if os.name == "nt" and not os.path.islink(path):
-            try:
-                os.chmod(path, stat.S_IWRITE)
-            except OSError:
-                pass
-        function(path)
+    def _prepare_paths(self, changes: list[tuple[str, str]]) -> None:
+        # Remove named children before writing a file in place of their directory. Never recursively delete a tree.
+        for status, path in changes:
+            if status == "A":
+                self._remove(path)
+        for status, path in changes:
+            target = self.workdir / path
+            if status != "A" and target.is_dir() and not target.is_symlink():
+                try:
+                    target.rmdir()
+                except OSError as exc:
+                    raise SnapshotError(f"Cannot replace directory {path}: {exc}") from None
 
-    def _clear_dir(self, path: str) -> None:
-        import shutil
-        target = self.workdir / path
-        if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target, onerror=self._make_writable)
+    def _checkout(self, commit: str, paths: list[str]) -> None:
+        for i in range(0, len(paths), 200):
+            self._git("--literal-pathspecs", "checkout", commit, "--", *paths[i:i + 200])
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
             changes = self.changes_since(commit)
         self._check_restore(changes)
-        to_checkout: list[str] = []
-        for status, path in changes:
-            if status == "A":
-                self._remove(path)
-            else:
-                self._clear_dir(path)
-                to_checkout.append(path)
-        for i in range(0, len(to_checkout), 200):
-            self._git("checkout", commit, "--", *to_checkout[i:i + 200])
+        self._prepare_paths(changes)
+        self._checkout(commit, [path for status, path in changes if status != "A"])
         return changes
 
 

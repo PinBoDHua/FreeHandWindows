@@ -150,7 +150,7 @@ class ProjectHistory(FileHistory):
 
         def add() -> None:
             if lines:
-                (here if where == self.cwd else elsewhere).append("".join(lines))
+                (here if where == self.cwd else elsewhere).append("\n".join(lines))
 
         if os.path.exists(self.filename):
             with open(self.filename, "rb") as f:

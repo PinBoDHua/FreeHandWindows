@@ -107,6 +107,18 @@ def directory_link(alias, target):
         alias.symlink_to(target, target_is_directory=True)
 
 
+def test_replay_refuses_another_data_directory(client, monkeypatch, tmp_path):
+    scope = get(client, "state-scope")[1]["scope"]
+    changes = {"freehand.drafts": {"s1": "original"}}
+    with monkeypatch.context() as changed:
+        changed.setenv("FREEHAND_HOME", str(tmp_path / "other home"))
+        assert get(client, "state-scope")[1]["scope"] != scope
+        assert post(client, "state", changes=changes, scope=scope)[0] == 409
+        assert "freehand.drafts" not in workbench_state.read()
+    assert post(client, "state", changes=changes, scope=scope)[0] == 200
+    assert json.loads(workbench_state.read()["freehand.drafts"]) == changes["freehand.drafts"]
+
+
 def test_state_survives_server_ports_and_merges_separate_drafts(client, tmp_path):
     assert post(client, "state", changes={"freehand.drafts": {"a": "first"}, "freehand.sideWidth": "333"})[0] == 200
     assert post(client, "state", changes={"freehand.drafts": {"b": "second"}})[0] == 200
@@ -477,10 +489,14 @@ def test_mcp_quotes_advanced_settings_and_skill_management(client):
     assert post(client, "advanced", values={"unknown": True})[0] == 400
     assert post(client, "skill", name="writer", text="# Writer\nUseful skill")[0] == 200
     assert post(client, "skill", name="writer", text="replacement")[0] == 409
-    assert post(client, "skill", name="writer", text="replacement", replace=True)[0] == 200
-    assert get(client, "skills")[1]["items"][0]["text"] == "replacement"
+    original = get(client, "skills")[1]["items"][0]["version"]
+    assert post(client, "skill", name="writer", text="replacement", replace=True, version=original)[0] == 200
+    assert post(client, "skill", name="writer", text="late", replace=True, version=original)[0] == 409
+    assert post(client, "skill", name="writer", text="late", replace=True)[0] == 409
+    saved = get(client, "skills")[1]["items"][0]
+    assert saved["text"] == "replacement"
     assert post(client, "skill", name="../escape", text="bad")[0] == 400
-    assert post(client, "skill", name="writer", remove=True, confirm=True)[0] == 200
+    assert post(client, "skill", name="writer", remove=True, confirm=True, version=saved["version"])[0] == 200
     assert not get(client, "skills")[1]["items"]
 
 
@@ -528,6 +544,25 @@ def test_git_untracked_preview_bounds_file_reads_after_stat(client, monkeypatch)
     status, error = get(client, "git-diff", sid, path=file.name, untracked="1")
     assert status == 400 and "too large" in error["error"]
     assert requests == [workbench.UNTRACKED_DIFF_MAX + 1]
+
+
+def test_git_panel_only_changes_the_literal_filename(client):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    a, b = cwd / "file[1].txt", cwd / "file1.txt"
+    for f in (a, b):
+        f.write_bytes(b"before\n")
+    git(cwd, "add", ".")
+    git(cwd, "commit", "-m", "initial")
+    a.write_bytes(b"selected\n")
+    b.write_bytes(b"unselected\n")
+    diff = get(client, "git-diff", sid, path=a.name)[1]["patch"]
+    assert "+selected" in diff and "unselected" not in diff
+    for action in ("stage", "unstage", "discard"):
+        assert post(client, "git", sid, action=action, paths=[a.name], confirm=True)[0] == 200
+        assert get(client, "git-diff", sid, path=b.name, staged="1")[1]["patch"] == ""
+    assert a.read_bytes().splitlines() == [b"before"] and b.read_bytes() == b"unselected\n"
 
 
 def test_git_operations_and_isolated_worktree(client):
@@ -680,13 +715,13 @@ def test_safe_undo_preserves_other_files_and_refuses_same_file_edit(client):
     file.write_text("after A")
     c.report_changes(commit)
     (c.cwd / "external.txt").write_text("not the model")
-    assert client.request(f"/api/sessions/{sid}/undo", {})[0] == 200
+    assert client.request(f"/api/sessions/{sid}/undo", c.changes())[0] == 200
     assert file.read_text() == "before" and (c.cwd / "external.txt").read_text() == "not the model"
     commit = c.snaps.checkpoint("another A")
     file.write_text("A")
     c.report_changes(commit)
     file.write_text("later editor")
-    status, data = client.request(f"/api/sessions/{sid}/undo", {})
+    status, data = client.request(f"/api/sessions/{sid}/undo", c.changes())
     assert status == 409 and "changed after" in data["error"]
     assert file.read_text() == "later editor"
 
@@ -751,7 +786,7 @@ def test_legacy_or_unfinished_undo_is_not_assumed_to_be_this_sessions_work(clien
     c = client.hub.controller(sid)
     c.snaps.checkpoint("no recorded turn end")
     (c.cwd / "external.txt").write_text("unknown authorship")
-    status, data = client.request(f"/api/sessions/{sid}/undo", {})
+    status, data = client.request(f"/api/sessions/{sid}/undo", c.changes())
     assert status == 409 and "authorship" in data["error"]
     assert (c.cwd / "external.txt").read_text() == "unknown authorship"
 
@@ -816,6 +851,43 @@ def test_editor_lookup_failure_is_actionable_on_both_routes(client, monkeypatch)
     for status, data in (post(client, "editor", sid, editor="code", path="sample.py"),
                          client.request(f"/api/sessions/{sid}/file-action", {"action": "editor", "path": "sample.py"})):
         assert status == 409 and "PATH" in data["error"]
+
+
+def test_a_branch_adds_only_its_own_calls_and_usage_follows_call_dates(client):
+    from freehand import stats
+    from freehand.runtime.agent import Agent
+
+    def add_usage(agent, amount, timestamp):
+        agent.meta["turn"] += 1
+        agent.account({"usage": {"input_tokens": amount, "output_tokens": 1}})
+        agent.save_transcript()
+        agent.save_meta()
+        path = agent.log_dir / "journal.jsonl"
+        events = path.read_text(encoding="utf-8").splitlines()
+        events[-1] = json.dumps({**json.loads(events[-1]), "ts": timestamp})
+        path.write_text("\n".join(events) + "\n", encoding="utf-8")
+
+    def summary(since):
+        by = {}
+        stats.freehand(since, by)
+        return sum(t.calls for t in by.values()), sum(t.input for t in by.values())
+
+    now = time.time()
+    parent = client.hub.controller(create(client))
+    add_usage(parent.agent, 500, now - 10 * 86400)
+    add_usage(parent.agent, 30, now)
+    child = Agent(session.fork(parent.dir))
+    child.start()
+    assert summary(0) == (2, 530)
+    assert summary(now - 86400) == (1, 30)
+    rows = get(client, "usage")[1]["items"]
+    assert sum(r["input"] for r in rows) == 530
+    add_usage(child, 20, now)
+    assert summary(0) == (3, 550)
+    assert summary(now - 86400) == (2, 50)
+    rows = get(client, "usage")[1]["items"]
+    assert sum(r["input"] for r in rows) == 550
+    assert sum(item["input"] for row in rows for item in row["usage"] if item["updated"] == now) == 50
 
 
 def test_app_inbox_keeps_outcomes_and_usage_is_local(client):

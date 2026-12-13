@@ -166,6 +166,40 @@ def test_logout_revokes_the_refresh_token(fake_auth, isolated_home):
     assert "refresh_token" not in acct and acct["client_id"] == "oaiapp_test" and store.host_id() == host
 
 
+@pytest.mark.parametrize("action", ["login", "logout"])
+@pytest.mark.parametrize("update", ["other", "account", "refresh"])
+def test_remote_sign_in_and_out_preserve_concurrent_store_changes(fake_auth, isolated_home, monkeypatch,
+                                                                 action, update):
+    signed_in_store(isolated_home)
+    store, post = auth.Store(), auth.post_form
+
+    def while_waiting(*args, **kwargs):
+        data = store.load()
+        data["revision"] = 2
+        if update == "account":
+            data["accounts"]["other"] = {"subject": "other"}
+            data["active"] = "other"
+        if update == "refresh":
+            data["accounts"][data["active"]]["expires_at"] = 42
+        store.save(data)
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(auth, "post_form", while_waiting)
+    if action == "logout":
+        auth.logout(store)
+    elif update == "other":
+        auth.login(store, port=0, open_browser=browser(fake_auth), notify=lambda s: None)
+    else:
+        with pytest.raises(auth.AuthError, match="changed"):
+            auth.login(store, port=0, open_browser=browser(fake_auth), notify=lambda s: None)
+    saved = store.load()
+    assert saved["revision"] == 2
+    if update == "account":
+        assert saved["active"] == "other"
+    if update == "refresh":
+        assert store.active()["expires_at"] == 42 and store.has_login()
+
+
 def test_list_models_shows_only_listed_plan_models_and_reads_api_key_lists(fake_auth, monkeypatch):
     assert auth.list_models("t", fake_auth.url + "/v1") == [{"slug": "gpt-6.1-sol", "name": "GPT-6.1 Sol"}]
     monkeypatch.setattr(auth, "get_json",

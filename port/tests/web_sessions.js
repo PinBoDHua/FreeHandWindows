@@ -89,6 +89,87 @@ function browser(render = false) {
 }
 
 const cases = {
+  async offline() {
+    const b = browser();
+    const opening = b.context.openSession("A");
+    await b.answer("A");
+    const stream = b.streams.at(-1);
+    stream.readyState = 0;
+    stream.onerror();
+    assert.equal(await opening, false);
+    assert.equal(b.view.reconnecting, true);
+    b.greet(stream, "A");
+    assert.equal(b.view.reconnecting, false);
+  },
+  async failed_navigation() {
+    const b = browser();
+    await b.open("A");
+    const opening = b.context.openSession("B");
+    b.request("/api/sessions/B").reject(new Error("missing"));
+    await assert.rejects(opening, /missing/);
+    await b.answer("A");
+    b.greet(b.streams.at(-1), "A");
+    assert.equal(b.streams.filter(s => !s.closed).length, 1);
+  },
+  async first_gap() {
+    const b = browser();
+    const opening = b.context.openSession("A");
+    b.request("/api/sessions/A").resolve({ ...b.data("A"), event_seq: 0 });
+    await tick();
+    const stream = b.streams.at(-1);
+    assert.match(stream.url, /after=0/);
+    stream.emit({ type: "hello", resumed: false, seq: 550 });
+    assert.equal(await opening, false);
+    await b.answer("A");
+    const fresh = b.streams.at(-1);
+    b.greet(fresh, "A");
+    fresh.emit({ type: "text", delta: "once", seq: 551 });
+    fresh.emit({ type: "text", delta: "once", seq: 551 });
+    assert.equal(b.shown.filter(event => event.type === "text").length, 1);
+  },
+  async undo_target() {
+    for (const destination of ["B", "A", null]) {
+      const b = browser(), sent = [];
+      await b.open("A");
+      const preview = Promise.withResolvers();
+      Object.assign(b.context, {
+        at: path => `/api/sessions/${b.view.session}/${path}`, el: () => ({ style: {} }),
+        async api(path, body) {
+          if (!body) return preview.promise;
+          sent.push([path, body]);
+          return { files: [], state: b.view.state };
+        },
+        toast() {}, plural() {}, confirmDialog: async () => true,
+      });
+      vm.runInContext(app.slice(app.indexOf("const undo ="), app.indexOf("async function rewindPreview")), b.context);
+      const pending = vm.runInContext("undo()", b.context);
+      if (destination) { b.context.stopListening(); b.view.session = destination; }
+      preview.resolve({ files: [{ path: "file", status: "M" }], commit: "before", to: "after" });
+      await pending;
+      assert.deepEqual(JSON.parse(JSON.stringify(sent)), destination ? [] : [
+        ["/api/sessions/A/undo", { commit: "before", to: "after" }],
+      ]);
+    }
+  },
+  async revert_target() {
+    const b = browser(), sent = [];
+    await b.open("A");
+    const confirm = Promise.withResolvers();
+    Object.assign(b.context, {
+      at: path => `/api/sessions/${b.view.session}/${path}`,
+      async api(path) { sent.push(path); return { files: [] }; },
+      toast() {}, showChanges() {}, since() {}, confirmDialog: () => confirm.promise,
+      diffData: { data: { commit: "before", to: "after" } },
+    });
+    vm.runInContext(app.slice(app.indexOf("async function revertFiles"), app.indexOf("function drawChanges(")),
+                    b.context);
+    const pending = b.context.revertFiles(["file"]);
+    b.context.stopListening();
+    b.view.session = "B";
+    confirm.resolve(true);
+    await pending;
+    assert.deepEqual(sent, []);
+  },
   async status_order() {
     const context = vm.createContext({
       localStorage: { getItem() { return null; }, setItem() {} },

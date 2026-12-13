@@ -53,7 +53,8 @@ def test_preview_lists_owned_files_and_counts_without_changing_anything(project)
     assert files['new.py']['status'] == 'A' and files['removed.py']['status'] == 'D'
     assert {path.name: path.read_bytes() for path in c.cwd.iterdir() if path.is_file()} == before
     assert c.snaps.entries() == checkpoints and c.agent.items == items
-    status, data = project.request(f'/api/sessions/{c.dir.name}/rewind', {'n': 0, 'what': 'both'})
+    request = {'n': 0, 'what': 'both', 'version': data['version'], 'review': data['review']}
+    status, data = project.request(f'/api/sessions/{c.dir.name}/rewind', request)
     assert status == 200 and data['files'] == 3
     assert (c.cwd / 'notes.md').read_text() == 'keep\nold\n'
     assert (c.cwd / 'removed.py').read_text() == 'restore me\n'
@@ -82,7 +83,8 @@ def test_preview_conflict_still_allows_conversation_only(project):
     (c.cwd / 'changed.txt').write_text('my later edit\n')
     data = preview(project, c)
     assert [(f['path'], f['conflict']) for f in data['files']] == [('changed.txt', True)] and not data.get('off')
-    status, _ = project.request(f'/api/sessions/{c.dir.name}/rewind', {'n': 0, 'what': 'conversation'})
+    request = {'n': 0, 'what': 'conversation', 'version': data['version']}
+    status, _ = project.request(f'/api/sessions/{c.dir.name}/rewind', request)
     assert status == 200
     assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
 
@@ -96,11 +98,13 @@ def test_a_conflict_stops_the_rewind_until_forced_and_the_change_can_be_put_back
     finish(c, commit)
     (c.cwd / 'changed.txt').write_text('my later edit\n')
     at = f'/api/sessions/{c.dir.name}'
-    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code'})
+    plan = preview(project, c, 1)
+    request = {'n': 1, 'what': 'code', 'version': plan['version'], 'review': plan['review']}
+    status, data = project.request(at + '/rewind', request)
     assert status == 409 and 'changed after the agent edited it' in data['error']
     assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
     assert project.request(at + '/put-back', {})[0] == 409
-    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code', 'force': True})
+    status, data = project.request(at + '/rewind', {**request, 'force': True})
     assert status == 200 and data['overwritten'] == ['changed.txt']
     assert (c.cwd / 'changed.txt').read_text() == 'start\n'
     status, data = project.request(at + '/put-back', {})

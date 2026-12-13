@@ -12,6 +12,7 @@ from freehand import server
     "history_race", "project_race", "same_session_race", "stale_events", "clear_history", "clear_stream",
     "status_order", "seen_storage", "stale_failure", "reconnect", "startup_navigation", "startup_menu",
     "parallel_user_echo", "duplicate_user_event", "user_history_overlap", "stopping_feedback",
+    "undo_target", "revert_target", "offline", "failed_navigation", "first_gap",
 ])
 def test_browser_session_switching(case):
     node = shutil.which("node")

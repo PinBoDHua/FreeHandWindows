@@ -77,9 +77,29 @@ class Trace:
                 for line in f:
                     if line.startswith('{"h":"'):
                         self.seen.add(line[6:70])
-        for rec in _lines(self.requests):
-            if rec.get("kind") == "request":
-                self.n, self.last = rec["n"], self.last[:rec["keep"]] + rec["add"]
+        self._offset = 0
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Take up another writer's request numbers and delta baseline under the turn lock."""
+        try:
+            stream = self.requests.open("rb")
+        except FileNotFoundError:
+            return
+        with stream:
+            stream.seek(self._offset)
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                self._offset = stream.tell()
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("kind") == "request":
+                    self.n, self.last = rec["n"], self.last[:rec["keep"]] + rec["add"]
+                    self.seen.update(rec["add"])
+                    self.seen.add(rec["frame"])
 
     def put(self, value: Any) -> str:
         text = _json(value)
@@ -105,6 +125,7 @@ class Trace:
                      "keep": keep, "add": hs[keep:], "items": len(hs), "sha": _sha(raw), "bytes": len(raw),
                      **({"cache_points": list(cache_points)} if cache_points else {})})
         self.last = hs
+        self._offset = self.requests.stat().st_size
         return self.n
 
     def response(self, n: int, ok: bool, **fields: Any) -> None:

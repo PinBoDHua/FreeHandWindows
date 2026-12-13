@@ -301,6 +301,41 @@ def test_copilot_transcripts_convert_to_other_providers():
         assert providers.convert(converted, target, providers.COPILOT) == items
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_copilot_summary_and_suggestion_reach_the_bridge(tmp_path, monkeypatch, failed):
+    from freehand import suggestions
+    from repl_driver import wait_until
+    sent = []
+
+    class Bridge:
+        def request(self, operation, data, **kwargs):
+            sent.append(data)
+            if failed:
+                raise copilot.CopilotError("unavailable")
+            return {"output": {"role": "assistant", "content": "All done"}, "status": "completed",
+                    "usage": {"input_tokens": 30, "output_tokens": 4}}
+
+    monkeypatch.setattr(copilot, "Bridge", Bridge)
+    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test",
+                     compaction={"keep_recent_tokens": 1})
+    agent = Agent(h)
+    agent.start()
+    agent.items = [{"role": "user", "content": "before" * 500}, {"role": "assistant", "content": "done"},
+                   {"role": "user", "content": "after"}]
+    agent.save_transcript()
+    before = (h / "transcript.json").read_bytes()
+    assert agent.compact_context(force=True) is not failed
+    if failed:
+        assert (h / "transcript.json").read_bytes() == before
+    else:
+        assert "All done" in json.dumps(agent.items) and agent.items[-1]["content"] == "after"
+    manager = suggestions.Suggestions(tmp_path / "suggestion.json", lambda result: None)
+    manager.request("turn", agent.cfg, [{"type": "user", "text": "before"}])
+    wait_until(lambda: manager.saved.get("status") != "pending", what="suggestion completed")
+    assert manager.saved["status"] == ("failed" if failed else "ready")
+    assert len(sent) == 2 and all(body["tools"] == [] for body in sent)
+
+
 def fake_process(monkeypatch, script):
     real = subprocess.Popen
     seen = []

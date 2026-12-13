@@ -400,7 +400,7 @@ def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, 
     if has_lock_file:
         lock.touch()
     held = []
-    real_move = shutil.move
+    real_move = Path.rename
 
     def move(src, dst):
         # what a turn starting in another Freehand does
@@ -409,9 +409,29 @@ def test_trash_keeps_the_session_lock_until_the_folder_has_moved(has_lock_file, 
         probe.release()
         return real_move(src, dst)
 
-    monkeypatch.setattr(shutil, "move", move)
+    monkeypatch.setattr(Path, "rename", move)
     assert session.trash(folder).is_dir()
     assert held == [True]
+
+
+def test_trash_retries_brief_windows_sharing_violation_under_the_same_lock(isolated_home, monkeypatch):
+    from freehand.runtime import host
+    folder = session.create(None, interactive=True)
+    attempts = []
+    rename = Path.rename
+
+    def busy_once(src, target):
+        attempts.append(target)
+        assert host.is_locked(host.session_lock_path(src))
+        if len(attempts) == 1:
+            exc = PermissionError("in use")
+            exc.winerror = 32
+            raise exc
+        return rename(src, target)
+
+    monkeypatch.setattr(Path, "rename", busy_once)
+    moved = session.trash(folder)
+    assert moved.is_dir() and not folder.exists() and attempts == [moved, moved]
 
 
 @pytest.mark.parametrize("kind", ["title", "messages"])

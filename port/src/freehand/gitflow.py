@@ -2,6 +2,7 @@
 pull request), the branch, and a worktree of its own for a new conversation. Nothing here runs for the model."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -214,6 +215,20 @@ def merge_back(worktree: Path) -> dict[str, Any]:
     root = git_root(worktree)
     main = main_worktree(root)
     require(main != root, "This conversation is not in a linked worktree.")
+    with contextlib.ExitStack() as stack:
+        for folder in (root, main):
+            lock = host.FileLock(host.workspace_lock_path(folder), blocking=False)
+            require(lock.acquire(), "A session is working in this folder.", 409)
+            stack.callback(lock.release)
+            state = Path(git(folder, "rev-parse", "--absolute-git-dir").strip())
+            operations = ("MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD", "rebase-apply",
+                          "rebase-merge", "sequencer", "BISECT_START", "index.lock")
+            require(not any((state / name).exists() for name in operations),
+                    f"Finish the Git operation already in progress in {folder} before merging.", 409)
+        return _merge_clean_worktrees(root, main)
+
+
+def _merge_clean_worktrees(root: Path, main: Path) -> dict[str, Any]:
     branch = _try(root, "branch", "--show-current")
     require(branch, "The worktree is not on a branch.")
     require(not git(root, "status", "--porcelain=v1", "--untracked-files=no").strip(),
@@ -223,10 +238,22 @@ def merge_back(worktree: Path) -> dict[str, Any]:
     require(target != branch, "The main folder has this branch checked out already.", 409)
     require(not git(main, "status", "--porcelain=v1", "--untracked-files=no").strip(),
             f"The main folder ({main}) has uncommitted changes. Commit or stash them, then merge again.", 409)
+    source = git(root, "rev-parse", "HEAD").strip()
+    before = git(main, "rev-parse", "HEAD").strip()
     try:
-        out = git(main, "merge", "--no-ff", "--no-edit", branch, timeout=120)
+        out = git(main, "merge", "--no-ff", "--no-edit", "--", branch, timeout=120)
     except WorkbenchError as exc:
-        _try(main, "merge", "--abort")
-        raise WorkbenchError(f"The merge into {target} conflicts, so it was undone; nothing changed in {main}. "
+        # A failure to start is not a conflict. Only clean up the exact merge we initiated.
+        if (_try(main, "rev-parse", "--verify", "MERGE_HEAD") != source
+                or _try(main, "rev-parse", "HEAD") != before
+                or _try(main, "rev-parse", "ORIG_HEAD") != before
+                or not _try(main, "ls-files", "-u")):
+            raise
+        git(main, "merge", "--abort")
+        require(not _try(main, "rev-parse", "--verify", "MERGE_HEAD")
+                and git(main, "rev-parse", "HEAD").strip() == before
+                and not git(main, "status", "--porcelain=v1", "--untracked-files=no").strip(),
+                f"Could not verify merge cleanup. Check Git status in {main}.", 409)
+        raise WorkbenchError(f"The merge into {target} conflicted and was aborted. "
                              f"Merge in a terminal to resolve it.\n\n{exc}", 409) from None
     return {"output": out, "into": target, "main": str(main), "branch": branch}

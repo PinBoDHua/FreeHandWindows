@@ -452,8 +452,10 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
           open_browser: Callable[[str], Any] | None = None, notify: Callable[[str], Any] = print,
           timeout: float = 600) -> tuple[dict[str, Any], bool]:
     """Run the browser sign-in. Returns (account record, first_sign_in)."""
-    host_id = store.host_id()
-    existing = None if new_account else store.active()
+    with store._locked():
+        host_id = store.host_id()
+        initial = store.load()
+    existing = None if new_account else initial["accounts"].get(initial["active"])
     reauth = bool(existing and existing.get("client_id"))
     client_id = existing["client_id"] if reauth else DYNAMIC_CLIENT_ID
     verifier = b64url(secrets.token_bytes(32))
@@ -501,15 +503,20 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     claims = check_id_token(token["id_token"], issued, nonce)
     if reauth and existing.get("subject") and claims["sub"] != existing["subject"]:
         raise AuthError("signed in as a different account; use `freehand login --new-account` to add it")
-    data = store.load()
-    acct = data["accounts"].get(claims["sub"]) or {}
-    first = not acct.get("client_id")
-    acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
-                client_id=issued, ext_agent_host_id=host_id)
-    _apply_token_response(acct, token)
-    data["accounts"][claims["sub"]] = acct
-    data["active"] = claims["sub"]
-    store.save(data)
+    with store._locked():
+        data = store.load()
+        subject = claims["sub"]
+        if (data["active"] != initial["active"]
+                or data["accounts"].get(subject) != initial["accounts"].get(subject)):
+            raise AuthError("the account changed during sign-in; run `freehand login` again")
+        acct = data["accounts"].get(subject) or {}
+        first = not acct.get("client_id")
+        acct.update(subject=subject, email=claims.get("email"), issuer=claims.get("iss"),
+                    client_id=issued, ext_agent_host_id=host_id)
+        _apply_token_response(acct, token)
+        data["accounts"][subject] = acct
+        data["active"] = subject
+        store.save(data)
     return acct, first
 
 
@@ -534,8 +541,12 @@ def logout(store: Store) -> bool:
         except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError, KeyError):
             pass
         time.sleep(1.0 * (attempt + 1))
-    _clear_tokens(acct)
-    store.save(data)
+    with store._locked():
+        latest = store.load()
+        current = latest["accounts"].get(data["active"])
+        if current == acct:
+            _clear_tokens(current)
+            store.save(latest)
     return revoked
 
 

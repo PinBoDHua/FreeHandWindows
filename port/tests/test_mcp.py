@@ -66,7 +66,7 @@ def stdio_server(tmp_path, monkeypatch, capsys):
 def test_a_server_is_added_listed_and_removed_in_config_json(stdio_server, capsys):
     spec = session.load_settings()["mcp_servers"]["files"]
     assert spec == {"command": sys.executable, "args": [str(stdio_server)], "env": {"FAKE_TOKEN": "${MY_SECRET}"}}
-    assert cli.main(["mcp"]) == 0 and f"files  {sys.executable} {stdio_server}" in capsys.readouterr().out
+    assert cli.main(["mcp"]) == 0 and f"files  {Path(sys.executable).name}\n" == capsys.readouterr().out
     assert cli.main(["mcp", "add", "both", "--url", "http://x", "--", "cmd"]) == 2
     assert cli.main(["mcp", "add", "bad name", "--url", "http://x"]) == 2
     assert cli.main(["mcp", "remove", "files"]) == 0 and session.load_settings()["mcp_servers"] == {}
@@ -133,6 +133,46 @@ def test_a_dying_server_does_not_put_credentials_from_stderr_into_the_error(tmp_
 ])
 def test_redaction_covers_the_usual_credential_shapes(text, hidden):
     assert hidden not in mcp.redact_diagnostics(text)
+
+
+def test_mcp_summaries_exclude_private_url_parts_and_launch_arguments(tmp_path, capsys):
+    from freehand import server
+    marker = "private-example"
+    url = f"https://{marker}@example.test:9443/{marker}?param={marker}#{marker}"
+    assert cli.main(["mcp", "add", "docs", "--url", url]) == 0
+    assert cli.main(["mcp", "add", "local", "--", sys.executable, marker]) == 0
+    assert cli.main(["mcp"]) == 0
+    shown = capsys.readouterr().out
+    assert marker not in shown and "example.test:9443" in shown
+    settings = server.Hub(tmp_path).settings(tmp_path)
+    assert marker not in json.dumps(settings["mcp"])
+    assert session.read_settings()["mcp_servers"]["docs"]["url"] == url
+
+
+def test_mcp_http_rpc_and_subprocess_errors_share_redaction(tmp_path, monkeypatch, capsys):
+    import urllib.error
+    marker = "private-example"
+    url = f"https://example.test/{marker}"
+    spec = {"url": url}
+
+    def fail(req, **kwargs):
+        raise urllib.error.HTTPError(req.full_url, 403, "Denied", {}, io.BytesIO(marker.encode()))
+
+    monkeypatch.setattr(mcp.auth, "open_same_origin", fail)
+    with pytest.raises(mcp.McpError, match="HTTP 403") as exc:
+        mcp.Http(spec).send({})
+    assert marker not in str(exc.value)
+    client = mcp.Client("test", spec)
+    client.transport.send = lambda message: None
+    client.transport.inbox.append({"id": 1, "error": {"message": json.dumps({"api_key": marker})}})
+    with pytest.raises(mcp.McpError) as exc:
+        client.tools()
+    assert marker not in str(exc.value)
+    script = tmp_path / "failed.py"
+    script.write_text("import sys\nprint(sys.argv[1], file=sys.stderr)\nsys.exit(2)\n")
+    assert cli.main(["mcp", "add", "local", "--", sys.executable, str(script), marker]) == 0
+    assert cli.main(["mcp", "tools", "local"]) == 1
+    assert marker not in capsys.readouterr().err
 
 
 def test_tools_are_listed_and_called_over_http_with_json_and_event_stream_answers(capsys, monkeypatch):

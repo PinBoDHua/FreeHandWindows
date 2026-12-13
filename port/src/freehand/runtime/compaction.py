@@ -48,6 +48,12 @@ class SummaryRequest:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.agent, name)
 
+    def limit_output(self, tokens: int) -> None:
+        if getattr(self.agent.provider, "supports_output_limit", True):
+            self.cfg["max_output_tokens"] = tokens
+        else:
+            self.cfg.pop("max_output_tokens", None)
+
     def __setattr__(self, name: str, value: Any) -> None:
         if name in self.__dict__:
             object.__setattr__(self, name, value)

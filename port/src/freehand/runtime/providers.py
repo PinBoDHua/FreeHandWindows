@@ -177,8 +177,9 @@ class _CancelableLines:
     with a timeout lets the agent's thread notice its cancellation and leave the reader to the socket timeout.
     """
 
-    def __init__(self, agent: Any, lines: Any, aborted: threading.Event, watch: _StallWatch) -> None:
-        self.agent, self.lines, self.aborted, self.watch = agent, lines, aborted, watch
+    def __init__(self, agent: Any, lines: Any, watch: _StallWatch, close: Callable[[], None]) -> None:
+        self.agent, self.lines, self.watch, self.close = agent, lines, watch, close
+        self.aborted = threading.Event()
         self.queue: queue.Queue[Any] = queue.Queue()
         threading.Thread(target=self._read, name="freehand-stream-reader", daemon=True).start()
 
@@ -192,6 +193,7 @@ class _CancelableLines:
             self.queue.put(exc)
         finally:
             self.queue.put(None)
+            self.close()
 
     def __iter__(self) -> Any:
         while True:
@@ -898,27 +900,28 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
         req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
-            with _open_request(agent, _abortable_opener(tracker), req, response_timeout(agent)) as resp:
+            with contextlib.ExitStack() as stack:
+                opened = _open_request(agent, _abortable_opener(tracker), req, response_timeout(agent))
+                resp = stack.enter_context(opened)
                 agent._response_started = True
                 agent._resp = resp
                 try:
                     ctype = resp.headers.get("Content-Type") or ""
-                    aborted = threading.Event()
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
                             with _StallWatch(tracker, stall_timeout(agent)) as watch:
-                                return read_stream(watch.lines(_CancelableLines(agent, resp, aborted, watch)))
+                                # Only the reader closes the buffered response. The parser may finish at the
+                                # protocol's last event while that reader already waits for another socket read.
+                                lines = _CancelableLines(agent, resp, watch, stack.pop_all().close)
+                                try:
+                                    return read_stream(watch.lines(lines))
+                                finally:
+                                    lines.aborted.set()
+                                    tracker.abort(cancel_io=False)
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)
                             raise
-                        finally:
-                            if aborted.is_set() and os.name == "nt":
-                                # HTTPResponse.close() waits for the reader thread's buffered-read lock, which is
-                                # still blocked in recv(). A daemon close lets the turn return while the read ends.
-                                closer = resp.close
-                                resp.close = lambda: None           # type: ignore[method-assign]
-                                threading.Thread(target=closer, name="freehand-stream-close", daemon=True).start()
                     return json.loads(resp.read().decode("utf-8"))
                 finally:
                     agent._resp = None
@@ -1865,6 +1868,7 @@ class Copilot(Chat):
     """Official SDK inference, using Chat-shaped editable history and Freehand-owned tool execution."""
 
     name = COPILOT
+    supports_output_limit = False
     api_base = "https://api.githubcopilot.com"
     api_key_env = "COPILOT_GITHUB_TOKEN"
 

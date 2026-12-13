@@ -66,19 +66,64 @@ def _lines(path: Path) -> Iterable[dict[str, Any]]:
         return
 
 
+def session_usage(s: dict[str, Any], model: str | None) -> list[dict[str, Any]]:
+    """Get the calls made by this session, excluding any journal copied from its parent."""
+    meta = s.get("meta") or {}
+    inherited = meta.get("inherited_usage") or {}
+    records = []
+    try:
+        with (s["path"] / "log" / "journal.jsonl").open("rb") as stream:
+            stream.seek(int(inherited.get("journal_bytes") or 0))
+            for line in stream:
+                if b'"model_call"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    if event.get("kind") != "model_call":
+                        continue
+                    records.append({"model": event.get("request_model") or model, "updated": float(event["ts"]),
+                                    "calls": 1, "input": int(event["input_tokens"]),
+                                    "cached": int(event.get("cached_tokens") or 0),
+                                    "written": int(event.get("cache_write_tokens") or 0),
+                                    "output": int(event["output_tokens"]), "cost": float(event.get("cost_usd") or 0),
+                                    "cost_known": event.get("cost_usd") is not None})
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+    except OSError:
+        pass
+
+    def own(key: str) -> int:
+        return max(0, int(meta.get(key) or 0) - int(inherited.get(key) or 0))
+
+    # Older installations may have only totals, or part of a journal. Count the unrecorded remainder once.
+    missing = own("model_calls") - len(records)
+    if missing > 0 or (not records and not inherited):
+        def unrecorded(key: str, field: str) -> int:
+            return max(0, own(key) - sum(r[field] for r in records))
+
+        cost = float(meta.get("cost_usd") or 0) - float(inherited.get("cost_usd") or 0)
+        records.append({"model": model, "updated": s["updated"], "calls": max(0, missing),
+                        "input": unrecorded("input_tokens", "input"), "cached": unrecorded("cached_tokens", "cached"),
+                        "written": unrecorded("cache_write_tokens", "written"),
+                        "output": unrecorded("output_tokens", "output"),
+                        "cost": max(0, cost - sum(r["cost"] for r in records)),
+                        "cost_known": meta.get("cost_known", True)})
+    return records
+
+
 def freehand(since: float, by: dict[str, Totals]) -> None:
     for s in session.all_sessions():
-        if s["updated"] < since:
-            continue
-        m = s.get("meta") or {}
         try:
             model = json.loads((s["path"] / "config.json").read_text(encoding="utf-8")).get("model")
         except (OSError, ValueError):
             model = None
-        cost = float(m.get("cost_usd") or 0) if m.get("cost_known", True) else None
-        by.setdefault(f"Freehand|{model}", Totals()).add(
-            s["id"], model, int(m.get("model_calls") or 0), int(m.get("input_tokens") or 0),
-            int(m.get("cached_tokens") or 0), int(m.get("cache_write_tokens") or 0), int(m.get("output_tokens") or 0), cost)
+        for record in session_usage(s, model):
+            if record["updated"] < since:
+                continue
+            name = record["model"]
+            by.setdefault(f"Freehand|{name}", Totals()).add(
+                s["id"], name, record["calls"], record["input"], record["cached"], record["written"],
+                record["output"], record["cost"] if record["cost_known"] else None)
 
 
 def codex(since: float, by: dict[str, Totals], root: Path | None = None) -> None:

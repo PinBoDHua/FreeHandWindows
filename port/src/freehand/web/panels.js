@@ -304,11 +304,12 @@
     return `freehand/${slug || new Date().toISOString().slice(0, 10)}`;
   };
   async function chooseWorktree(base) {
+    const project = view.cwd, load = sessionLoad;
     const branch = await askText(tr("New worktree", "新工作树"), tr(`The conversation gets a folder of its own on a new `
       + `branch from ${base}, so it can work beside others without touching your checkout. Name the branch:`,
     `会话将获得独立目录，基于 ${base} 新建分支，可与其他会话并行而不影响当前检出。分支名：`), suggestBranch(),
     { action: tr("Use worktree", "使用工作树") });
-    if (!branch) return;
+    if (!branch || load !== sessionLoad || view.cwd !== project) return;
     view.nextWorktree = { branch: branch.trim(), base };
     drawBranch();
   }
@@ -428,12 +429,22 @@
     ]);
   });
   // what a new conversation is created with: its worktree, then the person's setup scripts in it
-  window.freehandNewSession = () => (view.nextWorktree && view.cwd ? { worktree: view.nextWorktree } : {});
+  window.freehandNewSession = async () => {
+    const project = view.cwd, worktree = view.nextWorktree;
+    if (!project || !worktree) return {};
+    const { items } = await get("scripts", { folder: project });
+    return { project, worktree, setup: items.filter(s => s.setup) };
+  };
   addEventListener("freehand-session-created", (event) => {
-    if (!event.detail.worktree) return;
-    view.nextWorktree = null;
-    const setup = scripts.filter((s) => s.setup);
-    setTimeout(() => guard(async () => { for (const s of setup) await terminal.start(s.command, s.name); })(), 300);
+    const { id, worktree, project, setup } = event.detail;
+    if (!id || !worktree || !project || !setup) return;
+    if (view.nextWorktree === worktree) view.nextWorktree = null;
+    // Creation returns only once the worktree exists. Its terminals must outlive navigation in this tab.
+    guard(async () => {
+      for (const { command, name } of setup) {
+        await api("/api/workbench/terminal", { action: "start", session: id, setup_project: project, command, name });
+      }
+    })();
   });
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
@@ -746,8 +757,12 @@
       try { await start(); } finally { add.disabled = false; }
     })());
     interrupt.addEventListener("click", () => { send("\x03"); keys.focus(); });
-    clear.addEventListener("click",
-      () => { screen.write("\x1b[H\x1b[2J\x1b[3J"); draw(); send("\x0c"); keys.focus(); });
+    clear.addEventListener("click", () => {
+      screen.write("\x1b[H\x1b[2J\x1b[3J");
+      draw();
+      if (current?.mode === "pty") send("\x0c");
+      keys.focus();
+    });
     profiles.addEventListener("click", guard(async () => {
       if (toggleMenuClosed(profiles)) return;
       const version = revision, sid = view.session;

@@ -40,7 +40,7 @@ from rich.table import Table
 from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
-                      usercommands)
+                      turns, usercommands)
 from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -1266,6 +1266,21 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
+def session_workdir(directory: Path) -> Path:
+    """Resolve the same project for the shell, hooks, attachments and the model before opening a session."""
+    config = json.loads(host.read_text_retry(directory / "config.json"))
+    saved = config.get("workdir") if isinstance(config, dict) else None
+    if not isinstance(saved, str) or not Path(saved).is_absolute():
+        raise ValueError("The session has no absolute working directory. Choose another session or project.")
+    cwd = Path(saved)
+    if not cwd.is_dir():
+        raise FileNotFoundError(f"Folder unavailable: {cwd}. Restore it or choose another session or project.")
+    original = session.info(directory).get("cwd")
+    if original and (not isinstance(original, str) or Path(original).resolve() != cwd.resolve()):
+        raise ValueError("The saved project and working folder disagree. Check this session before resuming.")
+    return cwd
+
+
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1331,18 +1346,28 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
-        self.dir = session_dir
-        self.agent = Agent(session_dir)
-        self.agent.log_to_stderr = False
-        self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
-        self.agent.observer = self.observe
-        self.agent.steerable = True                # someone types here: a message can steer a running response
-        hooks.attach(self.agent, session_dir, self.cwd)
-        self.resumed = bool(self.agent.start())
+        cwd = session_workdir(session_dir)
+        agent = Agent(session_dir)
+        agent.log_to_stderr = False
+        agent.login_hint = "/login"
+        agent.observer = self.observe
+        agent.store_images = export.store_parts
+        agent.steerable = True
+        hooks.attach(agent, session_dir, cwd)
+        resumed = agent.start()
+        if Path(agent.cfg["workdir"]) != cwd:
+            raise ValueError("The session folder changed while opening. Open the session again.")
+        if self.prompt is not None and self.cwd != cwd:
+            self.prompt.files = inputs.FileIndex(cwd)
+            history = self.prompt.buffer.history
+            if isinstance(history, inputs.ProjectHistory):
+                self.prompt.buffer.history = inputs.ProjectHistory(history.filename, cwd)
+        self.cwd, self.dir, self.agent = cwd, session_dir, agent
+        self.resumed = bool(resumed)
         self.fresh = not self.resumed or not self.agent.items
-        self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+        self.renderer.workdir = cwd
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-        self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
+        self.snaps = Snapshots(session_dir, cwd)
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
@@ -1652,13 +1677,15 @@ class Interactive:
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
 
     def refresh_models_later(self) -> None:
+        cfg = self.agent.cfg.copy()
+
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
-                        self.set_session_config("context_window", window)
+                if session.models_stale() and session.discover_with_plan(cfg):
+                    session.refresh_models(auth.Store().access_token(), cfg["api_base"], timeout=5)
+                    window = session.context_window(str(cfg["model"]))
+                    if window and window != cfg.get("context_window") and self.agent.cfg == cfg:
+                        session.configure_session(self.agent, "context_window", window, expected=cfg)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
         threading.Thread(target=work, name="freehand-models", daemon=True).start()
@@ -1802,6 +1829,9 @@ class Interactive:
                 return self.command(stripped)
             except session.SettingsError as exc:      # config.json broke while the session was open
                 self.say(f"Not saved as a default: {exc}", "err")
+                return None
+            except SessionBusy as exc:
+                self.say(str(exc), "err")
                 return None
             except OSError as exc:                    # a path that is not there, an editor that is not: said, not fatal
                 where = f": {exc.filename}" if exc.filename else ""
@@ -1991,25 +2021,14 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        turn = turns.Turn(self, text)
+        parts = [p for _, data in images or [] if (p := image_part(data))]
 
-        def record(commit: str | None) -> None:
-            with self.snap_lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
-        parts = []
-        for _, data in images or []:
-            export.store_image(self.dir, data)
-            parts.append(image_part(data))
-        if self.fresh:
-            text = session.context_block(self.cwd, project=self.trusted()) + text
-            self.fresh = False
+        def prepare() -> str:
+            if self.fresh and not self.agent.items:
+                return session.context_block(self.cwd, project=self.trusted()) + text
+            return text
+
         t0 = time.time()
 
         def stopped() -> None:
@@ -2027,31 +2046,24 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, parts, clear_cancel=False, on_cancel=stopped, on_accept=turn,
+                                                prepare=prepare)
         except (Cancelled, KeyboardInterrupt):
-            self.agent.tools_gate = None
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
             self.return_pending()
             return False
         except SessionBusy as exc:
-            ready.wait()
-            self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         except Exception as exc:  # noqa: BLE001
-            ready.wait()
-            self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
-        ready.wait()
-        self.agent.tools_gate = None
-        self.finish_snapshot()
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
             self.snap_warned = True
@@ -2080,16 +2092,8 @@ class Interactive:
         return status in ("replied", "done")
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
-    def set_session_config(self, key: str, value: Any) -> None:
-        self.agent.cfg[key] = value
-        path = self.dir / "config.json"
-        cfg = json.loads(path.read_text(encoding="utf-8"))
-        cfg[key] = value
-        session._atomic_write_json(path, cfg)
-
     def set_config(self, key: str, value: Any) -> None:
-        self.set_session_config(key, value)
-        session.save_session_setting(self.agent.cfg, key, value)
+        session.configure_session(self.agent, key, value)
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
 
@@ -2158,6 +2162,12 @@ class Interactive:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
         self._wait_snapshot()
+        try:
+            with session.edit(self.agent):
+                version = session.conversation_version(self.dir)
+        except SessionBusy as exc:
+            self.say(str(exc), "warn")
+            return
         shown = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
@@ -2175,11 +2185,15 @@ class Interactive:
         text = shown[pick]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
         changes: list[tuple[str, str]] = []
+        conflicts: list[str] = []
+        review = None
         if record and record.get("commit") and not self.snaps.disabled:
             try:
-                changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
+                plan, review = self.snaps.review_restore_to(record["commit"])
+                changes = [(f["status"], f["path"]) for f in plan]
+                conflicts = [f["path"] for f in plan if f["conflict"]]
+            except SnapshotError as exc:
+                self.say(str(exc), "warn")
         files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
         options = ([("Restore code and conversation", f"{files} and everything from this message on")]
                    if changes and cut is not None else [])
@@ -2195,28 +2209,28 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        if "code" in what and record:
-            try:
-                try:
-                    self.snaps.restore_to(record["commit"])
-                except SnapshotConflict as exc:
-                    if not self.overwrite_ok(exc):
-                        return
-                    self.snaps.restore_to(record["commit"], force=True)
-            except SnapshotError as exc:
-                self.say(f"The files could not be restored: {exc}", "err")
-                return
+        code = "code" in what
+        if code and conflicts and not self.overwrite_ok(SnapshotConflict(conflicts, review)):
+            return
+        try:
+            with session.edit(self.agent, restore=self.snaps.workdir if code else None, version=version):
+                if code and record:
+                    self.snaps.restore_to(record["commit"], require_end=True, force=bool(conflicts), review=review)
+                if "conversation" in what and cut is not None:
+                    self.agent.items = self.agent.items[:cut]
+                    self.agent.save_transcript()
+                    self.agent.journal("rewind", users=pick)
+                    self.agent.save_meta()
+                    self.save_messages(records[:max(pick - offset, 0)])
+                    self.fresh = self.fresh or cut == 0
+                    self.context_estimate = None
+                    if "code" not in what and changes:
+                        self.agent.notes.append("[harness] the user rewound the conversation to before one of their "
+                                                f"messages; the files kept the changes made after it: {listing}.")
+        except (SessionBusy, SnapshotError, session.StalePreview) as exc:
+            self.say(f"Could not rewind: {exc}", "err")
+            return
         if "conversation" in what and cut is not None:
-            self.agent.items = self.agent.items[:cut]
-            self.agent.save_transcript()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
-            self.save_messages(records[:max(pick - offset, 0)])
-            self.fresh = self.fresh or cut == 0
-            self.context_estimate = None
-            if "code" not in what and changes:
-                self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
-                                        f"the files kept the changes made after it: {listing}.")
             self.prefill = text
             self.redraw_conversation()
         elif "code" in what:
@@ -2240,14 +2254,11 @@ class Interactive:
         if self.agent.items:
             self.replay(resumed=False, every=every)
 
-    def finish_snapshot(self) -> None:
-        """The turn's end, as the browser records it: undo and rewind then take back only the turn's own edits."""
-        entries = [] if self.snaps.disabled else self.snaps.entries()
-        if entries and not entries[-1].get("end"):
-            try:
-                self.snaps.finish(entries[-1]["commit"], self.snaps.diff(entries[-1]["commit"], max_chars=0)["to"])
-            except SnapshotError:
-                pass
+    def report_changes(self, commit: str) -> None:
+        try:
+            self.snaps.finish(commit, self.snaps.diff(commit, max_chars=0)["to"])
+        except SnapshotError:
+            pass
 
     def overwrite_ok(self, exc: SnapshotConflict) -> bool:
         self.say(str(exc), "warn")
@@ -2259,15 +2270,16 @@ class Interactive:
     def put_back(self) -> bool:
         """After a forced rewind: offer the person's overwritten changes back. True when that was the undo."""
         before, paths = self.snaps.overwritten or ("", [])
-        self.snaps.overwritten = None
         listing = ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
         if not paths or self.select(f"Put back your changes to {tui.fit(listing, 60)} that the rewind replaced?",
                                     [("No, undo the last turn instead", ""), ("Yes, put them back", "")],
                                     filterable=False) != 1:
             return False
         try:
-            done = self.snaps.restore_paths(before, paths)
-        except SnapshotError as exc:
+            with session.edit(self.agent, restore=self.snaps.workdir):
+                done = self.snaps.restore_paths(before, paths)
+                self.snaps.overwritten = None
+        except (SessionBusy, SnapshotError, session.StalePreview) as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return True
         if done:
@@ -2288,10 +2300,16 @@ class Interactive:
             self.say("Nothing to undo in this session.", "dim")
             return
         last = entries[-1]
-        changes = self.snaps.changes_since(last["commit"])
-        if not changes:
-            self.snaps._save(entries[:-1])
-            self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
+        try:
+            plan, review = self.snaps.review_restore_to(last["commit"])
+            changes = [(f["status"], f["path"]) for f in plan]
+            if not changes:
+                with session.edit(self.agent, restore=self.snaps.workdir):
+                    self.snaps.undo(require_end=True, review=review)
+                self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
+                return
+        except (SessionBusy, SnapshotError, session.StalePreview) as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
             return
         names = {"A": "remove (added)", "M": "restore", "D": "restore (deleted)"}
         listing = Text(f"Restore the files to how they were before “{label_text(last)}”:")
@@ -2306,14 +2324,13 @@ class Interactive:
                        filterable=False) != 1:
             self.say("Kept.", "dim")
             return
+        conflicts = [f["path"] for f in plan if f["conflict"]]
+        if conflicts and not self.overwrite_ok(SnapshotConflict(conflicts, review)):
+            return
         try:
-            try:
-                _, done = self.snaps.undo() or (None, [])
-            except SnapshotConflict as exc:
-                if not self.overwrite_ok(exc):
-                    return
-                _, done = self.snaps.undo(force=True) or (None, [])
-        except SnapshotError as exc:
+            with session.edit(self.agent, restore=self.snaps.workdir):
+                _, done = self.snaps.undo(require_end=True, force=bool(conflicts), review=review) or (None, [])
+        except (SessionBusy, SnapshotError, session.StalePreview) as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
         files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
@@ -2436,28 +2453,19 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
-            gw = self.agent.cfg.get("gateway")
-            route = session.gateway_route(arg, gw) if arg and gw else None
-            if route and route["provider"] != self.agent.provider.name:
-                had_items = bool(self.agent.items)
-                try:                                     # e.g. GPT -> Claude: the transcript changes format
-                    self.agent.switch_api(arg, **route)
+            if arg:
+                previous = self.agent.provider.name
+                effort = self.agent.cfg.get("reasoning_effort")
+                try:
+                    self.set_config("model", arg)
                 except ValueError as exc:
                     self.say(str(exc), "err")
-                    arg = ""
-                else:
-                    for k, v in route.items():
-                        self.set_session_config(k, v)
-                    if had_items:
-                        self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
-                                 "was converted and earlier reasoning left out.", "dim")
-            if arg:
-                effort = self.agent.cfg.get("reasoning_effort")
-                self.set_config("model", arg)
-                for key, value in session.model_changes(self.agent.cfg, arg).items():
-                    self.set_session_config(key, value)
+                    return None
+                provider = self.agent.provider.name
+                if previous != provider and self.agent.items:
+                    self.say(f"Switched to the {providers.FORMAT_NAMES[provider]} API; the transcript "
+                             "was converted and earlier reasoning left out.", "dim")
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
-                self.set_session_config("context_window", self.agent.cfg["context_window"])
                 offered = session.model_efforts(self.agent.cfg)
                 if self.agent.cfg.get("reasoning_effort") != effort and offered:
                     self.say(f"Reasoning effort: {effort_label(effort, offered)} → "
@@ -2969,7 +2977,12 @@ class Interactive:
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
-        d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
+        try:
+            with session.edit(self.agent):
+                d = session.fork_locked(self.dir, list(self.agent.items), self.messages())
+        except SessionBusy as exc:
+            self.say(str(exc), "warn")
+            return
         self.open(d)
         self.forget_inputs()
         self.start_over()
@@ -3013,20 +3026,16 @@ class Interactive:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
-            self.open(chosen["path"])
+            before = self.cwd
+            try:
+                self.open(chosen["path"])
+            except (OSError, ValueError) as exc:
+                self.say(f"Cannot resume: {exc}", "err")
+                continue
             self.forget_inputs()
-            where = Path(str(chosen.get("cwd") or self.cwd))
-            moved = where != self.cwd and where.is_dir()
-            if moved:                                        # its folder: commands and @ files are there
-                self.cwd = where
-                if self.prompt is not None:
-                    self.prompt.files = inputs.FileIndex(where)
-                    history = self.prompt.buffer.history
-                    if isinstance(history, inputs.ProjectHistory):
-                        history.cwd = str(where)
             self.start_over()
-            if moved:
-                self.say(f"This session works in {short_path(where)}: commands and @ files are from there now.",
+            if before != self.cwd:
+                self.say(f"This session works in {short_path(self.cwd)}: commands and @ files are from there now.",
                          "dim")
             return
 
@@ -3162,37 +3171,30 @@ def _fetch_models(cfg: dict[str, Any], *, submitted_key: str | None = None) -> l
         result = copilot.invoke("models")
         copilot.remember(result["status"])
         return [m["slug"] for m in result["models"]]
-    gw = cfg.get("gateway")
-    if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),
-                                                    str(gw["api_base"]))]
+    base, key, plan = session.discovery_target(cfg, submitted_key)
+    if cfg.get("gateway"):
+        return [m["slug"] for m in auth.list_models(key, base)]
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
-    official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
-    if provider == "openai-responses" and official and plan_signs(cfg):
-        # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
-        # retired token behind and the next refresh signs the person out.
-        token = auth.Store().access_token()
-        models = session.refresh_models(token, cfg["api_base"], timeout=5)
+    if plan:
+        models = session.refresh_models(key, base, timeout=5)
         return [m["slug"] for m in models if m.get("visibility", "list") == "list" and m.get("slug")]
-    key = None if cfg.get("auth") == "none" else submitted_key or providers.api_key(str(cfg.get("api_key_env") or ""))
     if provider == "anthropic":
         if not key:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
                                                 f"(or set ${cfg.get('api_key_env')}).")
-        return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
+        return [m["slug"] for m in session.refresh_models(key, base, provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
-    return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
+    return [m["slug"] for m in auth.list_models(key, base)] if can_list else []
 
 
 def discard(d: Path) -> None:
     """Remove a session that was never used, with its call trace."""
-    import shutil
-
-    from freehand.runtime import calltrace
-    shutil.rmtree(d, ignore_errors=True)
-    shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+    try:
+        session.trash(d, permanent=True)
+    except (RuntimeError, OSError):
+        pass
 
 
 def file_changes(snaps: Snapshots, commit: str, path: str = "") -> tuple[list[tuple[str, str, str, str]], str]:
@@ -3322,12 +3324,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     agent = Agent(session_dir)
     agent.log_to_stderr = False
     # The runtime keeps its default workdir until start() or run() loads config.json.
-    try:
-        saved_cfg = json.loads(host.read_text_retry(session_dir / "config.json"))
-    except (OSError, ValueError):
-        saved_cfg = {}
-    saved_workdir = saved_cfg.get("workdir") if isinstance(saved_cfg, dict) else None
-    workdir = Path(saved_workdir) if isinstance(saved_workdir, str) and saved_workdir else Path.cwd()
+    workdir = session_workdir(session_dir)
     hooks.attach(agent, session_dir, workdir)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,

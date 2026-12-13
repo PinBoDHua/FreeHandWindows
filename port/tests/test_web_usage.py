@@ -28,6 +28,24 @@ FAKE_USAGE = """(() => {
 })()"""
 
 
+def test_the_first_and_last_days_of_the_week_agree_with_the_chart(client, chrome_page):
+    start(chrome_page, client, wb.create(client))
+    chrome_page.eval("""(() => {
+      const real = fetch;
+      const items = [7, 6, 0].map(ago => {
+        const d = new Date();
+        d.setDate(d.getDate() - ago); d.setHours(0, 0, 0, 0);
+        return {id:"same", cost:ago + 1, updated:d / 1000, model:"example"};
+      });
+      window.fetch = (path, options) => String(path).startsWith("/api/workbench/usage")
+        ? Promise.resolve(Response.json({ items })) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("document.querySelectorAll('.usage-chart .hits > div').length === 7")
+    assert chrome_page.eval("document.querySelector('.usage-total b').textContent") == "$8.00"
+    assert chrome_page.eval("document.querySelector('.usage-stat b').textContent") == "1"
+
+
 def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)

@@ -51,6 +51,19 @@ def test_claude_in_foundry_offers_a_deployment_named_for_the_model(tmp_path, mon
     assert cfg["model"] == "claude-opus-5-5" and cfg["context_window"] == 1000000
 
 
+@pytest.mark.parametrize("service", ["azure", "azure-claude"])
+def test_switching_back_to_the_same_connection_keeps_the_last_explicit_deployment(tmp_path, monkeypatch, service):
+    args = (service, "--resource", "contoso-ai", "--default")
+    assert login(monkeypatch, *args, "--deployment", "prod-v1") == 0
+    connection = new_config(tmp_path)["connection_id"]
+    session.save_setting("context_window", 42000)
+    assert login(monkeypatch, *args, "--deployment", "prod-v2") == 0
+    cfg = new_config(tmp_path)
+    assert (cfg["model"], cfg["context_window"], cfg["connection_id"]) == ("prod-v2", 42000, connection)
+    assert login(monkeypatch, *args) == 0
+    assert new_config(tmp_path)["model"] == "prod-v2"
+
+
 @pytest.mark.parametrize("resource", ["", "evil.com/x", "contoso.evil", "-dash", "Contoso_AI"])
 def test_no_key_is_saved_without_a_resource_name_that_stays_on_azures_host(monkeypatch, capsys, resource):
     assert login(monkeypatch, "azure", *([f"--resource={resource}"] if resource else [])) == 1

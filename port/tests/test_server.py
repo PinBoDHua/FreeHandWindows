@@ -499,15 +499,16 @@ def test_what_a_turn_changed_is_shown_undone_and_rewound(project):
 
         status, since = project.request(at + "/changes")                          # since the last message
         assert since["label"] == "second" and [f["path"] for f in since["files"]] == ["b.txt"]
-        status, undone = project.request(at + "/undo", {})
+        status, undone = project.request(at + "/undo", {"commit": since["commit"], "to": since["to"]})
         assert status == 200 and undone["files"] == [{"status": "A", "path": "b.txt"}]
         assert not (cwd / "b.txt").exists() and (cwd / "a.txt").read_text() == "one\n"
 
         assert project.request(at + "/rewind", {"n": 5, "what": "both"})[0] == 409
-        status, back = project.request(at + "/rewind", {"n": 1, "what": "conversation"})
+        version = undone["state"]["version"]
+        status, back = project.request(at + "/rewind", {"n": 1, "what": "conversation", "version": version})
         assert status == 200 and back["text"] == "second" and back["conversation"] is True
         assert [e["text"] for e in back["history"] if e["type"] == "user"] == ["first"]
-        status, back = project.request(at + "/rewind", {"n": 0, "what": "code"})
+        status, back = project.request(at + "/rewind", {"n": 0, "what": "code", "version": back["state"]["version"]})
         assert status == 200 and back["files"] == 1 and back["text"] == "" and not (cwd / "a.txt").exists()
 
         status, ctx = project.request(at + "/context")
@@ -1312,10 +1313,8 @@ def test_stopped_or_failed_receipt_is_already_idle_and_can_rewind(project, monke
     observed = []
     monkeypatch.setattr(session, "credentials_problem", lambda _cfg: None)
 
-    def submit(text, images, clear_cancel, on_cancel):
-        c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
-        c.agent.journal("user", text=text)
-        c.agent.save_transcript()
+    def run_turn(interactive):
+        assert interactive
         assert c._last_snap.wait(5)
         started.set()
         if outcome == "exception":
@@ -1323,14 +1322,13 @@ def test_stopped_or_failed_receipt_is_already_idle_and_can_rewind(project, monke
         if outcome == "error":
             return "error", "unavailable"
         assert c.agent._cancel.wait(5)
-        on_cancel()                         # as the real one does, before the stop reaches the controller
         raise Cancelled()
 
     def stopped(event):
         if event.get("status") in ("interrupted", "error"):
             observed.append((c.busy, c.stopping, event.get("state")))
 
-    monkeypatch.setattr(c.agent, "submit", submit)
+    monkeypatch.setattr(c.agent, "run_turn", run_turn)
     c.listeners.append(stopped)
     c.send("A message to take back")
     assert started.wait(5)
@@ -1339,7 +1337,8 @@ def test_stopped_or_failed_receipt_is_already_idle_and_can_rewind(project, monke
     c.worker.join(5)
     assert observed and observed[0][:2] == (False, False)
     assert observed[0][2]["busy"] is False
-    status, data = client.request(f"/api/sessions/{sid}/rewind", {"n": 0, "what": "both"})
+    body = {"n": 0, "what": "both", "version": c.state()["version"]}
+    status, data = client.request(f"/api/sessions/{sid}/rewind", body)
     assert status == 200, data
     assert not c.agent.items
 
@@ -1360,7 +1359,8 @@ def test_rewind_explains_other_busy_conversation_but_allows_conversation_only(cl
             assert status == 409 and data["code"] == "folder_busy"
             assert "Another conversation" in data["error"] and "conversation only" in data["error"]
             assert c.agent.items
-        status, data = client.request(f"/api/sessions/{sid}/rewind", {"n": 0, "what": "conversation"})
+        body = {"n": 0, "what": "conversation", "version": c.state()["version"]}
+        status, data = client.request(f"/api/sessions/{sid}/rewind", body)
         assert status == 200 and data["text"] == "Take this message back"
         assert not c.agent.items
     finally:
@@ -1549,14 +1549,15 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     seen, pending_at_turn_start = [], []
     c.listeners.append(seen.append)
 
-    def turn(text, images):
+    def turn(interactive):
         pending_at_turn_start.append([e["id"] for e in c.state()["queued_messages"]])
-        return True
+        return "replied", "ok"
 
-    monkeypatch.setattr(c, "turn", turn)
+    monkeypatch.setattr(c.agent, "run_turn", turn)
     c.work("start", [])
     assert pending_at_turn_start == [ids, ids[1:], []]
-    assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
+    assert [e["queue_id"] for e in seen if e["type"] == "user" and "queue_id" in e] == ids
+    assert [e["id"] for e in c.messages()[1:]] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
 

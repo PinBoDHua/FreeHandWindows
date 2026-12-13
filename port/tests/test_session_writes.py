@@ -4,8 +4,87 @@ import threading
 import time
 from pathlib import Path
 
-from freehand import session
+import pytest
+
+from fake_providers import FakeAnthropic, text
+from fakes import FakeResponses, say
+from freehand import control, session, ui
 from freehand.runtime.agent import Agent
+
+
+def test_two_windows_send_to_the_new_provider_with_its_own_format(tmp_path, monkeypatch):
+    monkeypatch.setenv("GW", "fixture")
+    gpt, claude = FakeResponses([[say("one")], [say("three")]]), FakeAnthropic([[text("two")]])
+    try:
+        session.write_settings({"gateway": {"api_base": gpt.url + "/v1", "anthropic_api_base": claude.url,
+                                             "api_key_env": "GW"}, "model": "gpt-first"})
+        d = session.create(tmp_path, interactive=True)
+        first, second = control.Controller(d, tmp_path), control.Controller(d, tmp_path)
+        assert first.agent.submit("first") == ("replied", "one")
+        second.configure("model", "claude-new")
+        assert first.agent.submit("second") == ("replied", "two")
+        first.configure("model", "gpt-last")
+        assert second.agent.submit("third") == ("replied", "three")
+    finally:
+        gpt.close()
+        claude.close()
+    assert [r["model"] for r in gpt.requests] == ["gpt-first", "gpt-last"]
+    assert [r["model"] for r in claude.requests] == ["claude-new"]
+    assert "add it as an image block to" in claude.requests[0]["system"]
+    messages = json.dumps(claude.requests[0]["messages"])
+    assert "input_text" not in messages and "first" in messages and "second" in messages
+    assert "two" in json.dumps(gpt.requests[-1]["input"])
+    assert "add it as an input_image part to" in gpt.requests[-1]["instructions"]
+
+
+def test_config_sync_in_an_empty_session_and_across_unchanged_transcripts(tmp_path):
+    session.save_setting("gateway", {"api_base": "https://gateway.example/v1"})
+    d = session.create(tmp_path, interactive=True)
+    first, second = control.Controller(d, tmp_path), control.Controller(d, tmp_path)
+    second.configure("model", "claude-first")
+    assert not (d / "transcript.json").exists()
+    assert first.agent.sync() and first.agent.provider.name == "anthropic"
+    first.agent.add_user_context("shared")
+    assert second.agent.sync() and second.agent.items == first.agent.items
+    before = (d / "transcript.json").read_bytes()
+    terminal = object.__new__(ui.Interactive)
+    terminal.agent, terminal.dir, terminal.overrides = first.agent, d, {}
+    terminal.set_config("model", "claude-new")
+    assert (d / "transcript.json").read_bytes() == before
+    second.refresh()
+    assert second.agent.cfg["model"] == "claude-new"
+    assert not second.agent.sync()
+
+
+def test_config_change_cannot_convert_a_session_that_is_being_written(tmp_path):
+    session.save_setting("gateway", {"api_base": "https://gateway.example/v1"})
+    d = session.create(tmp_path, interactive=True)
+    controller = control.Controller(d, tmp_path)
+    controller.agent.add_user_context("keep")
+    before = [(d / name).read_bytes() for name in ("config.json", "transcript.json")]
+    with Agent(d)._session_lock(), pytest.raises(control.ControlError):
+        controller.configure("model", "claude-next")
+    assert before == [(d / name).read_bytes() for name in ("config.json", "transcript.json")]
+
+
+def test_failed_api_conversion_keeps_both_the_previous_format_and_settings(tmp_path, monkeypatch):
+    session.save_setting("gateway", {"api_base": "https://gateway.example/v1"})
+    d = session.create(tmp_path, interactive=True)
+    controller = control.Controller(d, tmp_path)
+    controller.agent.add_user_context("keep")
+    paths = [d / name for name in ("config.json", "transcript.json", ".state/transcript.last_good.json",
+                                   ".state/meta.json")]
+    before = [p.read_bytes() for p in paths]
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(controller.agent, "save_meta", fail)
+    with pytest.raises(control.ControlError, match="disk full"):
+        controller.configure("model", "claude-next")
+    assert before == [p.read_bytes() for p in paths]
+    assert controller.agent.provider.name == "openai-responses"
+    assert controller.agent.items == json.loads(before[1])["items"]
 
 
 def test_reading_session_metadata_while_it_is_replaced_never_raises(tmp_path):

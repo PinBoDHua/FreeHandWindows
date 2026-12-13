@@ -20,6 +20,16 @@ from repl_driver import Driver, wait_until
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_project_history_keeps_logical_lines_and_final_blanks(tmp_path, newline):
+    path = str(tmp_path / "history")
+    history = inputs.ProjectHistory(path, tmp_path)
+    history.store_string(newline.join(["first", "", "第二行", "third", ""]))
+    history.store_string("next")
+    restored = inputs.ProjectHistory(path, tmp_path)
+    assert list(restored.load_history_strings()) == ["next", "first\n\n第二行\nthird\n"]
+
+
 def completions(completer, text):
     return [c.text for c in completer.get_completions(Document(text), None)]
 

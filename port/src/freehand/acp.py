@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__, acp_mcp, control, mcp, session
-from freehand.runtime.agent import image_part
+from freehand.runtime.agent import SessionBusy, image_part
 
 MAX_BYTES = 16 * 1024 * 1024
 
@@ -323,6 +323,7 @@ class Server:
             raise RpcError(-32602, "cwd must be an existing absolute directory.")
         cwd = cwd.resolve()
         specs = acp_mcp.validate(params.get("mcpServers"), cwd)
+        old = None
         if load:
             sid = string(params, "sessionId")
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
@@ -334,37 +335,41 @@ class Server:
             if Path(config["workdir"]).resolve() != cwd:
                 raise RpcError(-32602, "cwd does not match the saved session directory.")
             old = self.sessions.get(sid)
-            if old:
-                if old.active:
-                    raise RpcError(-32000, "Cannot load a session while a prompt is running.")
-                old.close()
-                del self.sessions[sid]
+            if old and old.active:
+                raise RpcError(-32000, "Cannot load a session while a prompt is running.")
         else:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
-        broker = acp_mcp.Broker(directory, specs)
+        ctl = control.Controller(directory, cwd)
+        broker = None
         try:
-            ctl = control.Controller(directory, cwd)
-            if ctl.locked_elsewhere():
-                ctl.closed = True
-                raise RpcError(-32000, "Session is running in another Freehand process.")
-            known = acp_mcp.servers(session.load_settings(), directory)
-            names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
-            ctl.mcp_names = names
-            if load and not ctl.fresh:
-                ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
-                                   "The current server list replaces the earlier list.\n"
-                                   + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
-                                   + "\n</context>")
-            conv = Conversation(ctl, broker, self.write)
-            if load:
-                conv.replay()
-            self.sessions[directory.name] = conv
-        except Exception:
-            if "ctl" in locals():
-                ctl.closed = True
-                ctl.suggestions.cancel()
-            broker.close()
+            with ctl.agent._session_lock():
+                ctl.agent.sync()
+                ctl.elsewhere = False
+                ctl.fresh = not ctl.agent.items
+                broker = acp_mcp.Broker(directory, specs, replacing=old.broker if old else None, publish=False)
+                known = acp_mcp.servers(session.load_settings(), directory, broker.proposed)
+                names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
+                ctl.mcp_names = names
+                if load and not ctl.fresh:
+                    listing = mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers."
+                    ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
+                                       "The current server list replaces the earlier list.\n"
+                                       + listing + "\n</context>")
+                conv = Conversation(ctl, broker, self.write)
+                if load:
+                    conv.replay()
+                broker.publish()
+                self.sessions[directory.name] = conv
+        except Exception as exc:
+            ctl.closed = True
+            ctl.suggestions.cancel()
+            if broker:
+                broker.close()
+            if isinstance(exc, SessionBusy):
+                raise RpcError(-32000, "Session is running in another Freehand process.") from None
             raise
+        if old:
+            old.close()
         return {} if load else {"sessionId": directory.name}
 
     def close(self) -> None:

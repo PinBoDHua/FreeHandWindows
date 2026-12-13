@@ -739,6 +739,7 @@ class Agent:
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._config_version = _revision(root / "config.json")
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
@@ -748,6 +749,7 @@ class Agent:
         self._transcript_owner: list[dict[str, Any]] | None = None
         self._transcript_prefix: Any = None
         self._backup_sha = ""
+        self._unbacked_inputs: list[dict[str, Any]] = []
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.notes: list[str] = []          # harness notes queued for the next turn
@@ -771,6 +773,8 @@ class Agent:
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
+        self.store_images: Callable[[Path, list[dict[str, Any]]], list[str]] | None = None
+        self.input_id: Callable[[str, bool], str | None] | None = None
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
@@ -872,8 +876,8 @@ class Agent:
                 if (text, []) in self._inbox:
                     self._inbox.remove((text, []))
         for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+            entry = self._user_entry(text, [], queued=True, steered=True)
+            self.observe("delivered", text=text, steered=True, message_id=entry["message_id"])
 
     def unqueue(self, text: str) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
@@ -920,10 +924,12 @@ class Agent:
 
     def load_config(self) -> None:
         p = self.h / "config.json"
+        self._config_version = _revision(p)
         try:
             raw = p.read_bytes()
         except FileNotFoundError:
             raw = write_json(p, DEFAULT_CONFIG)
+            self._config_version = _revision(p)
         try:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -956,24 +962,74 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+    def config_changed(self) -> bool:
+        return _revision(self.h / "config.json") != self._config_version
+
+    def _reload_provider(self) -> None:
+        if hasattr(self.provider, "close"):
+            self.provider.close()
+        self.provider = _providers.get(self.cfg.get("provider"))
+        self.load_prompt()
+        self.request_ends = []
+        self._ws_off = False
+
+    def change_settings(self, changes: dict[str, Any]) -> None:
+        """Called under the session lock. Publish a model and all its route settings in one replacement."""
+        path = self.h / "config.json"
+        previous = path.read_bytes()
+        settings = json.loads(previous)
+        settings.update(changes)
+        if changes.get("provider", self.provider.name) == self.provider.name:
+            write_json(path, settings)
+            self.cfg.update(changes)
+            if "progress_updates" in changes:
+                self.load_prompt()
+        else:
+            self._switch_api(settings, previous)
+        self._config_version = _revision(path)
+
+    def _switch_api(self, settings: dict[str, Any], config: bytes) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
         self.load_transcript_if_edited(when="between turns")
-        old = self.provider.name
+        model, provider, old = settings["model"], settings["provider"], self.provider.name
         items = _providers.convert(self.items, old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
-        self.items = items
-        self.cfg.update(model=model, provider=provider, **settings)
-        if hasattr(self.provider, "close"):
-            self.provider.close()
-        self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
-        self.request_ends = []
-        self.edited_pending = False
+        path = self.h / "config.json"
+        original = {path: config}
+        if before:
+            for p in (self.h / "transcript.json", self.state_dir / "transcript.last_good.json"):
+                original[p] = p.read_bytes() if p.exists() else None
+        prior_items, prior_meta = self.items, self.meta.copy()
+        write_json(path, settings)
+        try:
+            self.items = items
+            self.cfg.update(settings)
+            self._reload_provider()
+            self.edited_pending = False
+            if before:
+                self.save_transcript()
+                self.save_meta()
+        except Exception:
+            # A failed metadata or backup replacement must not leave a converted transcript under the old API.
+            for p, raw in original.items():
+                if raw is None:
+                    p.unlink(missing_ok=True)
+                elif not p.exists() or p.read_bytes() != raw:
+                    with _publish_file(p) as tmp:
+                        tmp.write_bytes(raw)
+            self.items, self.meta = prior_items, prior_meta
+            self.saved_len = before
+            self.transcript_sha = prior_meta.get("transcript_sha") or ""
+            self.edited_pending = bool(prior_meta.get("transcript_edit_pending"))
+            self._transcript_version = None
+            self._backup_sha = ""
+            self.load_config()
+            self._reload_provider()
+            raise
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -981,8 +1037,6 @@ class Agent:
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
-            self.save_transcript()
-            self.save_meta()
 
     def append_note(self, text: str) -> None:
         """A harness note to the model: a developer message, on Claude a mid-conversation system message where the
@@ -1055,6 +1109,13 @@ class Agent:
         self._transcript_owner = self.items
         self.saved_len = len(self.items)
         self.meta["transcript_sha"] = self.transcript_sha
+        # A transient failure can leave an edited prefix pending across a restart. Reference the original
+        # items in this exact transcript so the metadata never contains a second copy of a message or image.
+        if self.edited_pending and self._unbacked_inputs:
+            pending = {id(item) for item in self._unbacked_inputs}
+            self.meta["pending_input_indices"] = [i for i, item in enumerate(self.items) if id(item) in pending]
+        else:
+            self.meta.pop("pending_input_indices", None)
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
             backup = self.state_dir / "transcript.last_good.json"
@@ -1062,6 +1123,7 @@ class Agent:
                 with _publish_file(backup) as tmp:
                     shutil.copyfile(path, tmp)
                 self._backup_sha = self.transcript_sha
+            self._unbacked_inputs.clear()
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
@@ -1112,13 +1174,17 @@ class Agent:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
+        changed = self.config_changed()
+        if changed:
+            self.load_config()
+            self._reload_provider()
         disk = read_json(self.state_dir / "meta.json", None)
         theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
         if not theirs or theirs == self.transcript_sha:
-            return False
+            return changed
         raw = self._read_transcript()
         if raw is None or sha(raw) != theirs:
-            return False
+            return changed
         # Another turn can publish between reads. Restore the exact metadata and bytes we checked.
         self._restore_state(disk, raw, digest=theirs)
         self.context_est = None
@@ -1143,7 +1209,11 @@ class Agent:
             return None
 
     def _restore_state(self, meta: dict[str, Any], raw: bytes | None, *, digest: str | None = None) -> None:
+        self._unbacked_inputs.clear()
+        self.meta.pop("pending_input_indices", None)
         self.meta.update(meta)
+        self._transcript_version = None
+        self._backup_sha = ""
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         if raw is None:
             return
@@ -1155,6 +1225,10 @@ class Agent:
             self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
             self.transcript_sha = ""
         self.saved_len = len(self.items)
+        if self.edited_pending and self.transcript_sha and self.transcript_sha == meta.get("transcript_sha"):
+            indices = meta.get("pending_input_indices")
+            if isinstance(indices, list):
+                self._unbacked_inputs = [self.items[i] for i in indices if type(i) is int and 0 <= i < len(self.items)]
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
@@ -1505,8 +1579,9 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
+                request.cfg = {**original_cfg, "mid_turn_steering": "off",
                                "parallel_tool_calls": True, "request_extra": extra}
+                request.limit_output(cap)
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
@@ -1644,14 +1719,31 @@ class Agent:
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     @contextlib.contextmanager
-    def _session_lock(self) -> Iterator[None]:
+    def _session_lock(self, *, restore: Path | None = None) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        self.state_dir.mkdir(parents=True, exist_ok=True)
         lock = _host.FileLock(_host.session_lock_path(self.h), blocking=False)
         if not lock.acquire():
             raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
         try:
-            yield
+            if not self.h.is_dir():
+                raise SessionBusy("This session was removed. Open another session.")
+            try:
+                config = read_json(self.h / "config.json", {})
+            except ValueError:
+                config = {}
+            folder = config.get("workdir") if isinstance(config, dict) else None
+            cwd = Path(folder or self.cfg.get("workdir") or _host.default_workdir())
+            if restore is not None and restore.resolve() != cwd.resolve():
+                raise SessionBusy("This session's working folder changed. Reopen the session.")
+            workspace = _host.FileLock(_host.workspace_lock_path(cwd), shared=restore is None, blocking=False)
+            if not workspace.acquire():
+                raise SessionBusy("Another conversation is working in this folder.")
+            try:
+                self.state_dir.mkdir(exist_ok=True)
+                self.trace.refresh()
+                yield
+            finally:
+                workspace.release()
         finally:
             lock.release()
 
@@ -1679,11 +1771,7 @@ class Agent:
         resumed = self.load_state()
         self.state_loaded = True
         self.load_config()
-        previous = getattr(self, "provider", None)
-        if hasattr(previous, "close"):
-            previous.close()
-        self.provider = _providers.get(self.cfg.get("provider"))
-        self.load_prompt()
+        self._reload_provider()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         if resumed:
             self.repair_tool_pairs()
@@ -1714,22 +1802,48 @@ class Agent:
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
             self.save_transcript(appended=True)
+            self.save_meta()
+
+    def _user_entry(self, text: str, images: list[dict[str, Any]], *, queued: bool = False,
+                    steered: bool = False) -> dict[str, Any]:
+        message_id = self.input_id(text, queued) if self.input_id else None
+        fields: dict[str, Any] = {"message_id": message_id or uuid.uuid4().hex, "images": len(images)}
+        if steered:
+            fields["steered"] = True
+        if self.store_images:
+            fields["pictures"] = self.store_images(self.h, images)
+        if queued:
+            fields["queued"] = True
+        self.journal("user", text=text, **fields)
+        return fields
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None,
+               on_accept: Callable[[int, dict[str, Any]], Any] | None = None,
+               prepare: Callable[[], str] | None = None) -> tuple[str, str]:
         """Run one interactive turn. A stop calls *on_cancel* (default: interrupted) under the session lock."""
-        with self._session_lock():
+        with self._session_lock(), contextlib.ExitStack() as turn:
             try:
                 self.sync()                 # A stop before the turn starts must save the latest session state.
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
+                if prepare:
+                    text = prepare()
+                    self._check_cancel()
+                at = len(self.items)
+                item = self.provider.user([{"type": "input_text", "text": text}, *(images or [])])
+                entry = self._user_entry(text, images or [])
                 self.flush_notes()
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self.journal("user", text=text, images=len(images or []))
+                self.items.append(item)
+                self._unbacked_inputs.append(item)
                 self.meta["status"] = "running"
                 self.save_transcript(appended=True)
+                if self.edited_pending:
+                    self.save_meta()
+                if on_accept:
+                    turn.enter_context(on_accept(at, entry))
                 status, summary = self.run_turn(interactive=True)
             except (Cancelled, KeyboardInterrupt):
                 (on_cancel or self.interrupted)()
@@ -1772,9 +1886,14 @@ class Agent:
             self.load_transcript_if_edited()
             self.flush_notes()
             for text, images in self.take_pending():
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
+                item = self.provider.user([{"type": "input_text", "text": text}, *images])
+                entry = self._user_entry(text, images, queued=True)
+                self.items.append(item)
+                self._unbacked_inputs.append(item)
+                self.save_transcript(appended=True)
+                self.save_meta()
+                self.observe("delivered", text=text, images=images, pictures=entry.get("pictures", []),
+                             message_id=entry["message_id"])
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
@@ -1804,6 +1923,8 @@ class Agent:
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    # Only roll back the edited history. New user turns and steering may include images.
+                    self.items.extend(self._unbacked_inputs)
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
@@ -1853,6 +1974,7 @@ class Agent:
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
             self.edited_pending = False      # the API accepted what we sent
+            self._unbacked_inputs.clear()
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)

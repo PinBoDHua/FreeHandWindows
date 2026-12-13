@@ -11,7 +11,7 @@ from freehand import server
 @pytest.mark.parametrize("case", [
     "unicode", "keepalive_only_when_leaving", "no_op", "serialized_events", "leaving_supersedes",
     "retry_latest", "timeout", "desktop_backup_close", "desktop_ack_failure", "save_before_restart",
-    "drain_edits_before_restart",
+    "drain_edits_before_restart", "isolate_attachments", "scoped_recovery",
 ])
 def test_storage_recovery(case):
     node = shutil.which("node")

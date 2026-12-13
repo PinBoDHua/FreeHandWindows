@@ -203,6 +203,51 @@ def test_a_conversation_in_a_new_worktree_is_listed_under_its_project_and_merges
     assert [(p["path"], [r["branch"] for r in p["sessions"]]) for p in projects] == [(str(cwd), ["fh/task"])]
 
 
+@pytest.mark.parametrize("scenario", ["pending", "conflict", "failed", "busy"])
+def test_merge_back_only_aborts_its_own_conflicts(client, monkeypatch, scenario):
+    main = client.hub.cwd
+    repo(main)
+    work = gitflow.new_worktree(main, "topic")
+    (work / "a.txt").write_text("topic\n")
+    git(work, "commit", "-am", "topic")
+    (main / "a.txt").write_text("main\n")
+    git(main, "commit", "-am", "main")
+    head = main / ".git" / "MERGE_HEAD"
+    if scenario == "pending":
+        git(main, "merge", "--no-commit", "-s", "ours", "topic")
+        assert head.exists()
+    before = head.read_bytes() if head.exists() else None
+    merging = []
+    original = gitflow.git
+
+    def watch(root, *args, **kwargs):
+        if args[0] == "merge":
+            merging.append(args)
+            if scenario == "failed" and "--abort" not in args:
+                raise workbench.WorkbenchError("could not start", 409)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(gitflow, "git", watch)
+    if scenario == "busy":
+        main_session = client.hub.controller(create(client))
+        main_session.busy = True
+        try:
+            d = session.create(work, interactive=True)
+            assert post(client, "git", d.name, action="merge-back", confirm=True)[0] == 409
+        finally:
+            main_session.busy = False
+    else:
+        with pytest.raises(workbench.WorkbenchError):
+            gitflow.merge_back(work)
+    assert (head.read_bytes() if head.exists() else None) == before
+    assert (main / "a.txt").read_text() == "main\n"
+    assert not git(main, "status", "--porcelain").strip()
+    if scenario in ("busy", "pending"):
+        assert not merging
+    else:
+        assert sum("--abort" in args for args in merging) == (scenario == "conflict")
+
+
 def test_project_scripts_are_the_persons_and_run_in_a_terminal(client):
     cwd = client.hub.cwd
     status, saved = post(client, "scripts", None, folder=str(cwd),
@@ -232,7 +277,8 @@ def test_one_file_is_put_back_and_the_rest_stay(client):
     (c.cwd / "back.txt").write_text("after")
     (c.cwd / "new.txt").write_text("made")
     c.report_changes(commit)
-    status, done = client.request(f"/api/sessions/{sid}/revert-files", {"paths": ["back.txt", "new.txt"]})
+    request = {"paths": ["back.txt", "new.txt"], "commit": commit, "to": c.changes()["to"]}
+    status, done = client.request(f"/api/sessions/{sid}/revert-files", request)
     assert status == 200, done
     assert sorted(f["path"] for f in done["files"]) == ["back.txt", "new.txt"]
     assert (c.cwd / "back.txt").read_text() == "before" and not (c.cwd / "new.txt").exists()

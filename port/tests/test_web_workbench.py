@@ -217,17 +217,28 @@ def test_port_change_restores_text_attachments_preferences_and_session(client, c
         second.close()
 
 
-def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(client, chrome_page):
+def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(client, chrome_page, monkeypatch):
     sid = create(client)
     start(chrome_page, client, sid)
     # the terminal drawer under the conversation opens with a shell running in it
     chrome_page.eval("freehandWorkbench.open('terminal')")
     chrome_page.wait_for("Boolean(document.querySelector('.term-tab')) && !document.querySelector('.termdock').hidden")
-    chrome_page.eval("document.querySelector('.term-input').dispatchEvent(new ClipboardEvent('paste', "
-                     "{clipboardData: new DataTransfer(), bubbles:true}))")
     # Exercise the actual terminal input API and the browser's output renderer.
     wait_until(lambda: client.hub.workbench.terminals, what="a terminal")
     term = next(iter(client.hub.workbench.terminals.values()))
+    if not term._pipe_mode:
+        written, write = [], term.write
+
+        def capture(text):
+            write(text)
+            written.append(text)
+
+        monkeypatch.setattr(term, "write", capture)
+        chrome_page.eval("""document.querySelector('[aria-label="Clear the screen"]').click()""")
+        wait_until(lambda: written, what="Ctrl-L to the pseudo-terminal")
+        assert written == ["\x0c"]
+    chrome_page.eval("document.querySelector('.term-input').dispatchEvent(new ClipboardEvent('paste', "
+                     "{clipboardData: new DataTransfer(), bubbles:true}))")
     term.write("printf 'browser-%s\\n' terminal\n")
     chrome_page.wait_for("document.querySelector('.terminal-screen').textContent.includes('browser-terminal')")
     # appearance is a page of the one settings window
@@ -259,6 +270,7 @@ def test_line_terminal_edits_locally_and_submits_with_enter(client, chrome_page,
                      "if (delay === 250 && ['poll', 'tick'].includes(fn.name)) { window.idlePoll = true; delay = 60000; }"
                      "return schedule(fn, delay, ...args); }; })()")
     chrome_page.wait_for("window.idlePoll")  # Hold the idle tick so the input has to wake the poll itself.
+    chrome_page.eval("""document.querySelector('[aria-label="Clear the screen"]').click()""")
     chrome_page.eval("(() => { const field = document.querySelector('.term-input.line'); "
                      "field.value = `printf 'browser-%s\\\\n' 中文`; "
                      "field.dispatchEvent(new InputEvent('input', {bubbles: true})); })()")
@@ -439,7 +451,8 @@ def test_sidebar_refresh_keeps_keyboard_focus(client, chrome_page):
     assert chrome_page.eval("document.activeElement.matches('#sessions .row')")
 
 
-def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_page):
+@pytest.mark.parametrize("resumed", [False, True])
+def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_page, resumed):
     first, second = create(client), create(client)
     start(chrome_page, client, first)
     chrome_page.eval("window.originalEvents = EventSource; window.delayedStreams = []; "
@@ -447,8 +460,13 @@ def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_p
                      f"window.opening = openSession({json.dumps(second)}); void 0")
     chrome_page.wait_for("delayedStreams.length === 1")
     chrome_page.eval("document.querySelector('#inbox').focus(); "
-                     "delayedStreams[0].onmessage({data:JSON.stringify({type:'hello',state:view.state})})")
+                     "window.greet = (stream, resumed) => stream.onmessage({ "
+                     "data: JSON.stringify({type:'hello', state:view.state, resumed}) }); "
+                     f"greet(delayedStreams[0], {json.dumps(resumed)})")
     chrome_page.eval("opening")
+    if not resumed:
+        chrome_page.wait_for("delayedStreams.length === 2")
+        chrome_page.eval("greet(delayedStreams[1], true)")
     assert chrome_page.eval("document.activeElement.matches('#inbox')")
     chrome_page.eval("window.EventSource = originalEvents")
 

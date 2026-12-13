@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
@@ -11,6 +13,11 @@ from freehand.runtime import auth
 
 KEYS = {"folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside"}
 LIMIT = 48_000_000
+
+
+def scope() -> str:
+    """Identify the directory selected by this service across port changes and restarts."""
+    return hashlib.sha256(os.fsencode(os.path.normcase(str(auth.home().resolve())))).hexdigest()
 
 
 @contextlib.contextmanager

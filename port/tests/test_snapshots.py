@@ -441,6 +441,46 @@ def turns(tmp_path, files):
 LINES = "".join(f"line {i}\n" for i in range(1, 9))
 
 
+@pytest.mark.parametrize("child", ["manual", "node_modules/ignored", "nested/readonly"])
+def test_undo_rejects_unlisted_files_under_a_replacement_directory(tmp_path, child):
+    work, snaps, turn = turns(tmp_path, {"old.txt": "before"})
+    commit = turn("delete", {"old.txt": None, "added.txt": "also keep"})
+    target = work / "old.txt" / child
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"private")
+    if child.endswith("readonly"):
+        target.chmod(stat.S_IREAD)
+    entries = snaps.entries()
+    try:
+        for restore in (lambda: snaps.undo(require_end=True), lambda: snaps.preview_restore_to(commit),
+                        lambda: snaps.restore_paths(commit, ["old.txt", "added.txt"])):
+            with pytest.raises(snapshots.SnapshotError, match="old.txt"):
+                restore()
+            assert (work / "added.txt").read_text() == "also keep"
+            assert target.read_bytes() == b"private"
+            assert snaps.entries() == entries
+    finally:
+        if target.exists():
+            target.chmod(stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("operation", ["undo", "rewind", "select"])
+def test_brackets_are_literal_in_restore_and_diff(tmp_path, operation):
+    name = "[ab].txt"
+    work, snaps, turn = turns(tmp_path, {name: "before", "a.txt": "original"})
+    commit = turn("edit", {name: "after"})
+    (work / "a.txt").write_bytes(b"manual")
+    diff = snaps.diff(commit, path=name)
+    if operation == "undo":
+        snaps.undo(require_end=True)
+    elif operation == "rewind":
+        snaps.restore_to(commit, require_end=True)
+    else:
+        snaps.restore_paths(commit, [name])
+    assert {p.name: p.read_bytes() for p in work.iterdir()} == {name: b"before", "a.txt": b"manual"}
+    assert [f["path"] for f in diff["files"]] == [name]
+
+
 def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_them(tmp_path):
     work, snaps, turn = turns(tmp_path, {"a.txt": LINES, "b.txt": "b0\n"})
     c1 = turn("turn 1", {"a.txt": LINES.replace("line 1\n", "agent 1\n")})
@@ -472,7 +512,7 @@ def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_c
     assert (work / "a.txt").read_text() == "a1-human\n" and (work / "b.txt").read_text() == "b1-agent\n"
     assert len(snaps.entries()) == 2
 
-    snaps.restore_to(c1, require_end=True, force=True)
+    snaps.restore_to(c1, require_end=True, force=True, review=stopped.value.review)
     assert [(work / p).read_text() for p in ("a.txt", "b.txt", "notes.txt")] == ["a0\n", "b0\n", "n1-human\n"]
     before, paths = snaps.overwritten
     assert paths == ["a.txt"]
@@ -496,7 +536,7 @@ def test_files_whose_lines_cannot_be_merged_are_conflicts(tmp_path):
     with pytest.raises(SnapshotConflict) as stopped:
         snaps.restore_to(c1, require_end=True)
     assert stopped.value.paths == ["new.txt", "pic.bin"]
-    snaps.restore_to(c1, require_end=True, force=True)
+    snaps.restore_to(c1, require_end=True, force=True, review=stopped.value.review)
     assert (work / "pic.bin").read_text() == "\0one" and not (work / "new.txt").exists()
 
 

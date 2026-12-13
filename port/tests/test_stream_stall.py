@@ -106,6 +106,34 @@ def responses(tmp_path, monkeypatch):
     return srv, h, _event("response.created", {"type": "response.created", "response": {"id": "resp_0"}})
 
 
+@pytest.mark.parametrize("linger", [True, False])
+def test_a_completed_response_does_not_wait_for_the_transport_to_disconnect(linger):
+    srv = FakeResponses([])
+    release, disconnected = threading.Event(), threading.Event()
+
+    def respond(handler):
+        handler.rfile.read(int(handler.headers["Content-Length"]))
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(_event("response.completed", {"response": {"status": "completed"}}))
+        handler.wfile.flush()
+        if linger:
+            release.wait(2)
+        disconnected.set()
+
+    srv.httpd.RequestHandlerClass.do_POST = respond
+    try:
+        agent = SimpleNamespace(user_agent="freehand-test", cfg={})
+        result = providers._post(agent, srv.url, {}, {"stream": True}, providers.read_stream)
+        assert result["status"] == "completed"
+        if linger:
+            assert not disconnected.is_set()
+    finally:
+        release.set()
+        srv.close()
+
+
 @pytest.mark.parametrize("service, beat", [
     (anthropic, PING), (anthropic, COMMENT), (chat, COMMENT), (responses, COMMENT),
     (responses, _event("keepalive", {"type": "keepalive", "sequence_number": 7})),

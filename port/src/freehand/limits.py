@@ -15,11 +15,14 @@ signed in; its numbers are those of the account Codex is signed in to.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 from typing import Any, Callable
 
@@ -83,11 +86,18 @@ def install_codex() -> dict[str, Any]:
 
 def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], timeout: float) -> list[dict[str, Any]]:
     """Run an app server over standard input and output (a JSON object a line) and return the reply to each call."""
-    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            text=True, encoding="utf-8")
-    timer = threading.Timer(timeout, proc.kill)         # a server that never answers must not hold the request
-    timer.start()
+    deadline = time.monotonic() + timeout
+    job = host.ProcessJob()
     try:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", **host.group_kwargs())
+    except BaseException:
+        job.close()
+        raise
+    assigned = job.assign(proc)
+    result: Future[list[dict[str, Any]]] = Future()
+
+    def exchange() -> list[dict[str, Any]]:
         def send(obj: dict[str, Any]) -> None:
             assert proc.stdin is not None
             proc.stdin.write(json.dumps(obj) + "\n")
@@ -113,10 +123,34 @@ def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], tim
             send({"id": n, "method": method, **({"params": params} if params is not None else {})})
             out.append(reply(n))
         return out
+
+    def run() -> None:
+        # Only the reader closes the pipes. Closing a buffered stream from another thread can wait on its lock.
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            with proc.stdin, proc.stdout:
+                result.set_result(exchange())
+        except Exception as exc:
+            if not result.done():
+                result.set_exception(exc)
+
+    try:
+        threading.Thread(target=run, daemon=True).start()
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        raise OSError("the app server timed out") from None
     finally:
-        timer.cancel()
-        proc.kill()
-        proc.wait()
+        job.close()
+        if not host.IS_WINDOWS:
+            # The group can outlive the launcher and keep its stdout open.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        elif not assigned:
+            threading.Thread(target=host.kill_tree, args=(proc,), daemon=True).start()
+        try:
+            proc.wait(timeout=max(0, min(.1, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=proc.wait, daemon=True).start()
 
 
 def _codex_windows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:

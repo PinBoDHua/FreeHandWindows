@@ -25,6 +25,7 @@ let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
 let recoveryPending = false, quittingForUpdate = false;
+let recoveryScope = "", unassignedBackup = false;
 let address = null;                                   // the page's address, token included
 let allowedOrigin = null;                             // updated whenever keepServer starts a server on a new port
 let chineseMenu = process.platform === "win32";
@@ -221,6 +222,13 @@ function showServiceUpdate() {
 }
 
 function showRecoveryNotice() {
+  if (win && unassignedBackup) {
+    win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
+      "'旧草稿备份无法确认所属的数据目录，已保留在 draft-recovery.json 中，未自动导入。' : " +
+      "'An older backup has no data folder ID. It was kept in draft-recovery.json and was not imported.');")
+      .catch(() => {});
+    return;
+  }
   if (!win || !recoveryPending) return;
   win.webContents.executeJavaScript("notice(document.documentElement.lang === 'zh-CN' ? " +
     "'部分草稿仍保存在桌面备份中。可在服务状态与恢复中重启本地服务以重试。' : " +
@@ -511,7 +519,10 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-const recoveryPath = () => path.join(app.getPath("userData"), "draft-recovery.json");
+function recoveryPath(scope = recoveryScope) {
+  if (!scope || scope !== recoveryScope) throw new Error("Draft recovery data folder changed.");
+  return path.join(app.getPath("userData"), `draft-recovery-${scope}.json`);
+}
 async function saveBeforeClose(window) {
   let timer;
   try {
@@ -521,7 +532,7 @@ async function saveBeforeClose(window) {
     ]);
   } catch { /* a crashed renderer can still have pending saves already delivered to the main process */ }
   finally { clearTimeout(timer); }
-  await recovery.settled(recoveryPath());
+  if (recoveryScope) await recovery.settled(recoveryPath());
 }
 
 async function persistDrafts(window, reconnecting = false) {
@@ -531,7 +542,7 @@ async function persistDrafts(window, reconnecting = false) {
     "(window.freehandStorage?.ensureSaved?.() ?? window.freehandStorage?.flush?.())");
   if (saved !== true) throw new Error(menuText("Drafts could not be saved. Keep Freehand open and try again.",
     "草稿尚未保存。请保留 Freehand 窗口并重试。"));
-  await recovery.settled(recoveryPath());
+  if (recoveryScope) await recovery.settled(recoveryPath());
 }
 
 function trusted(event) {
@@ -555,16 +566,40 @@ async function callService(route, body, url = address) {
   return data;
 }
 async function replayRecovery() {
+  const url = address;
+  recoveryScope = "";
+  unassignedBackup = false;
   try {
-    const changes = await recovery.read(recoveryPath());
-    if (Object.keys(changes).length) {
-      await callService("/api/workbench/state", { changes });
-      await recovery.ack(recoveryPath(), changes);
+    const { scope } = await callService("/api/workbench/state-scope", undefined, url);
+    if (url !== address || !/^[0-9a-f]{64}$/.test(scope)) throw new Error("Missing recovery scope.");
+    recoveryScope = scope;
+    const small = { ...await recovery.read(recoveryPath(scope)) }, batches = [];
+    // Match renderer saves. A rejected attachment must not strand another conversation's draft at startup.
+    for (const field of ["freehand.draftImages", "freehand.draftFiles"]) {
+      const entries = small[field];
+      if (!entries || typeof entries !== "object") continue;
+      delete small[field];
+      for (const [id, value] of Object.entries(entries)) batches.push({ [field]: { [id]: value } });
     }
+    if (Object.keys(small).length) batches.unshift(small);
     recoveryPending = false;
+    for (const changes of batches) {
+      if (url !== address || recoveryScope !== scope) throw new Error("Draft recovery data folder changed.");
+      try {
+        await callService("/api/workbench/state", { changes, scope }, url);
+        await recovery.ack(recoveryPath(scope), changes);
+      } catch (error) {
+        recoveryPending = true;
+        if (error.name === "TimeoutError" || error.name === "TypeError") break;
+      }
+    }
   } catch {
     recoveryPending = true;
   }
+  try {
+    const legacy = path.join(app.getPath("userData"), "draft-recovery.json");
+    unassignedBackup = Object.keys(await recovery.read(legacy)).length > 0;
+  } catch { unassignedBackup = true; }
 }
 async function restartService(stop = true, bin = serviceBin) {
   if (restarting) return restarting;
@@ -592,13 +627,14 @@ async function restartService(stop = true, bin = serviceBin) {
   }
 }
 async function launchWithRecovery() {
-  let error = "";
+  let error = "", selected = null;
   while (true) {
-    serviceBin = findFreehand();
+    serviceBin = selected || findFreehand();
     if (serviceBin) {
       try {
         serviceBin = await stagePortableCli(serviceBin);
         const server = await startServer(serviceBin);
+        if (selected) remember({ cli: selected });
         address = server.url;
         serviceStale = server.stale;
         await replayRecovery();
@@ -620,7 +656,7 @@ async function launchWithRecovery() {
     if (answer.response === 4) { app.quit(); return; }
     if (answer.response === 1) {
       const chosen = await dialog.showOpenDialog({ title: "Choose the freehand executable", properties: ["openFile"] });
-      if (!chosen.canceled && chosen.filePaths[0]) remember({ cli: chosen.filePaths[0] });
+      if (!chosen.canceled && chosen.filePaths[0]) selected = chosen.filePaths[0];
     }
     if (answer.response === 2) await shell.openPath(process.env.FREEHAND_HOME || path.join(os.homedir(), ".freehand"));
     if (answer.response === 3) await dialog.showMessageBox({ type: "info", message: "Development installation",
@@ -652,13 +688,13 @@ ipcMain.handle("restart-service", async (event) => {
   await restartService(true);
   return { ok: true };
 });
-ipcMain.handle("save-ui-state", (event, changes) => {
+ipcMain.handle("save-ui-state", (event, changes, scope) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  return recovery.save(recoveryPath(), changes);
+  return recovery.save(recoveryPath(scope || ""), changes);
 });
-ipcMain.handle("ack-ui-state", (event, changes) => {
+ipcMain.handle("ack-ui-state", (event, changes, scope) => {
   if (!trusted(event)) throw new Error("Untrusted window");
-  return recovery.ack(recoveryPath(), changes);
+  return recovery.ack(recoveryPath(scope || ""), changes);
 });
 let installedUpdates = null;
 async function checkUpdates(force = false) {

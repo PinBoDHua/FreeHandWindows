@@ -135,7 +135,8 @@ def test_images_of_a_message_come_back_with_a_rewind_and_are_sent_again(tmp_path
         client.request(at + "/message", {"text": "what is this?",
                                          "images": [{"name": "dot.png", "data": base64.b64encode(PNG).decode()}]})
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn")
-        status, back = client.request(at + "/rewind", {"n": 0, "what": "conversation"})
+        version = client.request(at)[1]["state"]["version"]
+        status, back = client.request(at + "/rewind", {"n": 0, "what": "conversation", "version": version})
         assert status == 200 and back["pictures"] == ["0001.png"] and back["text"] == "what is this?"
         assert client.request(at + "/message", {"text": "x", "pictures": ["../config.json"]})[0] == 404
         assert client.request(at + "/message", {"text": back["text"], "pictures": back["pictures"]})[0] == 200

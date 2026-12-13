@@ -97,7 +97,7 @@ def _known_calls(d: Path) -> dict[str, Any]:
 def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]]:
     """Read the visible events. A rewind (Esc Esc) takes back everything from the message it went back before.
 
-    With pictures, each attachment keeps its original position in the image folder across rewinds.
+    New journal entries name their images. Older entries keep their original offsets across rewinds.
     """
     out: list[dict[str, Any]] = []
     picture_count = 0
@@ -113,10 +113,15 @@ def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]
         del out[starts[n] if n < len(starts) else len(out):]
     if picture_count:
         stored = stored_images(d)
+        named = {p.name: p for p in stored}
         for e in out:
             start = e.pop("picture_start", None)
             if start is not None:
-                e["pictures"] = stored[start:start + e["images"]]
+                names = e.pop("picture_names", None)
+                if isinstance(names, list):
+                    e["pictures"] = [named[n] for n in names if isinstance(n, str) and n in named]
+                else:
+                    e["pictures"] = stored[start:start + e["images"]]
     yield from out
 
 
@@ -134,7 +139,10 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             if ev.get("context_only"):
                 yield {"kind": "shared", "text": text}
             else:
-                yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
+                extra = {"picture_names": ev["pictures"]} if "pictures" in ev else {}
+                if ev.get("message_id"):
+                    extra["message_id"] = ev["message_id"]
+                yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")), **extra,
                        "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
         elif kind == "assistant":
             text = str(ev.get("text", ""))
@@ -216,6 +224,18 @@ def stored_images(d: Path) -> list[Path]:
         return []
 
 
+def store_parts(d: Path, parts: list[dict[str, Any]]) -> list[str]:
+    saved: list[Path] = []
+    try:
+        for part in parts:
+            saved.append(store_image(d, base64.b64decode(part["image_url"].split(",", 1)[1])))
+        return [path.name for path in saved]
+    except Exception:
+        for path in saved:
+            path.unlink(missing_ok=True)
+        raise
+
+
 def store_image(d: Path, data: bytes, *, queued: bool = False) -> Path:
     folder = picture_folder(d, queued=queued)
     if folder.resolve() != folder:
@@ -223,14 +243,28 @@ def store_image(d: Path, data: bytes, *, queued: bool = False) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
     number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
+    # An absent file can still be referenced by name in history or by a pending retry.
+    sequence = folder / ".sequence"
+    if not queued:
+        try:
+            number = max(number, int(sequence.read_text(encoding="utf-8")) + 1)
+        except FileNotFoundError:
+            number = max(number, 1 + sum(int(e.get("images") or 0) for e in journal(d) if e.get("kind") == "user"))
     while True:
         path = folder / f"{number:04d}{ext}"
         try:
             with path.open("xb") as stream:
                 stream.write(data)
-            return path
         except FileExistsError:                         # another writer may have chosen this number meanwhile
             number += 1
+            continue
+        try:
+            if not queued:
+                session._atomic_write_json(sequence, number)
+            return path
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
 
 
 # ---- HTML -------------------------------------------------------------------------------------------------------- #

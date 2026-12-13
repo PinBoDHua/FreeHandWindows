@@ -110,7 +110,8 @@ def test_all_branches_can_be_searched_and_main_selected(client, chrome_page, exi
         page.call("Input.insertText", {"text": "freehand/from-main"})
         key(page, "Enter")
         page.wait_for("view.nextWorktree?.base === 'main' && !dialog.open")
-        assert page.eval("freehandNewSession()") == {"worktree": {"branch": "freehand/from-main", "base": "main"}}
+        assert page.eval("freehandNewSession()") == {
+            "worktree": {"branch": "freehand/from-main", "base": "main"}, "project": str(cwd), "setup": []}
         assert wb.git(cwd, "branch", "--show-current").strip() == "feature/000"
         open_picker(page)
         click(page, ".branch-before button")  # The Local action remains available after choosing a worktree.

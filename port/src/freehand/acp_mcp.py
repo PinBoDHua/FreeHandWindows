@@ -114,9 +114,11 @@ def binding(directory: Path, *, reconnect: bool = False) -> dict[str, Any] | Non
         raise mcp.McpError("The session MCP binding is unreadable; reconnect the ACP client.") from None
 
 
-def servers(settings: dict[str, Any], directory: Path) -> dict[str, dict[str, Any]]:
+def servers(settings: dict[str, Any], directory: Path,
+            bound: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     known = mcp.servers(settings)
-    bound = binding(directory)
+    if bound is None:
+        bound = binding(directory)
     if bound is not None:
         # Tombstones prevent removed client servers from silently becoming global servers on a later load.
         for name in set(bound["names"] + bound.get("removed", [])):
@@ -220,12 +222,14 @@ class Slot:
 
 
 class Broker:
-    def __init__(self, directory: Path, specs: dict[str, dict[str, Any]]):
+    def __init__(self, directory: Path, specs: dict[str, dict[str, Any]], *,
+                 replacing: Broker | None = None, publish: bool = True):
         self.directory = directory
         state = directory / ".state"
         state.mkdir(exist_ok=True)
-        self.lease = host.FileLock(state / "acp.lock", blocking=False)
-        if not self.lease.acquire():
+        self.replacing = replacing
+        self.lease = None if replacing else host.FileLock(host.acp_lock_path(directory), blocking=False)
+        if self.lease and not self.lease.acquire():
             raise ValueError("This session is already connected to another ACP client.")
         self.closed = threading.Event()
         self.epoch = 0
@@ -250,19 +254,40 @@ class Broker:
             self.sock.listen(16)
             self.sock.settimeout(.1)
             removed = sorted(set(old.get("names", []) + old.get("removed", [])) - specs.keys())
-            # Keep names outside transient state too: losing the socket marker must not enable global fallback.
-            session.update_session_json(directory, acp_mcp_names=sorted(set(removed) | specs.keys()))
-            session._atomic_write_json(directory / MARKER, {"socket": self.path, "names": list(specs),
-                                                           "removed": removed, "token": self.token})
+            self.proposed = {"socket": self.path, "names": list(specs), "removed": removed, "token": self.token}
             self.thread = threading.Thread(target=self.serve, name="freehand-acp-mcp", daemon=True)
             self.thread.start()
+            if publish:
+                self.publish()
         except Exception:
+            self.closed.set()
             if self.sock:
                 self.sock.close()
+            if hasattr(self, "thread") and self.thread.is_alive():
+                self.thread.join(1)
             if self.root:
                 shutil.rmtree(self.root)
-            self.lease.close()
+            if self.lease:
+                self.lease.close()
             raise
+
+    def publish(self) -> None:
+        """Transfer ownership only after the replacement is listening and history replay has succeeded."""
+        path = self.directory / MARKER
+        previous = json.loads(host.read_text_retry(path)) if path.exists() else None
+        session._atomic_write_json(path, self.proposed)
+        try:
+            names = sorted(set(self.proposed["removed"]) | self.slots.keys())
+            session.update_session_json(self.directory, acp_mcp_names=names)
+        except Exception:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                session._atomic_write_json(path, previous)
+            raise
+        if self.replacing:
+            self.lease, self.replacing.lease = self.replacing.lease, None
+            self.replacing = None
 
     def serve(self) -> None:
         while not self.closed.is_set():
@@ -315,7 +340,8 @@ class Broker:
             slot.stop()
         self.thread.join(1)
         shutil.rmtree(self.root)
-        self.lease.close()
+        if self.lease:
+            self.lease.close()
 
 
 def worker() -> None:

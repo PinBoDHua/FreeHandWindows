@@ -3,14 +3,38 @@ import json
 import os
 import stat
 import sys
+import time
 
 import pytest
 
 import test_workbench
 from freehand import limits
+from freehand.runtime import host
 
 client = test_workbench.client          # the fixture, under its own name here
 get = test_workbench.get
+
+
+@pytest.mark.parametrize("child,exit_first", [(False, False), (True, False), (True, True)])
+def test_rpc_deadline_covers_descendants_holding_stdout(tmp_path, child, exit_first):
+    path = tmp_path / "child.pid"
+    program = "import sys, subprocess, time, pathlib\n"
+    if child:
+        program += ("p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(2)'])\n"
+                    "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n")
+    if not exit_first:
+        program += "time.sleep(2)\n"
+    start = time.monotonic()
+    with pytest.raises(OSError):
+        limits._rpc([sys.executable, "-c", program, str(path)], [], timeout=.45)
+    assert time.monotonic() - start < 1.5
+    if child and os.name == "nt":
+        pid = int(path.read_text())
+        until = time.monotonic() + 1
+        while host.pid_alive(pid) and time.monotonic() < until:
+            time.sleep(.02)
+        assert not host.pid_alive(pid)
+
 
 FAKE = '''#!{python}
 import json, sys
@@ -28,6 +52,13 @@ for line in sys.stdin:
 SNAPSHOT = {"limitId": "codex", "planType": "plus",
             "primary": {"usedPercent": 4, "windowDurationMins": 300, "resetsAt": 1796487151},
             "secondary": {"usedPercent": 41.5, "windowDurationMins": 10080, "resetsAt": 1797074431}}
+
+
+def test_rpc_accepts_complete_replies_without_waiting_for_eof():
+    program = FAKE.format(python=sys.executable, reply=json.dumps({"result": SNAPSHOT}))
+    call = ("account/rateLimits/read", None)
+    rows = limits._rpc([sys.executable, "-c", program], [call], timeout=3)
+    assert rows == [{"id": 1, "result": SNAPSHOT}]
 
 
 @pytest.fixture()

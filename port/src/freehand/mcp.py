@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import ntpath
 import os
 import queue
 import re
@@ -33,6 +34,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -50,6 +52,9 @@ _SAFE_EXT = re.compile(r"^[a-z0-9]{1,10}$")
 class McpError(Exception):
     """What went wrong with a server, in words for whoever ran the command."""
 
+    def __init__(self, message: str, spec: dict[str, Any] | None = None) -> None:
+        super().__init__(redact_diagnostics(message, spec))
+
 
 def expand(value: Any) -> str:
     """`${NAME}` from the environment; a name that is not set becomes nothing."""
@@ -64,12 +69,25 @@ def servers(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def describe(spec: dict[str, Any]) -> str:
     if spec.get("url"):
-        return str(spec["url"])
-    return " ".join([str(spec["command"]), *map(str, spec.get("args") or [])])
+        try:
+            parsed = urllib.parse.urlsplit(str(spec["url"]))
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+                port = f":{parsed.port}" if parsed.port else ""
+                return f"{parsed.scheme}://{host}{port}"
+        except ValueError:
+            pass
+        return "HTTP server"
+    return ntpath.basename(str(spec["command"]))
 
 
 # ---- transports --------------------------------------------------------------------------------------------------- #
 _REDACTIONS = [
+    (re.compile(r"https?://[^\s\"'<>]+", re.I), "[URL]"),
+    (re.compile(r"""(?i)(["']?[\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)"""
+                r"""(?:"(?:\\.|[^"\\])*"|'[^']*')"""), r"\1…"),
+    (re.compile(r"(?i)\b([\w-]+[_-](?:token|secret|password|passwd|key))(\s*[=:]\s*)[^\s'\";,]+"), r"\1\2…"),
+    (re.compile(r"(?i)(--(?:api[_-]?key|token|secret|password|passwd)\s+)\S+"), r"\1…"),
     # Private keys in full, before their header line is matched by the header rule.
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
      "[private key redacted]"),
@@ -86,11 +104,19 @@ _REDACTIONS = [
 ]
 
 
-def redact_diagnostics(text: str) -> str:
+def redact_diagnostics(text: str, spec: dict[str, Any] | None = None) -> str:
     """A server's stderr can hold credentials (many do print authorization headers on failure), and this text is
     shown to the person and to a model running `freehand mcp call`; redact the usual shapes before it is shown."""
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
+    if spec:
+        value = str if spec.get("_literal") else expand
+        private = [str(v) for v in spec.get("args") or []]
+        for field in ("headers", "env"):
+            private.extend(value(v) for v in (spec.get(field) or {}).values())
+        for part in sorted(private, key=len, reverse=True):
+            if len(part) >= 4:
+                text = text.replace(part, "…")
     return text
 
 
@@ -98,6 +124,7 @@ class Stdio:
     """A server started as a process: one JSON message per line, in and out."""
 
     def __init__(self, spec: dict[str, Any]) -> None:
+        self.spec = spec
         value = str if spec.get("_literal") else expand
         env = {**os.environ, **{str(k): value(v) for k, v in (spec.get("env") or {}).items()}}
         argv = [str(spec["command"]), *map(str, spec.get("args") or [])]
@@ -105,9 +132,9 @@ class Stdio:
             argv[0] = host.resolve_program(argv[0], Path(spec["cwd"]) if spec.get("cwd") else None)
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          env=env, cwd=spec.get("cwd") or None, **host.group_kwargs())
-        except OSError as exc:
+        except (OSError, ValueError):
             # Arguments may contain credentials. Only identify the program in diagnostics.
-            raise McpError(f"could not start `{argv[0]}` ({exc.strerror or exc})") from None
+            raise McpError(f"could not start `{describe(spec)}`") from None
         # A .cmd shim's real server is a grandchild; the job keeps it findable (and killable) however the shim exits.
         self.job = host.ProcessJob()
         self.job.assign(self.proc)
@@ -140,7 +167,7 @@ class Stdio:
             self.errors.append(raw.decode("utf-8", "replace").rstrip())
 
     def said(self) -> str:
-        tail = redact_diagnostics("\n".join(self.errors).strip())
+        tail = redact_diagnostics("\n".join(self.errors).strip(), self.spec)
         return f"; it said:\n{tail[-2000:]}" if tail else ""
 
     def alive(self) -> bool:
@@ -200,8 +227,8 @@ class Http:
             headers["Mcp-Session-Id"] = self.session
         if self.version:
             headers["MCP-Protocol-Version"] = self.version
-        req = urllib.request.Request(self.url, data=json.dumps(message).encode("utf-8"), headers=headers, method="POST")
         try:
+            req = urllib.request.Request(self.url, data=json.dumps(message).encode(), headers=headers, method="POST")
             with auth.open_same_origin(req, timeout=self.timeout) as resp:
                 self.session = resp.headers.get("Mcp-Session-Id") or self.session
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
@@ -227,10 +254,10 @@ class Http:
         except auth.RedirectBlocked:
             raise McpError("the MCP server redirected to another origin. Configure its final address.") from None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500].strip()
-            raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise McpError(f"could not reach {self.url} ({getattr(exc, 'reason', exc)})") from None
+            exc.close()
+            raise McpError(f"the server answered HTTP {exc.code}") from None
+        except (OSError, ValueError):
+            raise McpError("could not reach the MCP server") from None
 
     def _take(self, text: str) -> None:
         try:
@@ -252,6 +279,7 @@ class Http:
 class Client:
     def __init__(self, name: str, spec: dict[str, Any], timeout: float = TIMEOUT_S) -> None:
         self.name, self.timeout, self.n = name, timeout, 0
+        self.spec = spec
         self.transport: Any = Http(spec) if spec.get("url") else Stdio(spec)
         if isinstance(self.transport, Http):
             self.transport.timeout = timeout
@@ -288,7 +316,7 @@ class Client:
                 continue
             if message.get("error"):
                 err = message["error"]
-                raise McpError(str(err.get("message") if isinstance(err, dict) else err))
+                raise McpError(str(err.get("message") if isinstance(err, dict) else err), self.spec)
             result = message.get("result")
             return result if isinstance(result, dict) else {}
 
@@ -732,7 +760,8 @@ def result_text(result: dict[str, Any], save_dir: Path | None = None) -> str:
             out.append(json.dumps(part, ensure_ascii=False))
     if not out and result.get("structuredContent") is not None:
         out.append(json.dumps(result["structuredContent"], ensure_ascii=False, indent=1))
-    return "\n".join(out)
+    text = "\n".join(out)
+    return redact_diagnostics(text) if result.get("isError") else text
 
 
 def note(names: list[str], command: str) -> str:

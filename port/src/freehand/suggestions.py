@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import session
+from freehand.runtime import host
 from freehand.runtime.agent import Agent
 from freehand.runtime.compaction import SummaryRequest
 
@@ -59,7 +60,11 @@ class Suggestions:
     def save(self, data: dict[str, Any]) -> None:
         self.saved = data
         # Persist before requesting so a reload or crash cannot cause an automatic repeat charge.
-        session._atomic_write_json(self.path, data)
+        directory = self.path.parent.parent
+        with host.FileLock(host.metadata_lock_path(directory)):
+            if not directory.is_dir():
+                raise FileNotFoundError("This session was removed.")
+            session._atomic_write_json(self.path, data)
 
     def cancel(self, turn: str | None = None) -> None:
         with self.lock:
@@ -104,7 +109,7 @@ class Suggestions:
                 root = Path(td) / "request"
                 root.mkdir()
                 cfg.update(workdir=td, status_line=False, progress_updates=False, reasoning_effort="low",
-                           max_output_tokens=512, request_extra={}, parallel_tool_calls=True,
+                           request_extra={}, parallel_tool_calls=True,
                            stream_idle_timeout_ms=TIMEOUT_S * 1000)
                 (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
                 (root / "prompt.md").write_text(PROMPT, encoding="utf-8")
@@ -112,6 +117,7 @@ class Suggestions:
                 agent.log_to_stderr = False
                 agent.start()
                 request = SummaryRequest(agent)
+                request.limit_output(512)
                 request.prompt = PROMPT
                 request.items = [agent.provider.user([{"type": "input_text", "text": text}])]
                 with self.lock:

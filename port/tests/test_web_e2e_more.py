@@ -298,7 +298,8 @@ def test_settings_ask_before_removing_or_replacing_and_say_what_they_did(tmp_pat
         page.eval(fill % "'echo two'")
         page.wait_for(f"{pane}.textContent.includes('There is a server named files already. Replace it?')")
         page.eval(click % "'Replace'")
-        page.wait_for(f"{pane}.textContent.includes('echo two')")
+        page.wait_for(f"{pane}.querySelector('form input')?.value === '' && {pane}.textContent.includes('echo')")
+        assert not page.eval(f"{pane}.textContent.includes('echo two')")
         assert session.load_settings()["mcp_servers"]["files"]["command"] == "echo"
         assert session.load_settings()["mcp_servers"]["files"]["args"] == ["two"]
         page.eval(click % "'Remove'")
