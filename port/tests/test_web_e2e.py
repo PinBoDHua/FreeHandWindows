@@ -1129,8 +1129,17 @@ def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated
         # A page that came without the theme on it (an older service, a page kept from before): the theme the app then
         # puts on turns the name to its ink with the background, never dark ink on a dark background.
         session.save_setting("web_theme", "system")
+        chrome_page.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
+          requestAnimationFrame(function firstPaint() {
+            const splash = document.querySelector('#splash');
+            if (!splash) return requestAnimationFrame(firstPaint);
+            window.firstTheme = [document.documentElement.dataset.theme || '', getComputedStyle(splash).backgroundColor];
+          });
+        """})
         chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")
         chrome_page.wait_for("!window.__beforeReload && Boolean(document.querySelector('#splash svg .word path'))")
+        chrome_page.wait_for("Boolean(window.firstTheme)")
+        assert chrome_page.eval("window.firstTheme") == ["", "rgb(255, 255, 255)"]
         chrome_page.wait_for(f"typeof view !== 'undefined' && view.overview && {word} === 'rgb(11,11,12)'")
         chrome_page.eval("applyTheme('dark')")                 # as the settings, read once the page is up, say
         chrome_page.wait_for(f"{word} === 'rgb(245,245,242)'")

@@ -301,3 +301,29 @@ def test_files_held_over_the_window_ring_the_input_in_the_logos_colours(page, tm
     page.eval(f"{DRAG}('dragleave')")
     assert not page.eval("$('composer').classList.contains('drop')")
     assert page.eval(f"{RING}.content") == "none"
+
+
+def test_twenty_commands_sample_changes_once_then_refresh_the_open_drawer_at_turn_end(page, tmp_path):
+    session(page, tmp_path)
+    page.eval("showChanges()")
+    page.wait_for("view.drawer === 'changes' && diffData !== null")
+    page.eval("""(() => {
+      const original = window.fetch;
+      window.scans = 0;
+      window.fetch = (url, ...args) => {
+        if (String(url).endsWith('/changes')) window.scans++;
+        return original(url, ...args);
+      };
+      show({type: 'user', text: 'check', n: 1});
+      show({type: 'tool_end'});
+    })()""")
+    page.wait_for("window.scans === 1")
+    page.eval("""(() => {
+      for (let i = 0; i < 19; i++) show({type: 'tool_end'});
+      show({type: 'changes', files: []});
+      show({type: 'turn_end', status: 'replied', summary: ''});
+      show({type: 'idle', state: {...view.state, busy: false}});
+    })()""")
+    page.wait_for("window.scans === 2")
+    assert page.eval("!view.changedTimer && !view.liveSummary")
+    assert page.eval("new Promise(resolve => setTimeout(() => resolve(window.scans), 850))") == 2

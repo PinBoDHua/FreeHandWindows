@@ -87,7 +87,7 @@ const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
-  group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
+  group: null, liveSummary: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
@@ -749,8 +749,7 @@ function add(node, where) {
   if (!node.dataset.seq) node.dataset.seq = String(view.seq = (view.seq || 0) + 1);   // the order things came in
   const parent = where || log;
   // while the model works its line stays last, at the foot of the turn: what comes in goes in above it
-  const line = parent === log ? view.working || (log.lastElementChild?.matches(".turn.live") ? log.lastElementChild
-    : null) : null;
+  const line = parent === log && log.lastElementChild?.matches(".turn.live") ? log.lastElementChild : null;
   if (line && line !== node) log.insertBefore(node, line); else parent.appendChild(node);
   if (!view.replaying) {
     if (nearBottom()) toBottom(); else syncLatest();
@@ -984,6 +983,7 @@ function foldRun(nodes, took, live = false) {
   const inside = live ? all.filter((n) => n.matches(WORK))
     : work < 0 ? [] : all.slice(0, answer > work ? answer : work + 1)
       .filter((n) => !n.matches(".note:not(.viewed):not(.logline)"));
+  if (!live && box?.firstChild === view.liveSummary) view.liveSummary = null;
   if (!live && !inside.length) { box?.remove(); return; }   // a reply and nothing else
   if (!box) {
     box = el("details", "turn");
@@ -1013,7 +1013,10 @@ function foldRun(nodes, took, live = false) {
   if (failed && !live) head.append(el("span", "n", `${failed} failed`));
   if (stopped) head.append(el("span", "n", `${stopped} stopped`));
   if (live) head.append(el("span", "took", view.turnStart ? duration((Date.now() - view.turnStart) / 1000) : ""));
-  if (live) drawRetry();
+  if (live) {
+    view.liveSummary = head;
+    drawRetry();
+  }
 }
 
 // While the model works: the stretch since the person's latest message folds as it grows.
@@ -1022,7 +1025,7 @@ function foldLive() {
   const nodes = [];
   for (let n = log.lastElementChild; n && !n.matches(".you"); n = n.previousElementSibling) {
     if (n.matches(".turn:not(.live)")) return;
-    if (n !== view.working) nodes.unshift(n);
+    nodes.unshift(n);
   }
   const stick = nearBottom();
   foldRun(nodes, 0, true);
@@ -1045,8 +1048,7 @@ function ensureLive() {
 // Keep diagnostics outside the folded work so an outage never looks like silent thinking.
 function drawRetry() {
   clearTimeout(view.retryTimer);
-  const heads = log.querySelectorAll(".turn.live > summary");
-  const head = heads[heads.length - 1];
+  const head = view.liveSummary;
   head?.querySelector(".retry")?.remove();
   let box = log.querySelector(".retry-status");
   if (!view.retry) { box?.remove(); return; }
@@ -1136,7 +1138,6 @@ function foldTurn(end = view.clock) {
   let last = null;                                    // the nodes after the turn's last message from the person
   let start = null;                                   // the message that started the turn
   for (let n = log.lastElementChild; n && !n.matches(".turn:not(.live)"); n = n.previousElementSibling) {
-    if (n === view.working) continue;
     if (!n.matches(".you")) { nodes.unshift(n); continue; }
     last = last || nodes;
     foldRun(nodes, (end - Number(n.dataset.at)) / 1000);
@@ -1167,16 +1168,14 @@ function setWorking(on) {
 
 function tick() {
   if (view.replaying) return;
-  const titles = log.querySelectorAll(".turn.live > summary > .shimmer");
-  const title = titles[titles.length - 1];
+  const title = view.liveSummary?.querySelector(".shimmer");
   const label = liveLabel();
   if (title && title.dataset.label !== label) {
     title.dataset.label = label;
     title.classList.toggle("model-status", Boolean(liveDescription() && !view.state?.stopping));
     title.textContent = label;
   }
-  const boxes = log.querySelectorAll(".turn.live > summary > .took");
-  const took = boxes[boxes.length - 1];
+  const took = view.liveSummary?.querySelector(".took");
   if (took && view.turnStart) {
     const elapsed = duration((Date.now() - view.turnStart) / 1000);
     if (took.dataset.elapsed !== elapsed) { took.dataset.elapsed = elapsed; took.textContent = elapsed; }
@@ -1705,7 +1704,7 @@ function showEvent(ev) {
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { loadOverview().catch(() => {}); refreshChanged(); }
+      if (ev.type === "idle") loadOverview().catch(() => {});
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -1897,7 +1896,6 @@ function showEvent(ev) {
       closeBlocks();
       endGroup();
       add(el("div", "note")).append(filesChip(ev));
-      if (!view.replaying) refreshChanged();
       break;
     case "external": {                                // another Freehand process works on this session
       if (view.replaying) break;
@@ -1907,7 +1905,8 @@ function showEvent(ev) {
       if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
-      refreshChanged();
+      if (atWork(ev.state)) refreshChangedSoon();
+      else finishChanges();
       loadOverview().catch(() => {});
       if (ev.done) {
         announce("The model is done.");
@@ -1984,6 +1983,7 @@ function showEvent(ev) {
         }
       }
       if (!view.replaying) {
+        finishChanges();
         announce(good ? "The model is done." : text);
         ended(view.session, view.state && view.state.title, good ? "The model is done." : text);
       }
@@ -2040,7 +2040,7 @@ function drawHistory(history, busy = false) {
   clearTimeout(view.retryTimer);
   view.retry = null;
   view.callNodes = new Set();
-  view.text = view.tool = view.group = view.editing = null;
+  view.liveSummary = view.text = view.tool = view.group = view.editing = null;
   view.workDescription = "";
   view.paced = new Set();
   view.waiting = [];
@@ -3682,7 +3682,7 @@ function clearSession(loading = false, folderTarget = null) {
   keep("freehand.lastSession", "");
   stopListening();
   clearTimeout(view.retryTimer);
-  Object.assign(view, { retry: null, callNodes: new Set(), session: null, stream: null,
+  Object.assign(view, { liveSummary: null, retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
@@ -5145,6 +5145,11 @@ const since = (label) => (label ? `since “${label.length > 60 ? label.slice(0,
   : "since your last message");
 let changesRequest = 0;
 function setChanges(data) {
+  if (!data) {
+    clearTimeout(view.changedTimer);
+    view.changedTimer = null;
+    view.checkedChanges = false;
+  }
   changesRequest += 1;
   view.changes = data;
   dispatchEvent(new Event("freehand-changes"));
@@ -5152,17 +5157,34 @@ function setChanges(data) {
 const refreshChanged = guard(async () => {
   if (!view.session) { setChanges(null); return; }
   const load = sessionLoad, request = ++changesRequest;
-  const data = await api(at("changes")).catch(() => ({ files: [] }));
+  const data = await api(at("changes")).catch(() => null);
   if (load !== sessionLoad || request !== changesRequest) return;
+  if (!data) return;
   setChanges({ files: data.files, label: data.label });
-  if (view.drawer === "changes" && !view.drawerCommit) showChanges(null, null, true);
+  if (view.drawer === "changes" && !view.drawerCommit) showChanges(null, null, true, data);
 });
-let changedTimer = 0;
-const refreshChangedSoon = () => { clearTimeout(changedTimer); changedTimer = setTimeout(refreshChanged, 700); };
+
+// Sample once while commands run. The turn boundary always replaces that sample, even with the drawer open.
+function refreshChangedSoon() {
+  if (view.checkedChanges || view.changedTimer) return;
+  const load = sessionLoad;
+  view.changedTimer = setTimeout(() => {
+    view.changedTimer = null;
+    if (load !== sessionLoad) return;
+    view.checkedChanges = true;
+    refreshChanged();
+  }, 700);
+}
+function finishChanges() {
+  clearTimeout(view.changedTimer);
+  view.changedTimer = null;
+  view.checkedChanges = false;
+  refreshChanged();
+}
 
 const diffPreferences = { split: recall("freehand.diffSplit", false), wrap: recall("freehand.diffWrap", false) };
 let diffKey = "", diffData = null;
-const showChanges = guard(async (commit, to, background = false) => {
+const showChanges = guard(async (commit, to, background = false, current = null) => {
   if (!view.session) { toast("no session yet"); return; }
   const load = sessionLoad;
   const query = commit ? `?commit=${encodeURIComponent(commit)}${to ? `&to=${encodeURIComponent(to)}` : ""}` : "";
@@ -5174,7 +5196,7 @@ const showChanges = guard(async (commit, to, background = false) => {
   }
   const request = ++drawerRequest;
   let data;
-  try { data = await api(at("changes") + query); }
+  try { data = current || await api(at("changes") + query); }
   catch (error) {
     if (load !== sessionLoad || request !== drawerRequest || view.drawer !== "changes") return;
     if (!background) {
@@ -5339,8 +5361,6 @@ const undo = guard(async () => {
   setState(done.state);
   toast(`${plural(done.files.length, "file")} restored`);
   await refreshChanged();
-  if (!current()) return;
-  if (view.drawer === "changes" && !view.drawerCommit) showChanges();   // what is left to undo, if anything
 });
 
 async function rewindPreview(id, n) {
@@ -5744,7 +5764,6 @@ async function openSettings(tab = null, adding = null) {
   if (!SETTINGS_HEADS[tab]) tab = "defaults";
   let data = null, loadError = null;
   const settingsUrl = withCwd("/api/settings"), settingsLocation = locationBody();
-  let poll = 0;
   // a question asked in place (a dialog cannot open over this one): what would be removed or replaced
   let confirming = null, notifyNote = "";
   window.freehandWorkbench?.resetModels(adding);
@@ -6122,7 +6141,6 @@ async function openSettings(tab = null, adding = null) {
     };
     void load();
   }, "wide settings");
-  clearInterval(poll);
   if (data) view.notify = data.values.notify;
 }
 
