@@ -233,3 +233,34 @@ def test_model_requests_require_the_final_api_origin(tmp_path, monkeypatch, name
         srv.close()
     assert len(srv.requests) == 1
     assert "Use its final address" in meta(directory)["finish_summary"]
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])
+@pytest.mark.parametrize("status", [400, 429])
+def test_stream_client_error_and_retry_after(tmp_path, provider, status):
+    def respond(handler, index, body):
+        if index:
+            send_json(handler, 200, {"status": "completed", "output": [say("ok")],
+                                     "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Retry-After", "7")
+        handler.end_headers()
+        handler.wfile.write(b'event: error\ndata: {"status": %d, "error": {"message": "gateway"}}\n\n' % status)
+
+    srv = _Server(respond)
+    waits = []
+    try:
+        agent = runtime.Agent(make_session(tmp_path, srv.url, auth="none", provider=provider, stream=True))
+        agent.start()
+        agent._sleep = waits.append
+        if status == 400:
+            with pytest.raises(runtime.ModelError) as error:
+                agent.call_model()
+            assert error.value.status == 400 and waits == [] and len(srv.requests) == 1
+        else:
+            agent.call_model()
+            assert waits == [7] and len(srv.requests) == 2
+    finally:
+        srv.close()

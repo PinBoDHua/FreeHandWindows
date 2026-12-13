@@ -71,6 +71,8 @@ def test_three_empty_replies_fail_instead_of_reporting_success(tmp_path, upstrea
     srv = factory([tool, empty, empty, empty, final])
     try:
         h, agent = agent_for(tmp_path, srv, config)
+        retries = []
+        agent.observer = lambda kind, data: retries.append(data) if kind == "retry" else None
         if interactive:
             agent.start()
             status, summary = agent.submit("check this")
@@ -80,6 +82,9 @@ def test_three_empty_replies_fail_instead_of_reporting_success(tmp_path, upstrea
     finally:
         srv.close()
     assert len(srv.requests) == 4
+    assert [(e["attempt"], e["max_retries"]) for e in retries if e["layer"] == "empty"] == [(1, 3), (2, 3)]
+    log = (h / "log" / "harness.log").read_text()
+    assert "(1/3)" in log and "(2/3)" in log
     assert context(srv.requests[1], key) == context(srv.requests[2], key) == context(srv.requests[3], key)
     saved = meta(h)
     assert saved["status"] == "error" and "3 consecutive responses" in saved["finish_summary"]

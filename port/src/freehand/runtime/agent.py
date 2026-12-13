@@ -75,6 +75,7 @@ VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION") or _host.default_session_dir())
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
+EMPTY_REPLY_LIMIT = 3
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
 # Error codes that retrying cannot fix (Sign in with ChatGPT errors-and-recovery, plus API quota exhaustion).
@@ -1436,8 +1437,9 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                last = ModelError(exc.status or (429 if exc.code == USAGE_LIMIT_CODE else 200), exc.body)
+                if (400 <= last.status < 500 and last.status != 429
+                        or exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -1994,13 +1996,13 @@ class Agent:
                 self.items.extend(item for item in new_items if item.get("role") == "user")
                 self.save_transcript()
                 self.save_meta()
-                if empty_replies >= 3:
-                    return "error", ("the model returned no assistant text or tool calls in 3 consecutive responses; "
-                                     "no final answer was received")
-                self.log(f"model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S:g}s "
-                         f"({empty_replies}/2)")
+                if empty_replies >= EMPTY_REPLY_LIMIT:
+                    return "error", (f"the model returned no assistant text or tool calls in {EMPTY_REPLY_LIMIT} "
+                                     "consecutive responses; no final answer was received")
+                self.log(f"model returned no assistant text or tool calls ({empty_replies}/{EMPTY_REPLY_LIMIT}); "
+                         f"retrying in {RETRY_DELAY_S:g}s")
                 self.observe("retry", reason="the model sent an empty reply", status=None, wait_s=RETRY_DELAY_S,
-                             attempt=empty_replies, max_retries=2, layer="empty")
+                             attempt=empty_replies, max_retries=EMPTY_REPLY_LIMIT, layer="empty")
                 self._sleep(RETRY_DELAY_S)
                 continue
             empty_replies = 0

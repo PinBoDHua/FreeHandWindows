@@ -59,14 +59,41 @@ class StreamFailure(Exception):
         super().__init__(f"{code or 'error'}: {body[:2000]}")
         self.code = code
         self.body = body
+        self.status: int | None = None
         self.retry_after = retry_after
-        if retry_after is None:
-            try:
-                data = json.loads(body)
-                error = data.get("error") or data
-                self.retry_after = _retry_after({"Retry-After": float(error["retry_after_ms"]) / 1000})
-            except (ValueError, TypeError, KeyError, AttributeError):
-                pass
+        try:
+            data = json.loads(body)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        error = data.get("error")
+        for fields in (error, data):
+            if not isinstance(fields, dict):
+                continue
+            kind = fields.get("type")
+            if not self.code and isinstance(kind, str) and kind != "error":
+                self.code = kind
+            for key in ("status", "status_code", "code"):
+                raw = str(fields.get(key))
+                if self.status is None and re.fullmatch("[45][0-9]{2}", raw):
+                    self.status = int(raw)
+            if self.retry_after is None:
+                self.retry_after = _retry_after(fields)
+            if self.retry_after is None and isinstance(fields.get("headers"), dict):
+                self.retry_after = _retry_after(fields["headers"])
+            if self.retry_after is None and "retry_after_ms" in fields:
+                try:
+                    self.retry_after = _retry_after({"Retry-After": float(fields["retry_after_ms"]) / 1000})
+                except (ValueError, TypeError, OverflowError):
+                    pass
+
+
+def _stream_failure(data: dict[str, Any]) -> StreamFailure:
+    """Keep the envelope: gateways often put the status and retry hints beside the error."""
+    error = data.get("error")
+    code = data.get("code") or (error.get("code") if isinstance(error, dict) else None)
+    return StreamFailure(str(code) if code else None, json.dumps(data))
 
 
 class StreamInterrupted(Exception):
@@ -240,8 +267,8 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         elif kind == "response.failed":
             err = (d.get("response") or {}).get("error") or {}
             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-        elif kind == "error":
-            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data)
+        elif kind == "error" or event == "error":
+            raise _stream_failure(d)
     raise StreamInterrupted("the stream ended before response.completed")
 
 
@@ -253,8 +280,7 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     if not isinstance(data, dict):
         raise StreamInterrupted(f"the API returned {type(data).__name__} instead of a response object")
     if data.get("error"):
-        err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
-        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+        raise _stream_failure(data)
     if not complete(data):
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
@@ -598,7 +624,7 @@ class Responses:
                             err = (d.get("response") or {}).get("error") or {}
                             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
                         elif kind == "error":
-                            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
+                            raise _stream_failure(d)
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
                             calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
@@ -1326,9 +1352,8 @@ class Chat:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
-            if chunk.get("error"):
-                err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+            if chunk.get("error") or _event == "error" or chunk.get("type") == "error":
+                raise _stream_failure(chunk)
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]

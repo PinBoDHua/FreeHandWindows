@@ -281,3 +281,14 @@ def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and waits == [.2]
     assert len([data for kind, data in events if kind == "retry"]) == 1
+
+
+@pytest.mark.parametrize("data,status", [({"error": {"type": "invalid_request_error"}}, 200),
+                                         ({"error": {"status_code": "422"}}, 422),
+                                         ({"status": 403, "error": {"code": "denied"}}, 403)])
+def test_terminal_stream_errors_stop_before_reconnecting(runner, data, status):
+    mod, agent, waits, events, sends, script = runner
+    script([mod._providers._stream_failure(data)])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert failed.value.status == status and len(sends) == 1 and not waits
