@@ -879,3 +879,24 @@ def test_project_git_lookup_uses_the_absolute_install_path(tmp_path, monkeypatch
     monkeypatch.setenv("PATH", os.pathsep.join(("", "relative", str(launch), str(workspace))))
     assert session.git_root(workspace) is None
     assert len(calls) == 1
+
+
+def test_doctor_does_not_repair_a_different_owners_acl(tmp_path, monkeypatch, capsys):
+    from freehand import cli
+
+    folder = tmp_path / "other owner"
+    folder.mkdir()
+    monkeypatch.setenv("FREEHAND_HOME", str(folder))
+    run = subprocess.run
+
+    def simulate_other_owner(argv, *args, **kwargs):
+        if kwargs.get("env", {}).get("FREEHAND_ACL_TARGET") == str(folder):
+            # Exercise the Windows script without taking ownership or requiring an elevated test runner.
+            script = argv[-1].replace("$owner = $acl.GetOwner($type).Value", "$owner = 'S-1-5-32-545'")
+            argv = [*argv[:-1], script]
+        return run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", simulate_other_owner)
+    assert cli.main(["doctor", "--fix-permissions"]) == 1
+    output = capsys.readouterr().out
+    assert "Owned by another account" in output and "Sign in as the owner" in output

@@ -13,7 +13,7 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
@@ -1022,7 +1022,7 @@ def _proxy_display(value: str) -> str:
     return f"{value[:start]}***{value[at:]}" if at >= start else value
 
 
-def _private_windows_acl(path: Path, *, repair: bool = False) -> bool | None:
+def _private_windows_acl(path: Path, *, repair: bool = False) -> bool | Literal["other-owner"] | None:
     if repair:
         try:
             if path.absolute() != path.resolve(strict=True) or (path.is_file() and path.stat().st_nlink > 1):
@@ -1051,7 +1051,9 @@ $access = [Security.AccessControl.AccessControlSections]::Access
 $dacl = $acl.GetSecurityDescriptorSddlForm($access)
 if ($owner -in $private -and -not $other -and $dacl -and $dacl -notmatch 'NO_ACCESS_CONTROL') {
     'private'
-} elseif ($env:FREEHAND_ACL_REPAIR -eq '1' -and $owner -eq $user) {
+} elseif ($owner -ne $user) {
+    'other-owner'
+} elseif ($env:FREEHAND_ACL_REPAIR -eq '1') {
     $flags = if ($target.PSIsContainer) { 'OICI' } else { '' }
     $acl.SetSecurityDescriptorSddlForm("D:P(A;$flags;FA;;;$user)(A;$flags;FA;;;SY)(A;$flags;FA;;;BA)", $access)
     Set-Acl -LiteralPath $target.FullName -AclObject $acl
@@ -1066,7 +1068,9 @@ if ($owner -in $private -and -not $other -and $dacl -and $dacl -notmatch 'NO_ACC
     except (OSError, subprocess.TimeoutExpired):
         return None
     status = result.stdout.strip()
-    return status == b"private" if result.returncode == 0 and status in (b"private", b"shared") else None
+    if result.returncode:
+        return None
+    return {b"private": True, b"shared": False, b"other-owner": "other-owner"}.get(status)
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1125,6 +1129,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             private = _private_windows_acl(path, repair=repair)
             if repair and private is True:
                 private = _private_windows_acl(path)
+            if private == "other-owner":
+                row(False, name, "Owned by another account. Sign in as the owner or ask an administrator "
+                                 "to verify ownership before repairing permissions.")
+                continue
             detail = {True: "private Windows ACL", False: "Windows ACL allows additional principals",
                       None: "could not verify Windows ACL"}
             shared |= private is False
