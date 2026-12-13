@@ -1443,7 +1443,8 @@ class Agent:
                 self._check_cancel()
                 last = ModelError(exc.status or (429 if exc.code == USAGE_LIMIT_CODE else 200), exc.body)
                 if (400 <= last.status < 500 and last.status != 429
-                        or exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                        or exc.code in NON_RETRYABLE_CODES or exc.error_type in NON_RETRYABLE_CODES
+                        or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after

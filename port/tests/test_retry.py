@@ -284,7 +284,9 @@ def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(
 
 
 @pytest.mark.parametrize("data,status", [({"error": {"type": "invalid_request_error"}}, 200),
+                                         ({"error": {"type": "invalid_request_error", "code": "bad_value"}}, 200),
                                          ({"error": {"status_code": "422"}}, 422),
+                                         ({"response": {"error": {"code": "bad"}, "status_code": 400}}, 400),
                                          ({"status": 403, "error": {"code": "denied"}}, 403)])
 def test_terminal_stream_errors_stop_before_reconnecting(runner, data, status):
     mod, agent, waits, events, sends, script = runner

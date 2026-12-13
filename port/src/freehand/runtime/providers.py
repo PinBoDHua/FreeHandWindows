@@ -60,6 +60,7 @@ class StreamFailure(Exception):
         self.code = code
         self.body = body
         self.status: int | None = None
+        self.error_type: str | None = None
         self.retry_after = retry_after
         try:
             data = json.loads(body)
@@ -72,8 +73,9 @@ class StreamFailure(Exception):
             if not isinstance(fields, dict):
                 continue
             kind = fields.get("type")
-            if not self.code and isinstance(kind, str) and kind != "error":
-                self.code = kind
+            if isinstance(kind, str) and kind != "error":
+                self.error_type = self.error_type or kind
+                self.code = self.code or kind
             for key in ("status", "status_code", "code"):
                 raw = str(fields.get(key))
                 if self.status is None and re.fullmatch("[45][0-9]{2}", raw):
@@ -91,9 +93,23 @@ class StreamFailure(Exception):
 
 def _stream_failure(data: dict[str, Any]) -> StreamFailure:
     """Keep the envelope: gateways often put the status and retry hints beside the error."""
+    response = data.get("response")
+    if isinstance(response, dict):
+        # Failed responses can include the full generated output. Retain only error metadata.
+        keys = ("error", "status_code", "retry_after_ms", "Retry-After", "retry-after")
+        data = {**data, **{k: response[k] for k in keys if k in response}}
+        if str(response.get("status")).isdigit():
+            data["status"] = response["status"]
     error = data.get("error")
     code = data.get("code") or (error.get("code") if isinstance(error, dict) else None)
-    return StreamFailure(str(code) if code else None, json.dumps(data))
+    fields = ("error", "type", "message", "detail", "code", "status", "status_code", "retry_after_ms",
+              "Retry-After", "retry-after")
+    body = {key: data[key] for key in fields if key in data}
+    if isinstance(data.get("headers"), dict):
+        delay = _retry_after(data["headers"])
+        if delay is not None:
+            body.setdefault("Retry-After", delay)
+    return StreamFailure(str(code) if code else None, json.dumps(body))
 
 
 class StreamInterrupted(Exception):
@@ -264,10 +280,7 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
             if items:
                 final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
             return final
-        elif kind == "response.failed":
-            err = (d.get("response") or {}).get("error") or {}
-            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-        elif kind == "error" or event == "error":
+        elif kind in ("response.failed", "error") or event == "error":
             raise _stream_failure(d)
     raise StreamInterrupted("the stream ended before response.completed")
 
@@ -625,10 +638,7 @@ class Responses:
                                 agent.account(last)               # an earlier response of the chain
                             last, streaming = final, False
                             ended = True
-                        elif kind == "response.failed":
-                            err = (d.get("response") or {}).get("error") or {}
-                            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
-                        elif kind == "error":
+                        elif kind in ("response.failed", "error"):
                             raise _stream_failure(d)
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
