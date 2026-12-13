@@ -3314,7 +3314,7 @@ JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an even
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
                  overrides: dict[str, Any] | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
-    as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
+    as its next message (*overrides*: the model and effort for this session) and ends when the model replies."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
     # The runtime keeps its default workdir until start() or run() loads config.json.
@@ -3344,8 +3344,12 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
-            agent.cfg.update(overrides or {})
-            problem = session.credentials_problem(agent.cfg)
+            try:
+                session.apply_resume_overrides(agent, overrides)
+            except (OSError, ValueError, SessionBusy) as exc:
+                problem = f"Could not update this session: {exc}"
+            else:
+                problem = session.credentials_problem(agent.cfg)
             if problem:
                 console.print(Text(problem))
                 if json_out is not None:

@@ -671,7 +671,7 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
             print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.", file=sys.stderr)
             return None
         return matches[0]
-    found = session.for_cwd(cwd)
+    found = session.for_cwd(cwd, interactive_only=False)
     if not found:
         print("No earlier session in this directory; starting a new one.", file=sys.stderr)
         return None
@@ -710,9 +710,12 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
-        for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
-            if key not in bound:
-                app.agent.cfg[key] = value
+        try:
+            session.apply_resume_overrides(app.agent, overrides)
+        except (OSError, ValueError, runtime.SessionBusy) as exc:
+            print(f"Could not update this session: {exc}", file=sys.stderr)
+            return 2
+        app.renderer.server = ui.urlparse_host(app.agent.cfg.get("api_base"))
     return app.run()
 
 

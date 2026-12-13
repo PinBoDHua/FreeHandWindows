@@ -319,6 +319,26 @@ def save_setting_entry(key: str, name: str, value: Any) -> bool:
     return True
 
 
+def _select_model(config: dict[str, Any], model: str) -> dict[str, Any]:
+    changes: dict[str, Any] = {"model": model}
+    if config.get("gateway"):
+        changes.update(gateway_route(model, config["gateway"]))
+    changes.update(model_changes({**config, **changes}, model))
+    return changes
+
+
+def apply_resume_overrides(agent: Agent, overrides: dict[str, Any] | None) -> None:
+    """Publish the selected route and fitted effort together, without changing new-session defaults."""
+    if not overrides or not ({"model", "reasoning_effort"} & overrides.keys()):
+        return
+    with edit(agent):
+        changes = _select_model(agent.cfg, overrides["model"]) if "model" in overrides else {}
+        if "reasoning_effort" in overrides:
+            efforts = model_efforts({**agent.cfg, **changes})
+            changes["reasoning_effort"] = fit_effort(overrides["reasoning_effort"], efforts)
+        agent.change_settings(changes)
+
+
 def configure_session(agent: Agent, key: str, value: Any, *, expected: dict[str, Any] | None = None) -> None:
     """Serialize the browser and terminal's edits with turns, including conversion of the transcript."""
     with agent._session_lock():
@@ -327,10 +347,7 @@ def configure_session(agent: Agent, key: str, value: Any, *, expected: dict[str,
             return
         changes = {key: value}
         if key == "model":
-            gw = agent.cfg.get("gateway")
-            if gw:
-                changes.update(gateway_route(value, gw))
-            changes.update(model_changes({**agent.cfg, **changes}, value))
+            changes = _select_model(agent.cfg, value)
         elif key == "reasoning_effort" and value not in model_efforts(agent.cfg):
             raise ValueError("The selected effort is unavailable for the current model.")
         agent.change_settings(changes)
