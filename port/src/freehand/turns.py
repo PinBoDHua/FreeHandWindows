@@ -62,6 +62,16 @@ class Turn:
                 ready.wait()
                 if result and result[0]:
                     commit = result[0]
-                    owner.report_changes(commit)
+                    try:
+                        end = snaps.finish(commit)
+                    except (OSError, SnapshotError) as exc:
+                        snaps.disabled = f"Could not save the end of the turn: {exc}"
+                        end = None
                     record["commit"] = commit
                     owner.save_messages(records)
+                    report = getattr(owner, "report_changes", None)
+                    if end and report:
+                        try:
+                            report(commit, end)
+                        except (OSError, SnapshotError):
+                            pass  # A missing journal summary must not invalidate a completed turn.

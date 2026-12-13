@@ -246,3 +246,23 @@ def test_tui_force_rechecks_reviewed_content_and_never_rewinds_an_unfinished_tur
     target.write_text("another session")
     app.undo()
     assert target.read_text() == "another session" and len(c.snaps.entries()) == 2
+
+
+def test_report_failure_does_not_lose_the_end_or_message_checkpoint(project, monkeypatch):
+    from freehand.snapshots import SnapshotError
+    from freehand.turns import Turn
+
+    c = conversation(project)
+
+    def broken(*args):
+        raise SnapshotError("cannot generate diff")
+
+    monkeypatch.setattr(c, "report_changes", broken)
+    with Turn(c, "edit")(0, {"message_id": "one"}):
+        c.agent.tools_gate.wait()
+        (c.cwd / "edit.txt").write_text("edit")
+    entry, = c.snaps.entries()
+    assert entry["end"] and entry["commit"] == c.messages()[0]["commit"]
+    (c.cwd / "later.txt").write_text("keep")
+    assert c.snaps.undo(require_end=True)[1] == [("A", "edit.txt")]
+    assert (c.cwd / "later.txt").read_text() == "keep"

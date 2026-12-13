@@ -546,3 +546,24 @@ def test_a_file_the_person_already_put_back_is_left_alone(tmp_path):
     (work / "a.txt").write_text("a0\n")
     assert snaps.preview_restore_to(c1) == []
     assert snaps.restore_to(c1, require_end=True) == []
+
+
+def test_reading_changes_never_commits_and_finish_records_one_durable_boundary(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "session").mkdir()
+    snaps = Snapshots(tmp_path / "session", work)
+    commit = snaps.checkpoint("start")
+    (work / "new.txt").write_text("turn")
+    for _ in range(10):
+        assert snaps.diff(commit)["files"][0]["path"] == "new.txt"
+    assert snaps.changes_since(commit) == [("A", "new.txt")]
+    assert snaps._git("rev-list", "--count", "HEAD").strip() == "1"
+    end = snaps.finish(commit)
+    entries = snaps.entries()
+    (work / "later.txt").write_text("user")
+    assert snaps.finish(commit, snaps.diff(commit)["to"]) == end
+    assert snaps.entries() == entries
+    snaps._git("gc", "--prune=now")
+    assert snaps.undo(require_end=True)[1] == [("A", "new.txt")]
+    assert (work / "later.txt").read_text() == "user"

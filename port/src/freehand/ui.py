@@ -2254,12 +2254,6 @@ class Interactive:
         if self.agent.items:
             self.replay(resumed=False, every=every)
 
-    def report_changes(self, commit: str) -> None:
-        try:
-            self.snaps.finish(commit, self.snaps.diff(commit, max_chars=0)["to"])
-        except SnapshotError:
-            pass
-
     def overwrite_ok(self, exc: SnapshotConflict) -> bool:
         self.say(str(exc), "warn")
         # No first: Enter by habit must not overwrite the person's own work

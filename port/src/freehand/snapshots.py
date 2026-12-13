@@ -40,6 +40,11 @@ GIT_OPTIONS = ("-c", "core.quotePath=false")   # paths as they are: 说明.md, n
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 
+MISSING_END = ("This checkpoint has no recorded turn end. The turn may have been interrupted, "
+               "the snapshot may have failed, or it predates end tracking. File authorship is unknown. "
+               "Review the diff and restore individual changes in Git to avoid overwriting later edits.")
+
+
 class SnapshotError(Exception):
     pass
 
@@ -176,6 +181,10 @@ class Snapshots:
         write_json(self.index, entries)
 
     def _commit(self, message: str) -> str:
+        return self._capture(message)
+
+    def _capture(self, message: str | None = None) -> str:
+        """Stage in the private index. Only turn starts need a unique commit, even for identical files."""
         with self._locked():
             initial = not (self.git_dir / "HEAD").exists()
             if initial:
@@ -191,12 +200,14 @@ class Snapshots:
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
             nested, files = self._leave_out_large()
             unborn = [p for p in nested if not self._has_commit(p)]
-            if (initial and host.IS_WINDOWS and not nested and len(files) >= 128
+            if (message is not None and initial and host.IS_WINDOWS and not nested and len(files) >= 128
                 and not (self.git_dir / "objects" / "info" / "alternates").exists()
                 and all(Path(p).name.lower() != ".gitattributes" for p in files)
                 and self._pack_first_snapshot(message, files)):
                 return self._git("rev-parse", "HEAD").strip()
             self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn))
+            if message is None:
+                return self._git("write-tree").strip()
             self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
             return self._git("rev-parse", "HEAD").strip()
 
@@ -393,14 +404,24 @@ class Snapshots:
             if len(kept) != len(entries):
                 self._save(kept)
 
-    def finish(self, commit: str, end: str) -> None:
-        """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
+    def _keep_tree(self, tree: str) -> None:
+        # Git GC cannot see snapshots.json. Only durable boundaries and overwrite backups need a ref.
+        self._git("update-ref", f"refs/freehand/trees/{tree}", tree)
+
+    def finish(self, commit: str, end: str | None = None) -> str:
+        """Freeze the first end boundary even when reporting changes is retried."""
         with self._locked():
             entries = self.entries()
-            for entry in entries:
+            for entry in reversed(entries):
                 if entry["commit"] == commit:
+                    if entry.get("end"):
+                        return entry["end"]
+                    end = end or self._capture()
+                    self._keep_tree(end)
                     entry.update(end=end, end_time=time.time())
-            self._save(entries)
+                    self._save(entries)
+                    return end
+            raise SnapshotError("This checkpoint was discarded before the turn ended.")
 
     def _other_turns(self, *, active_only: bool = False) -> Iterator[dict[str, Any]]:
         for index in self.index.parent.parent.glob("*/snapshots.json"):
@@ -425,7 +446,7 @@ class Snapshots:
         source). The turns' own edits are taken back newest first, as `git revert` would, so what changed between
         and after them stays. *how*: "restore" (no one else touched it), "kept" (taken back around someone else's
         change), "conflict" (someone changed the same lines; *result* is then the file before the first turn).
-        *result*: (mode, object) from commit *source*, merged bytes, or None (no file). Also returns the commit of
+        *result*: (mode, object) from commit *source*, merged bytes, or None (no file). Also returns the tree of
         the files now. None for older checkpoints without an end boundary."""
         if not entries or not all(e.get("end") for e in entries):
             return None  # Older snapshots have no end boundary; their original semantics are retained.
@@ -445,7 +466,7 @@ class Snapshots:
                 raise SnapshotError("Another session overlapped this turn in the same folder. Authorship is "
                                     "ambiguous; review the diff and restore individual changes in Git, or use "
                                     "separate worktrees for parallel work.")
-        now = self._commit("before safe restore")
+        now = self._capture()
         owned = sorted({p for e in entries for _, p in self._pairs(self._git(
             "diff", "--name-status", "--no-renames", "-z", e["commit"], e["end"]))})
         trees = {c: self._tree(c, owned) for c in {now, *(e[k] for e in entries for k in ("commit", "end"))}}
@@ -519,7 +540,7 @@ class Snapshots:
     def changes_since(self, commit: str) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,
         D deleted since the checkpoint."""
-        return self._changes(commit, self._commit("now"))
+        return self._changes(commit, self._capture())
 
     def _changes(self, commit: str, now: str) -> list[tuple[str, str]]:
         return self._pairs(self._git("diff", "--name-status", "--no-renames", "-z", commit, now))
@@ -530,7 +551,7 @@ class Snapshots:
         counts, and the unified diff (cut at *max_chars*). *path* narrows it to a file or a folder."""
         spec = ["--", *(f":(literal){p}" for p in ([path] if path else paths or []))]
         with self._locked():
-            to = to or self._commit("now")
+            to = to or self._capture()
             status = dict(reversed(pair) for pair in self._pairs(
                 self._git("diff", "--name-status", "--no-renames", "-z", commit, to, *spec)))
             files = []
@@ -563,8 +584,7 @@ class Snapshots:
             last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
-                raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
-                                    "inspect the diff and restore individual files in Git instead.")
+                raise SnapshotError(MISSING_END)
             changes = (self._restore(last["commit"]) if planned is None else
                        self._apply(*planned, [last], force, review, expected[1] if expected else None))
             self._save(entries[:-1])
@@ -581,7 +601,7 @@ class Snapshots:
             at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
             planned = self.plan(entries[at:])
             if planned is None:
-                raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
+                raise SnapshotError(MISSING_END)
             now, steps = planned
             current = self._tree(now, [path for path, *_ in steps])
             self._check_restore([(_status(current.get(path), result), path) for path, _, result, _ in steps])
@@ -618,7 +638,7 @@ class Snapshots:
             at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
             planned = self.plan(entries[at:])
             if require_end and planned is None:
-                raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
+                raise SnapshotError(MISSING_END)
             changes = (self._restore(commit) if planned is None else
                        self._apply(*planned, entries[at:], force, review))
             self._save(entries[:at])
@@ -638,6 +658,8 @@ class Snapshots:
         changes = [(_status(current.get(path), result), path) for path, _, result, _ in steps]
         self._check_restore(changes)
         by_source: dict[str, list[str]] = {}
+        if conflicts:
+            self._keep_tree(now)
         self._prepare_paths(changes)
         for path, _, result, source in steps:
             if isinstance(result, bytes):
@@ -656,13 +678,15 @@ class Snapshots:
         """Put back only *paths*, of the files that changed since *commit*; the checkpoint stays."""
         wanted = set(paths)
         with self._locked():
-            now = self._commit("now")
+            now = self._capture()
             if expected is not None:
                 entries = self.entries()
                 if not entries or entries[-1]["commit"] != commit or not expected:
                     raise StalePreview()
                 owner = self.index.parent.name
-                if not entries[-1].get("end") or entries[-1].get("owner", owner) != owner:
+                if not entries[-1].get("end"):
+                    raise SnapshotError(MISSING_END)
+                if entries[-1].get("owner", owner) != owner:
                     raise SnapshotError("Only completed turns from this conversation can restore files.")
                 if self._tree(expected, paths) != self._tree(now, paths):
                     raise StalePreview()

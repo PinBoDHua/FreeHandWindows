@@ -771,15 +771,11 @@ class Controller:
             self.title_worker.start()
         return status in ("replied", "done")
 
-    def report_changes(self, commit: str | None) -> None:
+    def report_changes(self, commit: str | None, end: str | None = None) -> None:
         """After a turn: which files it changed, kept in the journal so the conversation shows it again later."""
         if not commit or self.snaps.disabled:
             return
-        try:
-            found = self.snaps.diff(commit, max_chars=0)
-            self.snaps.finish(commit, found["to"])
-        except SnapshotError:
-            return
+        found = self.snaps.diff(commit, end or self.snaps.finish(commit), max_chars=0)
         if found["files"]:
             self.agent.journal("changes", files=found["files"][:200], commit=commit, to=found["to"])
             self.emit({"type": "changes", "files": found["files"][:200], "commit": commit, "to": found["to"]})
