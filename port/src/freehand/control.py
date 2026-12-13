@@ -788,7 +788,7 @@ class Controller:
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
-        session._atomic_write_json(self.dir / "messages.json", records)
+        session.save_messages(self.dir, records)
 
     def interrupt(self) -> None:
         with self.lock:

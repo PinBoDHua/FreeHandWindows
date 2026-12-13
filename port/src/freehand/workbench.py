@@ -1081,7 +1081,9 @@ class Workbench:
         raise WorkbenchError("Not found.", 404)
 
     def terminals_running(self) -> bool:
-        return any(t.process.poll() is None for t in list(self.terminals.values()))
+        with self.lock:
+            terminals = list(self.terminals.values())
+        return any(t.process.poll() is None for t in terminals)
 
     def close(self) -> None:
         with self.lock:

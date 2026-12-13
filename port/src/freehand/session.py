@@ -765,8 +765,41 @@ def _read_session_record(path: Path) -> tuple[Any, float]:
         return json.load(f), os.fstat(f.fileno()).st_mtime
 
 
+def save_messages(directory: Path, records: list[dict[str, Any]]) -> None:
+    """Keep a small versioned summary for sidebar reads, including after a rewind or a fork."""
+    path = directory / "messages.json"
+    _atomic_write_json(path, records)
+    try:
+        asked = float(records[-1]["time"]) if records else 0.0
+        _atomic_write_json(directory / ".state" / "messages-summary.json",
+                           {"version": _file_version(path), "asked": asked, "has_messages": bool(records)})
+    except (OSError, KeyError, TypeError, ValueError):
+        pass  # The index is authoritative if publishing the optional summary fails.
+
+
 @lru_cache(maxsize=4096)
-def _message_summary(path: Path, _version: tuple[int, ...]) -> tuple[float, bool]:
+def _message_summary(path: Path, version: tuple[int, ...]) -> tuple[float, bool]:
+    try:
+        summary, _ = _session_record(path.parent / ".state" / "messages-summary.json")
+        if isinstance(summary, dict) and summary.get("version") == list(version):
+            return float(summary["asked"]), bool(summary["has_messages"])
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    # Legacy sessions and external edits have no matching summary. Only the final record is needed.
+    if version[2] > 65536:
+        with path.open("rb") as stream:
+            stream.seek(-65536, os.SEEK_END)
+            tail = stream.read().decode("utf-8", "replace").rstrip()
+        if tail.endswith("]"):
+            tail = tail[:-1].rstrip()
+            decoder = json.JSONDecoder()
+            for match in reversed(list(re.finditer(r"\{", tail))):
+                try:
+                    record, end = decoder.raw_decode(tail, match.start())
+                except ValueError:
+                    continue
+                if end == len(tail):
+                    return float(record["time"]), True
     records = json.loads(host.read_text_retry(path))
     return (float(records[-1]["time"]), True) if records else (0.0, False)
 
@@ -895,7 +928,7 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
             messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             messages = []
-    _atomic_write_json(new / "messages.json", messages)
+    save_messages(new, messages)
     if (d / "snapshots.json").exists():
         checkpoints = json.loads(host.read_text_retry(d / "snapshots.json"))
         kept = {m["commit"] for m in messages if m.get("commit")}

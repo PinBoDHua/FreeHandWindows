@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1667,3 +1668,30 @@ def test_controller_can_be_evicted_after_its_one_title_attempt(client, tmp_path)
         release.set()
         controller.title_worker.join(10)
     assert controller.evictable()
+
+
+def test_sidebar_uses_saved_message_times_and_handles_legacy_or_replaced_indexes(project, monkeypatch):
+    directory = session.create(project.hub.cwd, interactive=True)
+    session.set_title(directory, "Older conversation")
+    messages = [{"text": "a" * 4000, "time": i} for i in range(300)]
+    path = directory / "messages.json"
+    session.save_messages(directory, messages)
+    original = Path.open
+    opens = []
+
+    def tracked(file, *args, **kwargs):
+        if file == path:
+            opens.append(file)
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", tracked)
+    for _ in range(2):
+        project.hub.overview(project.hub.cwd)
+        assert session.info(directory)["asked"] == 299
+    assert not opens
+    path.write_text(json.dumps(messages[:-1]))
+    opens.clear()
+    assert session.info(directory)["asked"] == 298
+    assert len(opens) == 1
+    session.save_messages(directory, [])
+    assert not session.info(directory)["has_messages"]

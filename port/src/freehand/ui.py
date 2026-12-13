@@ -2145,7 +2145,7 @@ class Interactive:
             return []
 
     def save_messages(self, records: list[dict[str, Any]]) -> None:
-        session._atomic_write_json(self.dir / "messages.json", records)
+        session.save_messages(self.dir, records)
 
     def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
         """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
