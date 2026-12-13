@@ -991,71 +991,105 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
     return interleaved or "openrouter.ai" in host, fill_empty
 
 
+def _deepseek_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if off:
+        return {"thinking": {"type": "disabled"}}
+    out: dict[str, Any] = {"thinking": {"type": "enabled"}}
+    if slug.startswith(("deepseek-v4", "deepseek-flash")):
+        out["reasoning_effort"] = eff
+    return out
+
+
+def _kimi_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if slug.startswith("kimi-k3"):
+        return {} if off else {"reasoning_effort": eff}
+    if slug.startswith("kimi-k2.7"):
+        return {"thinking": {"type": "enabled"}}
+    if slug.startswith(("kimi-k2.5", "kimi-k2.6")):
+        return {"thinking": {"type": "disabled" if off else "enabled"}}
+    return {}
+
+
+def _glm_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    # GLM-5.3 and later always think and reject the disabled toggle.
+    always = bool(re.match(r"glm-(?:5\.[3-9]|[6-9])", slug))
+    fields: dict[str, Any] = {"thinking": {"type": "enabled" if always or not off else "disabled"}}
+    if not off and (always or slug.startswith("glm-5.2")):
+        fields["reasoning_effort"] = eff
+    return fields
+
+
+def _minimax_m4_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    # M4 always reasons adaptively; off/none are not valid effort values.
+    return {"reasoning_effort": eff} if eff in ("low", "medium", "high", "xhigh", "max") else {}
+
+
+def _minimax_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if slug.startswith("minimax-m3.1"):                # always thinks, low to max; disabled/none -> 400
+        return {} if off else {"reasoning_effort": eff}
+    if slug.startswith("minimax-m3"):
+        return {"thinking": {"type": "disabled" if off else "adaptive"}}
+    return {}                                              # MiniMax-M2.x always thinks
+
+
+def _qwen_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if off:
+        return {"enable_thinking": False}
+    qwen_out: dict[str, Any] = {"enable_thinking": True}
+    if slug.startswith(("qwen3.8", "qwen4")):
+        qwen_out["reasoning_effort"] = eff
+    return qwen_out
+
+
+def _mistral_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if slug.startswith("mistral-large-4"):
+        return {} if off else {"reasoning_effort": eff}
+    if slug.startswith(("mistral-medium-26", "mistral-medium-3")):
+        return {"reasoning_effort": "none" if off else eff}
+    return {}
+
+
+def _groq_effort(slug: str, eff: str, off: bool) -> dict[str, Any]:
+    if off:
+        return {"reasoning_effort": "none"} if slug.startswith("qwen3") else {}
+    return {"reasoning_effort": eff}
+
+
+# First match wins. A host can override the native protocol of a model it serves.
+_CHAT_EFFORT_RULES = (
+    (lambda host, slug: "openrouter.ai" in host,
+     lambda slug, eff, off: {"reasoning": {"effort": "none" if off else eff}}),
+    (lambda host, slug: host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"),
+     lambda slug, eff, off: {"reasoning_effort": "none" if off else eff}),
+    (lambda host, slug: host.endswith("deepseek.com")
+     or slug.startswith(("deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")), _deepseek_effort),
+    (lambda host, slug: host.endswith(("moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com"))
+     or slug.startswith(("kimi-k2", "kimi-k3")), _kimi_effort),
+    (lambda host, slug: host.endswith(("bigmodel.cn", "z.ai"))
+     or slug.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")), _glm_effort),
+    (lambda host, slug: slug == "minimax-m4" and host in ("api.minimax.io", "api.minimax.cn", "api.minimaxi.com"),
+     _minimax_m4_effort),
+    (lambda host, slug: host.endswith(("minimax.io", "minimax.cn", "minimaxi.com"))
+     or slug.startswith(("minimax-m2", "minimax-m3")), _minimax_effort),
+    (lambda host, slug: host.endswith(("aliyuncs.com", "qwencloud.com")), _qwen_effort),
+    (lambda host, slug: host.endswith("mistral.ai")
+     or slug.startswith(("mistral-large-4", "mistral-medium-26", "mistral-medium-3")), _mistral_effort),
+    (lambda host, slug: host.endswith("groq.com") and slug.startswith(("gpt-oss", "qwen3")), _groq_effort),
+    (lambda host, slug: "generativelanguage.googleapis.com" in host,
+     lambda slug, eff, off: {} if off else {"reasoning_effort": eff}),
+    (lambda host, slug: slug.startswith(("gemini-2.5", "gemini-3", "gemini-4", "o1", "o3", "o4", "gpt-5", "gpt-6",
+                                         "grok-3-mini", "grok-4", "qwen3", "qwen4")),
+     lambda slug, eff, off: {"reasoning_effort": eff}),
+)
+
+
 def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     """Use the provider's field names without changing effort levels. `request_extra` overrides these fields."""
-    if not effort:
-        return {}
-    eff = str(effort)
-    off = eff in ("none", "off")
-    if "openrouter.ai" in host:
-        return {"reasoning": {"effort": "none" if off else eff}}
-    if host.endswith(".mistral.ai") and slug.startswith("deepseek-v4"):
-        # Hosted DeepSeek takes Mistral's effort field, not the native DeepSeek thinking toggle.
-        return {"reasoning_effort": "none" if off else eff}
-    if host.endswith("deepseek.com") or slug.startswith(("deepseek-reasoner", "deepseek-v3.2", "deepseek-v4")):
-        if off:
-            return {"thinking": {"type": "disabled"}}
-        out: dict[str, Any] = {"thinking": {"type": "enabled"}}
-        if slug.startswith(("deepseek-v4", "deepseek-flash")):
-            out["reasoning_effort"] = eff
-        return out
-    if host.endswith(("moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com")) or slug.startswith(("kimi-k2", "kimi-k3")):
-        if slug.startswith("kimi-k3"):
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith("kimi-k2.7"):
-            return {"thinking": {"type": "enabled"}}
-        if slug.startswith(("kimi-k2.5", "kimi-k2.6")):
-            return {"thinking": {"type": "disabled" if off else "enabled"}}
-        return {}
-    if host.endswith(("bigmodel.cn", "z.ai")) or slug.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")):
-        if re.match(r"glm-(?:5\.[3-9]|[6-9])", slug):     # GLM-5.3 and later always think; disabled -> error
-            return {"thinking": {"type": "enabled"}} if off else {"thinking": {"type": "enabled"},
-                                                                  "reasoning_effort": eff}
-        if slug.startswith("glm-5.2") and not off:
-            return {"thinking": {"type": "enabled"}, "reasoning_effort": eff}
-        return {"thinking": {"type": "disabled" if off else "enabled"}}
-    if slug == "minimax-m4" and host in ("api.minimax.io", "api.minimax.cn", "api.minimaxi.com"):
-        # M4 always reasons adaptively; off/none are not valid effort values.
-        return {"reasoning_effort": eff} if eff in ("low", "medium", "high", "xhigh", "max") else {}
-    if host.endswith(("minimax.io", "minimax.cn", "minimaxi.com")) or slug.startswith(("minimax-m2", "minimax-m3")):
-        if slug.startswith("minimax-m3.1"):                # always thinks, low to max; disabled/none -> 400
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith("minimax-m3"):
-            return {"thinking": {"type": "disabled" if off else "adaptive"}}
-        return {}                                              # MiniMax-M2.x always thinks
-    if host.endswith(("aliyuncs.com", "qwencloud.com")):
-        if off:
-            return {"enable_thinking": False}
-        qwen_out: dict[str, Any] = {"enable_thinking": True}
-        if slug.startswith(("qwen3.8", "qwen4")):
-            qwen_out["reasoning_effort"] = eff
-        return qwen_out
-    if host.endswith("mistral.ai") or slug.startswith(("mistral-large-4", "mistral-medium-26", "mistral-medium-3")):
-        if slug.startswith("mistral-large-4"):
-            return {} if off else {"reasoning_effort": eff}
-        if slug.startswith(("mistral-medium-26", "mistral-medium-3")):
-            return {"reasoning_effort": "none" if off else eff}
-        return {}
-    if host.endswith("groq.com") and slug.startswith(("gpt-oss", "qwen3")):
-        if off:
-            return {"reasoning_effort": "none"} if slug.startswith("qwen3") else {}
-        return {"reasoning_effort": eff}
-    if ("generativelanguage.googleapis.com" in host or slug.startswith(("gemini-2.5", "gemini-3", "gemini-4",
-                                                                         "o1", "o3", "o4", "gpt-5", "gpt-6",
-                                                                         "grok-3-mini", "grok-4", "qwen3", "qwen4"))):
-        if off and "generativelanguage.googleapis.com" in host:
-            return {}
-        return {"reasoning_effort": eff}
+    if effort:
+        level = str(effort)
+        for matches, build in _CHAT_EFFORT_RULES:
+            if matches(host, slug):
+                return build(slug, level, level in ("none", "off"))
     return {}
 
 

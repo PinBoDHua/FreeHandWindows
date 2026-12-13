@@ -209,3 +209,26 @@ def test_deepseek_native_and_gateway_effort_protocols_are_unchanged(effort):
     body = providers.Chat().body(_dummy_agent(model, "https://openrouter.ai/api/v1", effort=effort))
     assert body["reasoning"] == {"effort": effort}
     assert "thinking" not in body and "reasoning_effort" not in body
+
+
+@pytest.mark.parametrize("host,slug,expected", [
+    ("openrouter.ai", "kimi-k3", {"reasoning": {"effort": "none"}}),
+    ("api.mistral.ai", "deepseek-v4", {"reasoning_effort": "none"}),
+    ("api.deepseek.com", "deepseek-v4", {"thinking": {"type": "disabled"}}),
+    ("api.moonshot.ai", "kimi-k2.7", {"thinking": {"type": "enabled"}}),
+    ("api.moonshot.cn", "kimi-k2.6", {"thinking": {"type": "disabled"}}),
+    ("api.z.ai", "glm-5.3", {"thinking": {"type": "enabled"}}),
+    ("api.minimax.cn", "minimax-m4", {}),
+    ("api.minimax.io", "minimax-m3.1", {}),
+    ("api.minimax.io", "minimax-m3", {"thinking": {"type": "disabled"}}),
+    ("dashscope.aliyuncs.com", "qwen4", {"enable_thinking": False}),
+    ("api.mistral.ai", "mistral-large-4", {}),
+    ("api.groq.com", "gpt-oss", {}),
+    ("api.groq.com", "qwen3", {"reasoning_effort": "none"}),
+    ("generativelanguage.googleapis.com", "gemini-3", {}),
+    ("gateway.example", "gemini-3", {"reasoning_effort": "off"}),
+    ("gateway.example", "unknown", {}),
+])
+def test_chat_effort_off_uses_the_first_matching_protocol(host, slug, expected):
+    assert providers._chat_effort("off", host, slug) == expected
+    assert providers._chat_effort(None, host, slug) == {}
