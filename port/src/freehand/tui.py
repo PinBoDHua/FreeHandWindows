@@ -152,7 +152,8 @@ def hold_screen(app: Application[Any]) -> None:
         reset(False, False)
 
     renderer.render = render_unless_done  # type: ignore[method-assign]
-    renderer.reset = lambda _scroll=False, leave_alternate_screen=True: reset(_scroll, False)  # type: ignore[method-assign]
+    renderer.reset = (lambda _scroll=False, leave_alternate_screen=True:
+                      reset(_scroll, False))  # type: ignore[method-assign]
     renderer.erase = erase  # type: ignore[method-assign]
 
 

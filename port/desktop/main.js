@@ -81,7 +81,8 @@ async function prunePortableRuntimes(cache, current) {
   } catch {
     return;
   }
-  await Promise.all(entries.filter((entry) => entry.isDirectory() && entry.name !== current && entry.name !== serviceBuild
+  await Promise.all(entries.filter((entry) => entry.isDirectory() && entry.name !== current
+    && entry.name !== serviceBuild
     && !entry.name.startsWith("copy-")).map(async (entry) => {
     const folder = path.join(cache, entry.name);
     try {

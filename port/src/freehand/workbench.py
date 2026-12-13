@@ -569,7 +569,8 @@ class Workbench:
                     "busy": self.hub.busy(), "build": self.hub.build, "home": str(auth.home()),
                     "git": bool(host.path_executable("git", self.hub.cwd)),
                     "disk_free": shutil.disk_usage(auth.home()).free, "ui_bytes": workbench_state.size(),
-                    "terminals": len(self.terminals), "config_ok": self.config_problem() is None, "config_error": self.config_problem()}
+                    "terminals": len(self.terminals), "config_ok": self.config_problem() is None,
+                    "config_error": self.config_problem()}
         if action == "trash":
             return {"items": [{"id": s["id"], "title": s.get("title"), "cwd": s.get("cwd"),
                                "updated": s.get("updated")} for s in all_records(True)]}

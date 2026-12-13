@@ -5,7 +5,7 @@
 
 api_base includes the API version (".../v1"); a tagged proxy path keeps its tag, e.g. http://<host>:<port>/t/<job>/v1.
 The host side only uploads the session dir (src/, prompt.md, config.json, task.md), starts src/run.sh in the container,
-polls .state/meta.json for Harbor's token/cost fields, and downloads the session dir into the trial's agent dir afterwards.
+polls .state/meta.json for Harbor's token/cost fields, and downloads the session dir into the trial's agent dir.
 """
 
 from __future__ import annotations
@@ -151,7 +151,8 @@ class FreehandAgent(BaseAgent):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             (tmp / "config.json").write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-            (tmp / "task.md").write_text(ENV_NOTE.format(user=self._user) + instruction.strip() + "\n", encoding="utf-8")
+            (tmp / "task.md").write_text(ENV_NOTE.format(user=self._user) + instruction.strip() + "\n",
+                                         encoding="utf-8")
             # `docker cp` keeps the host mode; a 0600 tempfile would be unreadable for a non-root agent user.
             for f in ("config.json", "task.md"):
                 (tmp / f).chmod(0o644)
@@ -193,7 +194,8 @@ class FreehandAgent(BaseAgent):
 
         poller = asyncio.create_task(self._poll_meta(environment))
         try:
-            r = await environment.exec(f"bash {self.root}/src/run.sh", cwd=self.root, env={"FREEHAND_SESSION": self.root})
+            r = await environment.exec(f"bash {self.root}/src/run.sh", cwd=self.root,
+                                       env={"FREEHAND_SESSION": self.root})
             log.info("freehand: run.sh exited %s", r.return_code)
         finally:
             poller.cancel()
@@ -228,5 +230,6 @@ class FreehandAgent(BaseAgent):
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         ctx.n_output_tokens = int(meta.get("output_tokens") or 0)
         ctx.cost_usd = float(meta.get("cost_usd") or 0.0)
-        ctx.metadata = {"harness": "freehand", "version": freehand.__version__, **{k: v for k, v in meta.items() if k not in ("t0",)},
+        ctx.metadata = {"harness": "freehand", "version": freehand.__version__,
+                        **{k: v for k, v in meta.items() if k not in ("t0",)},
                         "run_elapsed_s": round(time.time() - self._t0, 1), "logs": str(self.logs_dir / "harness")}

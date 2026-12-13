@@ -176,7 +176,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
         elif kind in ("compaction", "compaction_failed"):
-            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+            yield {"kind": kind, **{k: ev.get(k) for k in (
+                "tokens_before", "estimated_tokens_after", "error", "archive")}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":
@@ -191,7 +192,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
         elif kind == "model_call":
-            yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
+            yield {"kind": "step", **{k: ev.get(k) for k in (
+                "model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:
         yield pending
 
@@ -241,7 +243,8 @@ def store_image(d: Path, data: bytes, *, queued: bool = False) -> Path:
     if folder.resolve() != folder:
         raise OSError("The conversation's image folder is linked to another location.")
     folder.mkdir(parents=True, exist_ok=True)
-    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
+    ext = {"image/png": ".png", "image/jpeg": ".jpg",
+           "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
     number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
     # An absent file can still be referenced by name in history or by a pending retry.
     sequence = folder / ".sequence"
@@ -299,7 +302,8 @@ details.tool > summary::-webkit-details-marker { display:none; }
 details.tool[open] > summary { border-bottom:1px solid var(--line); }
 .dot { color:var(--ok); } .bad .dot { color:var(--err); }
 .name { font-weight:600; } .arg { font-family:ui-monospace,Menlo,monospace; font-size:13px; overflow:hidden;
-  text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; } .side { color:var(--dim); font-size:12px; white-space:nowrap; }
+  text-overflow:ellipsis; white-space:nowrap; flex:1; min-width:0; }
+.side { color:var(--dim); font-size:12px; white-space:nowrap; }
 details.tool .body { padding:4px 12px 12px; }
 pre.out { margin:8px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
 .diff { font-family:ui-monospace,Menlo,monospace; font-size:13px; line-height:1.45; overflow-x:auto; margin-top:8px; }
@@ -324,7 +328,8 @@ def _img(path: Path, *, stored: bool = False) -> str:
     mime = image_mime(data)
     if not mime or len(data) != size:
         return ""
-    return f'<img class="att" alt="{html.escape(path.name)}" src="data:{mime};base64,{base64.b64encode(data).decode()}">'
+    return (f'<img class="att" alt="{html.escape(path.name)}" '
+            f'src="data:{mime};base64,{base64.b64encode(data).decode()}">')
 
 
 def _tool(cls: str, name: str, arg: str, side: str, body: str, open_: bool = False) -> str:
@@ -430,7 +435,8 @@ def html_chunks(d: Path) -> Iterator[str]:
         cost = (("≈" if meta.get("auth") == "chatgpt" else "") + f"${float(meta.get('cost_usd') or 0):.2f}"
                 if meta.get("cost_known", True) else "unknown")
         stats = [("Model calls", str(meta.get("model_calls", 0))), ("Tool calls", str(meta.get("tool_calls", 0))),
-                 ("Input tokens", f"{inp:,}"), ("Cached", cached), ("Output tokens", f"{int(meta.get('output_tokens') or 0):,}"),
+                 ("Input tokens", f"{inp:,}"), ("Cached", cached),
+                 ("Output tokens", f"{int(meta.get('output_tokens') or 0):,}"),
                  ("Cost at API prices" if meta.get("auth") == "chatgpt" else "Cost", cost),
                  ("Context edits", str(meta.get("transcript_edits", 0)))]
     started = str(s.get("created") or "").replace("T", " ")[:16]

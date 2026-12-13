@@ -42,7 +42,8 @@ def _oklch(c: str) -> tuple[float, float, float]:
     l, m, s = [(x ** (1 / 3)) for x in (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b,
                                         0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
                                         0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)]
-    L, a, bb = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    L, a, bb = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+                1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
                 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
     return L, math.hypot(a, bb), math.atan2(bb, a)
 
@@ -51,7 +52,8 @@ def _hex(L: float, C: float, h: float) -> str | None:
     a, b = C * math.cos(h), C * math.sin(h)
     l, m, s = [x ** 3 for x in (L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b,
                                 L - 0.0894841775 * a - 1.2914855480 * b)]
-    rgb = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    rgb = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+           -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
     if any(v < -1e-4 or v > 1 + 1e-4 for v in rgb):
         return None
@@ -137,7 +139,8 @@ class Slam:
         self.sparks = []                                  # (columns per frame, rows per frame, life, delay)
         for _ in range(24):
             ang, v = math.radians(rnd.random() * 360), 0.5 + rnd.random() * 1.2
-            self.sparks.append((math.cos(ang) * v * 1.3, math.sin(ang) * v * 0.22, 14 + rnd.random() * 16, rnd.random() * 3))
+            self.sparks.append((math.cos(ang) * v * 1.3, math.sin(ang) * v * 0.22,
+                                14 + rnd.random() * 16, rnd.random() * 3))
         self.top_speed = max(abs(self.edge(f) - self.edge(f - 1)) for f in range(GO, HIT + 1)) or 1.0
 
     def clock(self, now: float | None = None) -> float:
@@ -149,7 +152,8 @@ class Slam:
 
     def line(self, p: dict[str, str]) -> list[Cell]:
         """The result line, cell for cell as the scrollback prints it once the stage closes."""
-        cells = [Cell(" "), Cell("◆", p["text"]), Cell(" ")] + [Cell(ch, p["text"], bold=True) for ch in self.done_label]
+        cells = [Cell(" "), Cell("◆", p["text"]), Cell(" ")] + [
+            Cell(ch, p["text"], bold=True) for ch in self.done_label]
         if self.note:
             cells += [Cell(ch, p["dim"]) for ch in " · "] + [Cell(ch, p["text"]) for ch in self.note]
         return cells

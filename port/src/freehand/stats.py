@@ -141,7 +141,8 @@ def codex(since: float, by: dict[str, Totals], root: Path | None = None) -> None
                 total = payload["info"].get("total_token_usage") or total
         if total:
             by.setdefault(f"Codex|{model}", Totals()).add(
-                path.stem, model, calls, int(total.get("input_tokens") or 0), int(total.get("cached_input_tokens") or 0),
+                path.stem, model, calls, int(total.get("input_tokens") or 0),
+                int(total.get("cached_input_tokens") or 0),
                 int(total.get("cache_write_input_tokens") or 0), int(total.get("output_tokens") or 0))
 
 

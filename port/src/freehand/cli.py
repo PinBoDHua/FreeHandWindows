@@ -541,7 +541,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     else:
         report(done and meta["model_calls"] >= 2,
                f"multi-turn tool + status round trip accepted ({meta['model_calls']} model calls)")
-    print(f"  tokens: input {meta['input_tokens']:,} (cached {meta['cached_tokens']:,}), output {meta['output_tokens']:,}")
+    print(f"  tokens: input {meta['input_tokens']:,} (cached {meta['cached_tokens']:,}), "
+          f"output {meta['output_tokens']:,}")
     print("All checks passed." if ok and rc == 0 else "Some checks failed.")
     return 0 if ok and rc == 0 else 1
 
@@ -668,7 +669,8 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
         root = session.sessions_dir()
         matches = sorted(d for d in root.iterdir() if d.is_dir() and d.name.startswith(wanted)) if root.is_dir() else []
         if len(matches) != 1:
-            print(f"No single session matches {wanted!r}." if not matches else f"{wanted!r} is ambiguous.", file=sys.stderr)
+            print(f"No single session matches {wanted!r}." if not matches
+                  else f"{wanted!r} is ambiguous.", file=sys.stderr)
             return None
         return matches[0]
     found = session.for_cwd(cwd, interactive_only=False)
@@ -709,7 +711,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     if resumed:
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
+            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.",
+                  file=sys.stderr)
         try:
             session.apply_resume_overrides(app.agent, overrides)
         except (OSError, ValueError, runtime.SessionBusy) as exc:
@@ -736,7 +739,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             else:
                 print(text)
             return 0
-        if not args.yes and input(f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
+        if not args.yes and input(
+                f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
             return 1
         try:
             session.trash(d, permanent=True)
@@ -810,7 +814,8 @@ def cmd_trace(args: argparse.Namespace) -> int:
         o = outs[-1]
         u = o.get("usage") or {}
         what = (f"ok · {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
-                else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}" if o else "no outcome (cut short)")
+                else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}"
+                if o else "no outcome (cut short)")
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.")
     return 0
@@ -1356,8 +1361,9 @@ def main(argv: list[str] | None = None) -> int:
         code = host.reexec_under_winpty(raw)
         if code is not None:
             return code
-    parser = argparse.ArgumentParser(prog="freehand", description="An agent harness that leaves the decisions to the model. "
-                                     "Run without a command for an interactive session in the current directory.")
+    parser = argparse.ArgumentParser(
+        prog="freehand", description="An agent harness that leaves the decisions to the model. "
+        "Run without a command for an interactive session in the current directory.")
     parser.add_argument("--version", action="version", version=f"freehand {__version__}")
     parser.add_argument("-p", "--print", dest="task", metavar="TASK", help="run TASK without the interactive UI; "
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
@@ -1512,7 +1518,8 @@ def main(argv: list[str] | None = None) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
+        print("--provider openai-chat needs --api-base and --model (for example "
+              "--api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
         return 2
     if args.session_effort and not (args.cont or args.resume is not None):

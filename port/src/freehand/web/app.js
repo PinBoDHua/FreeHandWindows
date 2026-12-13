@@ -30,11 +30,13 @@ const ICONS = {
   pencil: "M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20zM14 7l3 3",
   copy: "M9 9h10v10H9zM5 15V5h10",
   rewind: "M4.5 9.5A8 8 0 1 1 6 16.5M4 4.5v5h5",
-  branch: "M6 4v10M6 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5c0 5-6 4-11 7",
+  branch: "M6 4v10M6 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"
+    + "M18 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5c0 5-6 4-11 7",
   pin: "M9 4h6M10 4v5.5L7 13h10l-3-3.5V4M12 13v7",
   side: "M4 5h16v14H4zM9.5 5v14",
   file: "M7 3h7l4 4v14H7zM14 3v4h4",
-  folder: "M3 7V5h6l2 2h10v13H3z", folderOpen: "M3 20V5h6l2 2h8v3M3 20l3-10h15l-3 10z", refresh: "M20 5v5h-5M20 10a8 8 0 1 0-1 7",
+  folder: "M3 7V5h6l2 2h10v13H3z", folderOpen: "M3 20V5h6l2 2h8v3M3 20l3-10h15l-3 10z",
+  refresh: "M20 5v5h-5M20 10a8 8 0 1 0-1 7",
   terminal: "M3 5h18v14H3zM6 9l3 3-3 3M12 15h5",
   play: "M8 5.5v13l10.5-6.5z", panel: "M4 5h16v14H4zM14.5 5v14", code: "M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5",
   gitbranch: "M6.5 3.5v10.5M6.5 20.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM17.5 8.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"
@@ -1146,7 +1148,8 @@ function foldTurn(end = view.clock) {
     nodes = [];
   }
   // the turn's answer is what it said last, if nothing came after it (not folded away with the work)
-  const answer = start && last && [...last].reverse().find((x) => x.parentNode === log && x.matches(".say:not(.think)"));
+  const answer = start && last && [...last].reverse().find((x) => x.parentNode === log
+    && x.matches(".say:not(.think)"));
   if (answer && !answer.querySelector(".foot")) {
     answerFoot(answer, Number(start.dataset.n), finished);
     // what the turn changed is part of its answer: above the answer's copy and time, not under them
@@ -2978,7 +2981,9 @@ const SHOWN = 6;                                      // leave room for both con
 
 // Which sessions the person has seen finished, kept in this browser: a session that ends while they are elsewhere
 // gets a green dot until they open it. One met for the first time counts as seen as it is.
-const seen = (() => { try { return JSON.parse(localStorage.getItem("freehand.seen") || "{}"); } catch { return {}; } })();
+const seen = (() => {
+  try { return JSON.parse(localStorage.getItem("freehand.seen") || "{}"); } catch { return {}; }
+})();
 let seenPending = false;
 function saveSeen() {
   if (seenPending) return;
@@ -5916,10 +5921,11 @@ async function openSettings(tab = null, adding = null) {
         communicationSetting("next_question", {
           title: "Next question", question: "Enable next-question suggestions?", enable: "Enable suggestions",
           saved: "Next-question suggestions saved", apply: "Apply next-question suggestions to",
-          detail: "A suggested next message after a reply. Tab or → accepts; nothing is sent automatically. Off by default.",
-          warning: "This may increase your costs. Each suggestion sends recent conversation text to this conversation's "
-            + "model in a separate request, not included in its cost counter. Cancelling cannot undo tokens already "
-            + "billed. Suggestions never send themselves.",
+          detail: "A suggested next message after a reply. Tab or → accepts; "
+            + "nothing is sent automatically. Off by default.",
+          warning: "This may increase your costs. Each suggestion sends recent conversation text "
+            + "to this conversation's model in a separate request, not included in its cost counter. "
+            + "Cancelling cannot undo tokens already billed. Suggestions never send themselves.",
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
@@ -6714,7 +6720,8 @@ window.addEventListener("hashchange", () => {
 
 (async function start() {
   const initialLoad = sessionLoad;
-  const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
+  // A first message sent meanwhile sets the hash too.
+  const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");
   try {
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("freehand.cwd"); } catch { return null; } })();

@@ -827,7 +827,7 @@ def set_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
-# ---- Windows console ------------------------------------------------------------------------------------------------ #
+# ---- Windows console ------------------------------------------------------------------------------------------- #
 def conpty_supported() -> bool:
     """Windows 10 1809 (build 17763) added the pseudo console the web terminal uses."""
     if not IS_WINDOWS:

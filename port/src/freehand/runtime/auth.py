@@ -357,7 +357,8 @@ def _apply_token_response(acct: dict[str, Any], token: dict[str, Any]) -> None:
     scopes = str(token.get("scope") or "").split() or acct.get("scopes") or []
     acct.update(access_token=token["access_token"], refresh_token=token["refresh_token"],
                 token_type=token.get("token_type") or "Bearer", expires_at=time.time() + float(token["expires_in"]),
-                scopes=scopes, plan_usage=PLAN_SCOPE in scopes, saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                scopes=scopes, plan_usage=PLAN_SCOPE in scopes,
+                saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     if token.get("id_token"):
         acct["id_token"] = token["id_token"]
 
@@ -497,7 +498,8 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
             "code_verifier": verifier, "redirect_uri": cb.redirect_uri, "resource": RESOURCE})
     except urllib.error.HTTPError as exc:
         code = error_code(exc.read().decode("utf-8", "replace"))
-        raise AuthError(f"code exchange failed (HTTP {exc.code}, {code or 'no error code'}); run `freehand login` again") from None
+        raise AuthError(f"code exchange failed (HTTP {exc.code}, {code or 'no error code'}); "
+                        "run `freehand login` again") from None
     if not token.get("id_token"):
         raise AuthError("token response did not contain an ID token")
     claims = check_id_token(token["id_token"], issued, nonce)

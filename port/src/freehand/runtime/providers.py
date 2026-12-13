@@ -353,7 +353,8 @@ def _data_url(url: str) -> tuple[str, str] | None:
 def _text(parts: Any) -> str:
     if isinstance(parts, str):
         return parts
-    return "".join(p.get("text", "") for p in parts or [] if isinstance(p, dict) and p.get("type") in ("text", "output_text"))
+    return "".join(p.get("text", "") for p in parts or []
+                   if isinstance(p, dict) and p.get("type") in ("text", "output_text"))
 
 
 IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]"
@@ -398,14 +399,16 @@ class Responses:
     def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
         return {"type": "function_call_output", "call_id": call_id, "output": output}
 
-    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    def digest(self, resp: dict[str, Any],
+               keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         kept: list[dict[str, Any]] = []
         text = ""
         for it in resp.get("output") or []:
             t = it.get("type")
             if t == "reasoning":
                 if keep_reasoning and it.get("encrypted_content"):
-                    kept.append({k: it[k] for k in ("type", "id", "summary", "encrypted_content", "content") if k in it})
+                    kept.append({k: it[k] for k in ("type", "id", "summary", "encrypted_content", "content")
+                                 if k in it})
             elif t == "message" and it.get("role") == "user":     # steered in mid-turn: the person's words
                 kept.append(it)
             elif t == "message":
@@ -422,7 +425,8 @@ class Responses:
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
         answered = {i.get("call_id") for i in items if i.get("type") == "function_call_output"}
-        return [i.get("call_id") for i in items if i.get("type") == "function_call" and i.get("call_id") not in answered]
+        return [i.get("call_id") for i in items if i.get("type") == "function_call"
+                and i.get("call_id") not in answered]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -464,7 +468,8 @@ class Responses:
                  for it in self.sendable(agent.items)]
         effort = cfg.get("reasoning_effort") or "medium"
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt,
+            "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
@@ -1183,7 +1188,8 @@ class Chat:
             i += 1 + len(new)
         return added
 
-    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    def digest(self, resp: dict[str, Any],
+               keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         msg = dict(resp.get("output") or {"role": "assistant", "content": ""})
         if not keep_reasoning:
             for k in ("reasoning_content", "reasoning", "reasoning_details"):
@@ -1480,8 +1486,8 @@ def takes_system(model: str) -> bool:
     )
 
 
-NO_ADAPTIVE_THINKING = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1", "claude-opus-4-0",
-                        "claude-sonnet-4-0", "claude-3")
+NO_ADAPTIVE_THINKING = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
+                        "claude-opus-4-0", "claude-sonnet-4-0", "claude-3")
 
 
 VERTEX = re.compile(r"(?P<root>https?://[^/]+/v1)/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/?")
@@ -1612,7 +1618,8 @@ class Anthropic:
     def clean_block(block: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in block.items() if v is not None}
 
-    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    def digest(self, resp: dict[str, Any],
+               keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         blocks = [self.clean_block(b) for b in resp.get("output") or []
                   if keep_reasoning or b.get("type") not in ("thinking", "redacted_thinking")]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
@@ -1626,10 +1633,12 @@ class Anthropic:
         return ([{"role": "assistant", "content": blocks}] if blocks else []), calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {b.get("tool_use_id") for i in items if i.get("role") == "user" and isinstance(i.get("content"), list)
+        answered = {b.get("tool_use_id") for i in items
+                    if i.get("role") == "user" and isinstance(i.get("content"), list)
                     for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"}
         return [b.get("id") for i in items if i.get("role") == "assistant" and isinstance(i.get("content"), list)
-                for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in answered]
+                for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_use"
+                and b.get("id") not in answered]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -1656,7 +1665,8 @@ class Anthropic:
         removed = 0
         for it in items:
             if it.get("role") == "assistant" and isinstance(it.get("content"), list):
-                kept = [b for b in it["content"] if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))]
+                kept = [b for b in it["content"]
+                        if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))]
                 removed += len(it["content"]) - len(kept)
                 it["content"] = kept
         return removed
@@ -1784,7 +1794,8 @@ class Anthropic:
             system and (i + 1 == len(messages) or messages[i + 1].get("role") == "assistant")) else m
             for i, m in enumerate(messages)]
         params: dict[str, Any] = {
-            "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
+            "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens,
+            "system": agent.prompt, "messages": messages,
             "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
         }
         effort = str(cfg.get("reasoning_effort") or "medium")

@@ -260,13 +260,14 @@ def clipboard_image(max_bytes: int = 4_000_000) -> bytes | None:
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
             types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5).stdout
             if "image/png" in types.split():
-                return subprocess.run(["wl-paste", "--type", "image/png"], capture_output=True, timeout=5).stdout or None
+                return subprocess.run(["wl-paste", "--type", "image/png"],
+                                      capture_output=True, timeout=5).stdout or None
         if shutil.which("xclip"):
             targets = subprocess.run(["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], capture_output=True,
                                      text=True, timeout=5).stdout
             if "image/png" in targets.split():
-                return subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True,
-                                      timeout=5).stdout or None
+                return subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                                      capture_output=True, timeout=5).stdout or None
     except (OSError, subprocess.SubprocessError):
         return None
     return None
