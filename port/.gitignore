@@ -18,7 +18,7 @@ node_modules/
 *.log
 /collected.txt
 /direct.txt
-/invocations/
+/invocations
 /desktop/electron-dist/
 
 # Self-contained desktop CLI build output
