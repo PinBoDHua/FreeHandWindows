@@ -250,3 +250,13 @@ def test_dependabot_discovers_the_port_packages_at_the_repository_root():
     assert re.search(r"package-ecosystem: uv\s+directory: /port$", config, re.M)
     assert re.search(r"package-ecosystem: npm\s+directory: /port/desktop$", config, re.M)
     assert "uv audit --locked" in job(CI_WORKFLOW.read_text(), "quality")
+
+
+def test_windows_cli_uses_the_packaged_release_repository():
+    from freehand import cli
+
+    source = ROOT / "src/freehand/windows-release.json"
+    slug = "{owner}/{repo}".format(**json.loads(source.read_text()))
+    assert cli.WINDOWS_RELEASES == f"https://github.com/{slug}/releases"
+    assert cli.WINDOWS_RELEASES_API == f"https://api.github.com/repos/{slug}/releases?per_page=100"
+    assert source.name in (ROOT / "pyproject.toml").read_text()

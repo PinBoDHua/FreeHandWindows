@@ -53,7 +53,17 @@ async function validateLinuxPackageMetadata() {
     });
   }
 }
-validateLinuxPackageMetadata().then(() => {
+async function validateWindowsPublish() {
+  const { getConfig } = builderRequire("./util/config/config");
+  const build = await getConfig(root, null, { extraMetadata: { freehandWindowsSigned: true } });
+  const { owner, repo } = require("../src/freehand/windows-release.json");
+  assert.equal(build.extraMetadata.freehandWindowsSigned, true);
+  assert.equal(build.extraMetadata.freehandWindowsRepository, owner + "/" + repo);
+  assert.deepEqual(build.win.publish, [{ provider: "github", owner, repo, releaseType: "draft", channel: "latest" }]);
+  assert.deepEqual(build.publish, config.build.publish);
+}
+
+Promise.all([validateLinuxPackageMetadata(), validateWindowsPublish()]).then(() => {
   console.log("Desktop build dependency contracts passed.");
 }).catch((error) => {
   console.error(error);

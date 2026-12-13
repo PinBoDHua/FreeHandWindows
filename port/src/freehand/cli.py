@@ -1284,8 +1284,10 @@ def update_command(prefix: Path, package_file: Path) -> list[str] | None:
     return [sys.executable, "-m", "pip", "install", "--upgrade", "--force-reinstall", SOURCE]
 
 
-WINDOWS_RELEASES = "https://github.com/PinBoDHua/FreeHandWindows/releases"
-WINDOWS_RELEASES_API = "https://api.github.com/repos/PinBoDHua/FreeHandWindows/releases?per_page=100"
+_WINDOWS_PROJECT = json.loads(Path(__file__).with_name("windows-release.json").read_text(encoding="utf-8"))
+WINDOWS_REPOSITORY = "{owner}/{repo}".format(**_WINDOWS_PROJECT)
+WINDOWS_RELEASES = f"https://github.com/{WINDOWS_REPOSITORY}/releases"
+WINDOWS_RELEASES_API = f"https://api.github.com/repos/{WINDOWS_REPOSITORY}/releases?per_page=100"
 
 
 def _windows_update() -> int:
@@ -1314,7 +1316,7 @@ def _windows_update() -> int:
         print("Close Freehand and use the installer or portable package for your architecture from that release.")
     else:
         # The uv launcher may still have the installed image open until this command returns.
-        source = f"git+https://github.com/PinBoDHua/FreeHandWindows@v{version}#subdirectory=port"
+        source = f"git+https://github.com/{WINDOWS_REPOSITORY}@v{version}#subdirectory=port"
         print("Close running Freehand sessions and stop the local service, then run:")
         print(f'  uv tool install --python 3.12 --upgrade "{source}"')
     return 0

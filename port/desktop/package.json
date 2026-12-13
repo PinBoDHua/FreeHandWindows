@@ -23,6 +23,7 @@
     "js-yaml": "^4.3.2"
   },
   "build": {
+    "extends": "file:./scripts/windows-publish.js",
     "appId": "com.microsoft.freehand",
     "afterPack": "./scripts/verify-windows-runtime.js",
     "files": [
@@ -80,15 +81,6 @@
     ],
     "win": {
       "icon": "build/icon.ico",
-      "publish": [
-        {
-          "provider": "github",
-          "owner": "PinBoDHua",
-          "repo": "FreeHandWindows",
-          "releaseType": "draft",
-          "channel": "latest"
-        }
-      ],
       "target": [
         { "target": "nsis" },
         { "target": "portable" }

@@ -1,7 +1,8 @@
 // Release discovery is separate from installation: preview releases need not have a prerelease SemVer suffix.
 const semver = require("semver");
 const UPSTREAM = "microsoft/FreeHand";
-const WINDOWS_PORT = "PinBoDHua/FreeHandWindows";
+const WINDOWS_PORT = require("./package.json").freehandWindowsRepository
+  || require("./scripts/windows-publish").extraMetadata.freehandWindowsRepository;
 const releaseRoot = (platform) => `https://github.com/${platform === "win32" ? WINDOWS_PORT : UPSTREAM}/releases`;
 
 async function publishedReleases(channel, request = fetch, platform = process.platform) {
