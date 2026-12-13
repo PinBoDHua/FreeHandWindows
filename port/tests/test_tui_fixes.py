@@ -892,3 +892,9 @@ def test_the_model_list_is_kept_and_fetched_again_behind_it_when_old(monkeypatch
     ui.warm_models(other)
     wait_until(lambda: ui.models_key(other) in ui._models_seen, what="the warm fetch")
     assert len(calls) == 3
+
+
+def test_empty_reply_retry_counts_consecutive_replies():
+    renderer = ui.Renderer(Console(file=io.StringIO()), live=True, draw_spinner=False)
+    renderer("retry", {"layer": "empty", "reason": "empty", "wait_s": 1, "attempt": 2, "max_retries": 3})
+    assert "empty replies 2/3" in renderer.doing()

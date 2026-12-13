@@ -119,3 +119,12 @@ def test_controller_snapshot_keeps_retry_until_progress_or_turn_end(tmp_path):
         assert c.state()["retry"] is None
     finally:
         c.closed = True
+
+
+def test_empty_reply_counter_counts_responses(page):
+    begin(page)
+    show(page, {"type": "retry", "reason": "empty", "layer": "empty",
+                "attempt": 2, "max_retries": 3, "wait_s": 10})
+    assert "Empty replies 2/3" in page.eval("log.querySelector('.retry-status').textContent")
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("log.querySelector('.retry-status')?.textContent.includes('连续空回复 2/3')")

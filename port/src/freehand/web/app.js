@@ -1057,7 +1057,7 @@ function drawRetry() {
   const r = view.retry;
   const left = Math.max(0, Math.ceil((r.until - Date.now()) / 1000));
   const label = r.waiting_for_network ? "Waiting for network" : r.layer === "request" ? "Retrying request"
-    : r.layer === "empty" ? "Retrying empty reply" : "Reconnecting";
+    : r.layer === "empty" ? "Empty replies" : "Reconnecting";
   const count = r.max_retries == null ? "" : ` ${r.attempt}/${r.max_retries}`;
   if (head) head.append(el("span", "retry", label + count));
   if (!box) {

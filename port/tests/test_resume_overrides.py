@@ -50,3 +50,9 @@ def test_resume_picker_and_print_continue_include_the_same_latest_session(tmp_pa
     monkeypatch.setattr(ui, "run_headless", lambda d, **kw: (opened.append(d) or 0, "ok"))
     assert cli.run_print("continue", tmp_path, {}, cont=True) == 0
     assert [cli.pick_session(tmp_path, None, latest=True)] == opened == [directory]
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    choices = []
+    monkeypatch.setattr(ui, "session_rows", lambda found, **kw: choices.extend(s["path"] for s in found))
+    monkeypatch.setattr(app, "select", lambda *args, **kw: None)
+    app.resume()
+    assert choices[0] == directory

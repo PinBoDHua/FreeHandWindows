@@ -1133,7 +1133,8 @@ def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated
           requestAnimationFrame(function firstPaint() {
             const splash = document.querySelector('#splash');
             if (!splash) return requestAnimationFrame(firstPaint);
-            window.firstTheme = [document.documentElement.dataset.theme || '', getComputedStyle(splash).backgroundColor];
+            const theme = document.documentElement.dataset.theme || '';
+            window.firstTheme = [theme, getComputedStyle(splash).backgroundColor];
           });
         """})
         chrome_page.eval("window.__beforeReload = 1; sessionStorage.clear(); location.reload()")

@@ -836,15 +836,18 @@ class Renderer:
         attempt, maximum = data.get("attempt", 1), data.get("max_retries")
         if data.get("waiting_for_network"):
             self.retrying = "Waiting for network · " + self.retrying
-        if not fallback:
-            self.retrying += (f" · {data.get('layer', 'stream')} retry {attempt}/{maximum}" if maximum is not None
-                              else f" · attempt {attempt + 1}")
+        if data.get("layer") == "empty":
+            count = f"empty replies {attempt}/{maximum}"
+            self.retrying = count
+        elif not fallback:
+            count = f"retry {attempt}/{maximum}" if maximum is not None else f"attempt {attempt + 1}"
+            layer = data.get("layer", "stream") + " " if maximum is not None else ""
+            self.retrying += f" · {layer}{count}"
         self.retry_until = data.get("retry_at") or time.time() + float(data.get("wait_s") or 0)
         if fallback:
             self.notice(self.retrying, "warn")
         elif not self.live:
             said = f": {data['detail']}" if data.get("detail") else ""
-            count = f"retry {attempt}/{maximum}" if maximum is not None else f"attempt {attempt + 1}"
             self.notice(f"⚠ {data.get('reason')}{said}; retrying in {data.get('wait_s', 0):.1f}s ({count})", "warn")
         if streamed:                               # printed where it cannot be taken back
             self.notice("The reply was cut off; it starts again below.", "dim")
@@ -3000,8 +3003,8 @@ class Interactive:
         it to the trash (asked first)."""
         everywhere = False
         while True:
-            found = [s for s in (session.all_sessions() if everywhere else session.for_cwd(self.cwd))
-                     if s["path"] != self.dir]
+            choices = session.all_sessions() if everywhere else session.for_cwd(self.cwd, interactive_only=False)
+            found = [s for s in choices if s["path"] != self.dir]
             if not found and not everywhere and not [s for s in session.all_sessions() if s["path"] != self.dir]:
                 self.say("No earlier sessions.", "dim")
                 return
