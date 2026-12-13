@@ -28,6 +28,9 @@ These actions use the shared local server API, so they also work in `freehand we
 
 ## Supported platforms
 
+The language setting switches the native application menu between Chinese and English on Windows only.
+On macOS and Linux, changing the interface language leaves the native menu unchanged.
+
 Desktop builds target **macOS (Apple Silicon and Intel)**, **Linux x64** and **Windows x64**. The release workflow
 builds on native macOS runners and Ubuntu 24.04. Local Windows builds produce an NSIS installer and a portable `.exe`.
 RPM packages are intended for Fedora users; the build matrix does not test every Linux distribution.
