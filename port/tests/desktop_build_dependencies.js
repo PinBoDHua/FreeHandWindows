@@ -59,6 +59,13 @@ async function validateWindowsPublish() {
   const { owner, repo } = require("../src/freehand/windows-release.json");
   assert.equal(build.extraMetadata.freehandWindowsSigned, true);
   assert.equal(build.extraMetadata.freehandWindowsRepository, owner + "/" + repo);
+  if (process.platform === "win32") {
+    assert.equal(build.extraMetadata.author.name, repo + " contributors");
+    assert.equal(build.extraMetadata.homepage, "https://github.com/" + owner + "/" + repo);
+  } else {
+    assert.equal(build.extraMetadata.author, undefined);
+  }
+  assert.ok(build.win.extraResources.some(file => file.from === "../LICENSE" && file.to === "LICENSE"));
   assert.deepEqual(build.win.publish, [{ provider: "github", owner, repo, releaseType: "draft", channel: "latest" }]);
   assert.deepEqual(build.publish, config.build.publish);
 }

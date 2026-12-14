@@ -28,12 +28,32 @@ function run(command, args, options = {}) {
 }
 
 const capture = { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] };
+
+// Set PE version information before signing. PyInstaller otherwise leaves the CLI without a product identity.
+function windowsVersion() {
+  const { version, productName } = require("../package.json");
+  const { author } = require("./windows-publish").extraMetadata;
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  if (!match) throw new Error("Invalid Windows product version");
+  const parts = [...match.slice(1, 4).map(Number), 0].join(", ");
+  const fields = { CompanyName: author.name, ProductName: productName, ProductVersion: version,
+    FileVersion: version, FileDescription: `${productName} CLI`, OriginalFilename: "freehand.exe" };
+  const values = Object.entries(fields).map(([key, value]) => `StringStruct('${key}', ${JSON.stringify(value)})`);
+  const file = path.join(work, "cli-version.txt");
+  fs.writeFileSync(file, `VSVersionInfo(ffi=FixedFileInfo(filevers=(${parts}), prodvers=(${parts}),` +
+    ` mask=63, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0, 0)),` +
+    ` kids=[StringFileInfo([StringTable('040904B0', [${values.join(", ")}])]),` +
+    ` VarFileInfo([VarStruct('Translation', [1033, 1200])])])\n`);
+  return ["--version-file", file];
+}
+
 fs.rmSync(dist, { recursive: true, force: true });
 fs.rmSync(work, { recursive: true, force: true });
 run(uv, ["sync", "--locked", "--no-default-groups", "--group", "desktop-build", "--no-install-project",
   "--python", python]);
 // Collect the checked-out source directly, including when an older Freehand wheel is in uv's cache.
 run(interpreter, ["-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--name", "freehand",
+  ...(windows ? windowsVersion() : []),
   "--distpath", dist, "--workpath", work, "--specpath", work, "--paths", source,
   "--collect-all", "freehand", "--collect-all", "anthropic", "--collect-all", "prompt_toolkit", "--collect-all", "rich",
   "--hidden-import", "freehand.terminal_child", "--hidden-import", "freehand.__main__",

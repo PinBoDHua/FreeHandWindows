@@ -8,6 +8,13 @@ WSL2。
 [`v0.1.5`](https://github.com/microsoft/FreeHand/tree/v0.1.5)（`50ffa88`），并保留 MIT 许可证。
 Windows 安装包和便携版由本移植项目从该源码构建。
 
+[下载 Windows 预览版](https://github.com/PinBoDHua/FreeHandWindows/releases) ·
+[Code signing policy](CODE_SIGNING.md)
+
+首个预览版由本社区项目独立发布，安装包和便携版均**未签名**。使用前请查看发布说明中的来源和 SHA-256 校验方法。
+桌面版已内置 Python。单独运行源码时，Python 3.10 终端可以直接发送符合模型大小限制的图片，
+需要自动压缩大图时请使用 Python 3.11 以上版本、Web 界面或桌面版。
+
 截至 2026-12-14，已同步到官方 `main` 的 [`a5e3ebe`](https://github.com/microsoft/FreeHand/commit/a5e3ebe)。
 本次更新支持在本地压缩大图、复制和保存预览图片，模型选择器和输入栏会显示连接来源。
 同时加强了 Git 分支和远程仓库名称校验，并覆盖回退时文件名含通配符的情况。
@@ -181,6 +188,12 @@ port/                 Freehand 源码（Windows 移植）
 ---
 
 ## English summary
+
+[Windows downloads](https://github.com/PinBoDHua/FreeHandWindows/releases) ·
+[Code signing policy](CODE_SIGNING.md)
+
+The first Windows preview is an **unsigned** community build. The desktop app includes Python. Terminal users on
+Python 3.10 can send images that fit the model limit. For automatic resizing, use Python 3.11+, the web UI or desktop.
 
 This workspace contains a native **Windows port of microsoft/FreeHand**, based on v0.1.5 and updated through upstream
 commit `a5e3ebe`. The CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
