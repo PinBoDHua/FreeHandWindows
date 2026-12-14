@@ -39,7 +39,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
+from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
+                      workbench)
 from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history, recent_history
 from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
@@ -71,7 +72,7 @@ PING_S = 15.0                  # a comment line this often keeps an idle event s
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
 TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
 BODY_MAX = 64_000_000          # a message may carry a few images
-IMAGE_MAX = 4_000_000          # what the terminal interface accepts for one image
+IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
 FILES_TTL = 3.0                # reuse a project scan while the person is typing a file name
 # what the page may change in config.json, and the values each takes (None: back to the default)
@@ -613,6 +614,10 @@ class Hub:
         total, projects = len(projects), projects[:max(limit, 1)]
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
+        profiles = settings.get("connections")
+        # An open conversation can still use a different connection from the new-session default.
+        names = {cid: p["name"] for cid, p in profiles.items()
+                 if isinstance(p, dict) and isinstance(p.get("name"), str)} if isinstance(profiles, dict) else {}
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         folder = cwd.resolve() if cwd else None
         git_root = session.git_root(folder) if folder else None
@@ -620,9 +625,11 @@ class Hub:
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
                 "home": str(Path.home()), "sessions": rows,
+                "image_input_max": attachments.INPUT_MAX, "image_max_bytes": attachments.budget(fresh),
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
                 "models_scope": ui.models_scope(fresh), "service": ui.service_text(fresh),
                 "connection": fresh.get("connection_id") or "current",
+                "connection_names": names,
                 "projects": projects, "projects_total": total, "pinned": pinned,
                 "trust": session.project_trust(settings, project) if project else None, "project": project,
                 "efforts": session.model_efforts(fresh), "default_efforts": list(ui.EFFORTS),

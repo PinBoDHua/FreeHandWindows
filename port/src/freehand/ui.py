@@ -39,10 +39,10 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
-                      turns, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
+                      style, tui, turns, usercommands)
 from freehand.runtime import auth, host, providers
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1523,16 +1523,11 @@ class Interactive:
         if snap is not None:
             snap.wait()
 
-    def image_limit(self) -> int:
-        return int(self.agent.cfg.get("image_max_bytes") or 4_000_000)
-
     def add_image(self, data: bytes, label: str) -> str:
-        limit = self.image_limit()
-        if not image_mime(data):
-            self.flash(f"{label} is not a png, jpeg, gif or webp image")
-            return ""
-        if len(data) > limit:
-            self.flash(f"{label} is {size_text(len(data))}, above the {size_text(limit)} limit")
+        try:
+            data = attachments.prepare(data, attachments.budget(self.agent.cfg))
+        except ValueError as exc:
+            self.flash(f"{label} was not attached ({exc})")
             return ""
         n = len(self.images) + 1
         self.images[n] = (label, data)
@@ -1553,7 +1548,7 @@ class Interactive:
 
     def paste_image(self) -> str | None:
         try:
-            data = inputs.clipboard_image(self.image_limit())
+            data = inputs.clipboard_image()
         except ValueError as exc:
             self.flash(f"Clipboard image was not attached ({exc})")
             return None
@@ -1568,7 +1563,7 @@ class Interactive:
         path = inputs.image_path(data, self.cwd)
         if path:
             try:
-                image = inputs.read_image_file(path, self.image_limit())
+                image = attachments.read(path)
             except ValueError as exc:
                 self.flash(f"{path.name} was not attached ({exc})")
                 return data
@@ -1805,12 +1800,23 @@ class Interactive:
         text = self.expand_pastes(text)
         images: list[tuple[str, bytes]] = []
         labels: list[str] = []
+        budget = attachments.budget(self.agent.cfg)
+        problems: list[str] = []
         for n in dict.fromkeys(int(x) for x in re.findall(r"\[Image #(\d+)\]", text)):
             if n in self.images:
+                if len(images) >= attachments.IMAGES_MAX:
+                    problems.append(f"Only {attachments.IMAGES_MAX} images can be attached per message.")
+                    return text, images, labels, problems
                 label, data = self.images[n]
+                try:
+                    data = attachments.prepare(data, budget)  # the model may have changed since paste
+                except ValueError as exc:
+                    problems.append(f"{label} was not attached ({exc})")
+                    continue
                 images.append((label, data))
                 labels.append(f"[Image #{n}] {label} · {size_text(len(data))}")
-        found, problems = inputs.image_files(text, self.cwd, self.image_limit())
+        found, notes = inputs.find_images(text, self.cwd, budget, remaining=attachments.IMAGES_MAX - len(images))
+        problems.extend(notes)
         for path, data in found:
             images.append((path.name, data))
             labels.append(f"{short_path(path)} · {size_text(len(data))}")

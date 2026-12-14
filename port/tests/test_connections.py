@@ -49,6 +49,13 @@ def test_read_only_migration_and_legacy_settings_are_preserved(client):
     assert session.new_config(client.hub.cwd, interactive=True)["model"] == "legacy"
 
 
+@pytest.mark.parametrize("profiles", [None, [], {"broken": {"name": False}}])
+def test_overview_can_still_load_without_valid_connection_names(client, profiles):
+    session.save_setting("connections", profiles)
+    status, overview = client.request("/api/state")
+    assert status == 200 and overview["connection_names"] == {}
+
+
 def test_same_model_in_two_connections_is_not_ambiguous(client):
     a = add(client, "A", {"provider": "openai-chat", "api_base": "https://a.example/v1", "model": "shared"},
             key="fake-a")
@@ -106,6 +113,8 @@ def test_delete_requires_nondefault_and_keeps_shared_keys_and_sessions(client):
     {"context_window": True}, {"max_output_tokens": 0},
     {"model_options": {"private": {"headers": {"secret": "not-supported"}}}},
     {"model_options": {"private": {"context_window": -1}}},
+    {"image_max_bytes": 4_000_001},
+    {"model_options": {"private": {"image_max_bytes": False}}},
 ])
 def test_invalid_profiles_do_not_modify_config_or_credentials(client, config):
     before = session.read_settings()
@@ -140,15 +149,17 @@ def test_discovery_errors_do_not_echo_secret_response_content(client, monkeypatc
 
 def test_model_options_apply_to_new_sessions_and_switch_without_sticky_limits(client):
     cfg = {"provider": "openai-chat", "api_base": "http://localhost:9000/v1", "auth": "none", "model": "small",
-           "reasoning_effort": "low", "max_output_tokens": 800,
-           "model_options": {"small": {"context_window": 32000, "max_output_tokens": 300,
+           "reasoning_effort": "low", "max_output_tokens": 800, "image_max_bytes": 3_000_000,
+           "model_options": {"small": {"context_window": 32000, "max_output_tokens": 300, "image_max_bytes": 500_000,
                                        "request_extra": {"temperature": 0.2}},
                              "large": {"context_window": 200000, "reasoning_effort": "high"}}}
     add(client, config=cfg, default=True)
     sid = wb.create(client)
     c = client.hub.controller(sid)
     assert c.agent.cfg["context_window"] == 32000 and c.agent.cfg["max_output_tokens"] == 300
+    assert c.state()["image_max_bytes"] == 500_000
     c.configure("model", "large")
+    assert c.state()["image_max_bytes"] == 3_000_000
     assert c.agent.cfg["context_window"] == 200000 and c.agent.cfg["max_output_tokens"] == 800
     assert c.agent.cfg["request_extra"] is None and c.agent.cfg["reasoning_effort"] == "high"
     c.configure("model", "small")

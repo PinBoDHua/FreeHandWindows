@@ -299,3 +299,23 @@ def test_an_unreadable_checkpoint_is_explained_not_dumped(client, monkeypatch):
     status, data = client.request(f"/api/sessions/{sid}/changes")
     assert status == 409 and "ControlError" not in data["error"] and "Git panel" in data["error"]
     assert "bad object" in data["detail"]
+
+
+@pytest.mark.parametrize("invalid", ["branch", "remote"])
+def test_push_rejects_leading_dash_names(client, invalid):
+    cwd = client.hub.cwd
+    repo(cwd)
+    remote = "origin" if invalid == "branch" else "--remote"
+    git(cwd, "config", f"remote.{remote}.url", ".")
+    if invalid == "branch":
+        git(cwd, "update-ref", "refs/heads/--branch", "HEAD")
+        git(cwd, "symbolic-ref", "HEAD", "refs/heads/--branch")
+        assert gitflow.pull_request(cwd, "--branch") is None
+
+    with pytest.raises(workbench.WorkbenchError, match=f"Invalid {invalid} name"):
+        gitflow.push(cwd)
+
+    sid = create(client)
+    status, data = post(client, "git", sid, action="push", upstream=remote, confirm=True)
+    expected = "Invalid branch name" if invalid == "branch" else "Choose a configured remote"
+    assert status == 400 and expected in data["error"]

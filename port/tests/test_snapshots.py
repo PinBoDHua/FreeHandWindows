@@ -498,6 +498,28 @@ def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_the
     assert snaps.entries() == [] and snaps.overwritten is None
 
 
+def test_rewind_keeps_edits_to_other_files_when_the_turn_touched_a_name_git_reads_as_a_glob(tmp_path):
+    # Windows forbids '*' but Git also treats brackets in a directory name as a glob.
+    work, sess = tmp_path / "work", tmp_path / "home" / "sessions" / "s1"
+    work.mkdir()
+    (work / "sub").mkdir()
+    touched = work / ("su[b]/b.txt" if os.name == "nt" else "*.txt")
+    touched.parent.mkdir(exist_ok=True)
+    touched.write_text("before\n")
+    (work / "sub" / "b.txt").write_text("b0\n")
+    sess.mkdir(parents=True)
+    snaps = Snapshots(sess, work)
+    c1 = snaps.checkpoint("turn 1")
+    touched.write_text("agent\n")
+    snaps.finish(c1, snaps.diff(c1, max_chars=0)["to"])
+    (work / "sub" / "b.txt").write_text("b-human\n")
+
+    snaps.restore_to(c1, require_end=True)
+
+    assert touched.read_text() == "before\n"
+    assert (work / "sub" / "b.txt").read_text() == "b-human\n"
+
+
 def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back(tmp_path):
     work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n", "b.txt": "b0\n", "notes.txt": "n0\n"})
     c1 = turn("turn 1", {"a.txt": "a1-agent\n"})

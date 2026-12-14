@@ -24,6 +24,12 @@
   #composer .bar .chip.branch { max-width: 33%; padding-inline: 3px; gap: 3px; }
   #composer .bar #model { padding-inline: 3px; gap: 3px; }
   #composer .bar:has(.branch:not([hidden])) #model .effort { display: none; }
+  /* Beside a branch, the model and its source can share the height of the send button. */
+  #composer .bar:has(.branch:not([hidden])) #model:has(.source) {
+    display: inline-grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: 0; padding-block: 0; line-height: 1.2;
+  }
+  #composer .bar:has(.branch:not([hidden])) #model .source::before { content: none; }
+  #composer .bar:has(.branch:not([hidden])) #model > .i { grid-column: 2; grid-row: 1 / 3; }
 }
 
 /* The side panel's tabs, in its header where a title would be: one segmented control, as the window's own */

@@ -12,7 +12,7 @@ from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
 from fakes import FakeResponses, call, say
-from freehand import export, inputs, session, style, tui, ui
+from freehand import attachments, export, inputs, session, style, tui, ui
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 STYLE = style.pt_style(style.PALETTES["dark"])
@@ -52,7 +52,7 @@ def test_composing_uses_the_validated_image_bytes_without_reopening_or_encoding(
     path = tmp_path / "shot.png"
     path.write_bytes(PNG)
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput())
-    original = inputs.open_regular_file
+    original = attachments.open_regular_file
     opened = []
 
     @contextmanager
@@ -62,8 +62,8 @@ def test_composing_uses_the_validated_image_bytes_without_reopening_or_encoding(
             yield stream
         file.write_bytes(b"replaced")
 
-    monkeypatch.setattr(inputs, "open_regular_file", replace_after_read)
-    monkeypatch.setattr(inputs, "image_part", None)
+    monkeypatch.setattr(attachments, "open_regular_file", replace_after_read)
+    monkeypatch.setattr(ui, "image_part", None)
     _, images, _, problems = app.compose("shot.png and shot.png")
     assert images == [("shot.png", PNG)] and not problems and opened == [path.resolve()]
 
@@ -79,17 +79,16 @@ def test_dropped_and_typed_images_report_read_errors_and_preserve_input(tmp_path
     def unavailable(file):
         raise PermissionError
 
-    monkeypatch.setattr(inputs, "open_regular_file", unavailable)
+    monkeypatch.setattr(attachments, "open_regular_file", unavailable)
     assert app.on_paste(raw) == raw and "could not be read" in notices[-1]
     text, images, _, problems = app.compose(raw)
     assert text == raw and not images and "could not be read" in problems[0]
 
     @contextmanager
     def oversized(file):
-        yield None, len(PNG)  # Any attempted read fails the test.
+        yield None, attachments.INPUT_MAX + 1  # Any attempted read fails the test.
 
-    app.agent.cfg["image_max_bytes"] = len(PNG) - 1
-    monkeypatch.setattr(inputs, "open_regular_file", oversized)
+    monkeypatch.setattr(attachments, "open_regular_file", oversized)
     assert app.on_paste(raw) == raw and "too large" in notices[-1]
     assert not app.images and not app.image_paths
 

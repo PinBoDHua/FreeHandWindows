@@ -14,7 +14,7 @@ import pytest
 from prompt_toolkit.document import Document
 
 from fakes import FakeResponses, say
-from freehand import inputs, session
+from freehand import attachments, inputs, session
 from repl_driver import Driver, wait_until
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -70,7 +70,7 @@ def test_images_named_in_a_message_are_found_however_they_are_written(tmp_path):
             "also fake.png and missing.png.")
     images, problems = inputs.find_images(text, tmp_path)
     assert [p.name for p, _ in images] == ["Screen Shot.png", "a.jpg"]
-    assert images[0][1]["image_url"].startswith("data:image/png;base64,")
+    assert images[0][1] == PNG
     assert len(problems) == 1 and "fake.png was not attached (not a valid image)" in problems[0]
 
 
@@ -133,7 +133,7 @@ def test_windows_image_paths_are_converted_without_losing_separators(tmp_path, w
     spelling = quote + raw + quote
     images, problems = inputs.find_images(f"what is in {spelling}?", tmp_path)
     assert [p for p, _ in images] == [path] and problems == []
-    assert images[0][1]["image_url"].startswith("data:image/png;base64,")
+    assert images[0][1] == PNG
     assert inputs.image_path("  " + spelling + " \n", tmp_path) == path
     assert calls == [raw, raw]
 
@@ -241,17 +241,16 @@ def test_posix_image_paths_still_resolve_in_both_entry_points(tmp_path, monkeypa
 
 def test_a_too_large_image_is_not_read_before_it_is_rejected(tmp_path, monkeypatch):
     path = tmp_path / "huge.png"
-    path.write_bytes(b"x" * 100)
-    read = Path.read_bytes
+    path.touch()
 
-    def guard(self, *args, **kwargs):
-        if self.name == "huge.png":
-            raise AssertionError("read a file that should have been rejected by its size first")
-        return read(self, *args, **kwargs)
+    @contextmanager
+    def oversized(file):
+        assert file == path.resolve()
+        yield None, attachments.INPUT_MAX + 1  # Reading from this stream would fail.
 
-    monkeypatch.setattr(Path, "read_bytes", guard)
-    images, problems = inputs.find_images(f"look at {path}.", tmp_path, max_bytes=10)
-    assert images == [] and problems == [f"{path} was not attached (too large)"]
+    monkeypatch.setattr(attachments, "open_regular_file", oversized)
+    images, problems = inputs.find_images(f"look at {path}.", tmp_path)
+    assert images == [] and problems == [f"{path} was not attached (too large · limit 20 MB)"]
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
@@ -269,14 +268,14 @@ def test_image_files_reject_a_size_change_during_a_bounded_read(tmp_path, monkey
         assert path == file.resolve()
         yield Stream(), len(PNG)
 
-    monkeypatch.setattr(inputs, "open_regular_file", changed)
-    images, problems = inputs.image_files("shot.png", tmp_path, len(PNG))
+    monkeypatch.setattr(attachments, "open_regular_file", changed)
+    images, problems = inputs.find_images("shot.png", tmp_path, len(PNG))
     assert not images and problems == [f"{file} was not attached (file changed while reading)"]
 
 
 def test_pasted_text_without_image_extensions_skips_path_parsing(tmp_path, monkeypatch):
     monkeypatch.setattr(inputs, "IMAGE_RE", None)
-    assert inputs.image_files("x" * 100_000, tmp_path, 100) == ([], [])
+    assert inputs.find_images("x" * 100_000, tmp_path, 100) == ([], [])
 
 
 @pytest.mark.parametrize("data, limit, reason", [(b"not an image", 100, "not a valid image"), (PNG, 1, "too large")])

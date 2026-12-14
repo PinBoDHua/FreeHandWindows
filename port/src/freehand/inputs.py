@@ -18,10 +18,10 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
+from freehand import attachments
 from freehand.file_index import PathMatches, git_files
-from freehand.file_response import open_regular_file
 from freehand.runtime import host
-from freehand.runtime.agent import image_mime, image_part, truncate_middle
+from freehand.runtime.agent import truncate_middle
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build",
              ".tox", ".next", "target"}
@@ -192,24 +192,9 @@ class InputCompleter(Completer):
                 yield Completion("@" + path, start_position=-len(word), display=path)
 
 
-def read_image_file(path: Path, max_bytes: int) -> bytes:
-    """Validate the open file and return the same bounded bytes that will be attached."""
-    try:
-        with open_regular_file(path.resolve(strict=True)) as (stream, size):
-            if size > max_bytes:
-                raise ValueError("too large")
-            data = stream.read(size + 1)
-    except (OSError, RuntimeError):
-        raise ValueError("could not be read") from None
-    if len(data) != size:
-        raise ValueError("file changed while reading")
-    if not image_mime(data):
-        raise ValueError("not a valid image")
-    return data
-
-
-def image_files(text: str, cwd: Path, max_bytes: int) -> tuple[list[tuple[Path, bytes]], list[str]]:
-    """Find named images without encoding a copy of every attachment while composing the message."""
+def find_images(text: str, cwd: Path, max_bytes: int = attachments.OUTPUT_MAX, *,
+                remaining: int = attachments.IMAGES_MAX) -> tuple[list[tuple[Path, bytes]], list[str]]:
+    """Return the prepared bytes, so sending never reopens the unoptimized file."""
     # Avoid trying a whole path pattern at every character of a long paste without image filenames.
     if not IMAGE_SUFFIX.search(text):
         return [], []
@@ -222,26 +207,22 @@ def image_files(text: str, cwd: Path, max_bytes: int) -> tuple[list[tuple[Path, 
         if path is None or path in seen:
             continue
         seen.add(path)
+        if len(images) >= remaining:
+            problems.append(f"Only {attachments.IMAGES_MAX} images can be attached per message.")
+            break
         try:
-            images.append((path, read_image_file(path, max_bytes)))
+            images.append((path, attachments.prepare(attachments.read(path), max_bytes)))
         except ValueError as exc:
             problems.append(f"{path} was not attached ({exc})")
     return images, problems
 
 
-def find_images(text: str, cwd: Path,
-                max_bytes: int = 4_000_000) -> tuple[list[tuple[Path, dict[str, Any]]], list[str]]:
-    """Return named images as input_image parts, plus notes for files that could not be attached."""
-    images, problems = image_files(text, cwd, max_bytes)
-    return [(path, part) for path, data in images if (part := image_part(data))], problems
-
-
-def clipboard_image(max_bytes: int = 4_000_000) -> bytes | None:
+def clipboard_image() -> bytes | None:
     """The image on the clipboard as PNG bytes, or None. macOS reads it with osascript (PNG, or TIFF converted with
     sips); Linux with wl-paste on Wayland or xclip on X11."""
     try:
         if sys.platform == "win32":
-            return _windows_clipboard_image(max_bytes)
+            return _windows_clipboard_image()
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as tmp:
                 for cls, name in (("PNGf", "clip.png"), ("TIFF", "clip.tiff")):
@@ -255,7 +236,7 @@ def clipboard_image(max_bytes: int = 4_000_000) -> bytes | None:
                             subprocess.run(["sips", "-s", "format", "png", path, "--out", png], capture_output=True,
                                            timeout=10)
                             path = png
-                        return read_image_file(Path(path), max_bytes)
+                        return attachments.read(Path(path))
             return None
         if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
             types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5).stdout
@@ -273,7 +254,7 @@ def clipboard_image(max_bytes: int = 4_000_000) -> bytes | None:
     return None
 
 
-def _windows_clipboard_image(max_bytes: int) -> bytes | None:
+def _windows_clipboard_image() -> bytes | None:
     """The clipboard's bitmap, saved as PNG by Windows PowerShell (the clipboard is a Win32 STA API, which the
     PowerShell host already is)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -292,7 +273,7 @@ def _windows_clipboard_image(max_bytes: int) -> bytes | None:
             except (OSError, subprocess.SubprocessError):
                 continue
             if path.is_file():
-                return read_image_file(path, max_bytes)
+                return attachments.read(path)
     return None
 
 

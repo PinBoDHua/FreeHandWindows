@@ -45,8 +45,9 @@ def test_long_branch_still_leaves_room_for_the_model_and_send_button(client, chr
     page.eval("setInput('保留草稿'); grow()")
     assert page.eval("""(() => {
       const branch = document.querySelector('.chip.branch span'), model = $('model').querySelector('.name');
-      const icon = model.querySelector('.model-logo');
+      const icon = model.querySelector('.model-logo'), source = $('model').querySelector('.source');
       return branch.clientWidth >= 32 && model.clientWidth - (icon?.offsetWidth || 0) >= 40
+        && source.clientWidth >= 40 && source.getBoundingClientRect().top >= model.getBoundingClientRect().bottom
         && $('send').getBoundingClientRect().right <= innerWidth && document.documentElement.scrollWidth <= innerWidth;
     })()""")
     open_picker(page)

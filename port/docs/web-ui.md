@@ -15,6 +15,13 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Click the keyboard button below the composer or press **Cmd/Ctrl-/** to search **Keys and commands** by key,
   command name or description. The guide shows your current bindings and lists commands sent to the model in a
   separate section. Searching leaves the draft untouched. **Customize shortcuts** opens the shortcut settings.
+- Attach up to eight PNG, JPEG, GIF or WebP images per message, up to 20 MB each. The browser, desktop and
+  terminal keep images within the 4 MB sending budget byte-for-byte. Larger images are optimized locally without
+  changing the file on disk. Hover over the thumbnail to see the before and after sizes.
+  Resizing accepts up to 40 megapixels, preserves aspect ratio and limits the longest edge to 4096 pixels.
+  JPEG stays JPEG. Other resized images become PNG (only the first frame of an animation is sent).
+  For a service with a smaller limit, set `image_max_bytes` in the connection configuration or in its
+  `model_options` entry for a particular model (1024 to 4000000 bytes).
 - The new-conversation page uses the README's outlined handwritten tagline beneath a large Freehand logo.
 - The first connection opens a compact service form. Where available, model discovery checks the connection
   before saving. A failed check stays beside the form for retry. After a successful connection the composer regains
@@ -35,11 +42,13 @@ add model tools, change messages, or introduce automatic agent workflows.
 - PDF previews and media in HTML previews support byte-range requests, so the browser can fetch the part it needs.
 - Images in replies support local `file:///` URLs and angle-bracketed paths with spaces, such as
   `![Chart](<figures/Sales chart.png>)`. Reply images and saved attachments are served in chunks up to a 20 MB limit.
+- In the image viewer, use **Ctrl/Cmd-C** to copy the full image or **Ctrl/Cmd-S** to save it. The desktop
+  right-click menu also offers file actions for images from the workspace.
 - Text/code use escaped source; Markdown can switch between
   **Source** and **Rendered**; PNG, JPEG, GIF and WebP use the existing image endpoint. HTML and SVG never run.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads
   a file after it changes; closing a tab does not delete the file. At most twelve previews are kept in page memory.
-- Text previews accept UTF-8 or UTF-16 with a byte order mark up to 2 MB. Supported images are limited to 4 MB.
+- Text previews accept UTF-8 or UTF-16 with a byte order mark up to 2 MB. Image file previews are limited to 4 MB.
   Unsupported documents, binary data, unreadable files and oversized files show an explanation.
   Use the existing native-open/download actions instead.
   The API retains the session working-directory, session-directory and temporary-directory boundaries.
@@ -158,6 +167,8 @@ regress:
   pointer, and always on a favorite) adds or removes it; Cmd/Ctrl-D does the same for the highlighted model. Recent
   choices and favorites are local browser preferences, kept per connection, not model configuration or additional
   API calls. Search, custom model names and reasoning effort remain available.
+- The picker and composer show the connection name beside the model and include the source prefix when it
+  distinguishes models on that connection. You can search by model, connection or source.
 - On the new-session page with two or more saved connections, the picker also lists the other connections' models
   in a group under each connection's name; the default connection's list is then headed with its name and
   **Default**, and every group puts its own favorites, then its recent models, first. Picking a model there makes
