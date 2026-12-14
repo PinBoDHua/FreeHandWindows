@@ -333,61 +333,81 @@ class _ShellOutput:
         return truncate_middle(self.text.getvalue(), self.limit, None, omitted=self.omitted)
 
 
+def _output_streams() -> tuple[Any, Any]:
+    """A write handle for a child and a separate read handle for its output, deleted when both close."""
+    fd, name = tempfile.mkstemp(prefix="freehand-shell-")
+    if os.name == "nt":
+        os.close(fd)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_TEMPORARY", 0) | getattr(os, "O_BINARY", 0)
+        write = os.fdopen(os.open(name, flags), "wb")
+        read = os.fdopen(os.open(name, flags), "rb")
+        return write, read
+    read = open(name, "rb")
+    os.unlink(name)
+    return os.fdopen(fd, "wb"), read
+
+
 def run_shell(command: str, cwd: Path, max_chars: int = 40000,
               started: Any = None, output: list[bytes] | None = None,
               cancel: threading.Event | None = None) -> tuple[int, str]:
     """Run the person's own `!command` in their shell environment. Returns (exit code, output, middle-truncated).
     *started* is given the process, so that it can be stopped (the page's Esc); it runs in a group of its own, so
     stopping it stops what it started too. *output* gets the output as it comes, for the screen to show it live.
-    *cancel* is set by a stop from another thread: the wait ends at once even when a descendant keeps the output pipe
-    open (Git Bash's `sleep` survives `taskkill /T` often enough to matter)."""
+    *cancel* is set by a stop from another thread: the wait ends at once even when a descendant keeps the output open
+    (Git Bash's `sleep` survives `taskkill /T` often enough to matter). Output goes to a file, not a pipe, so a
+    background child that inherits the shell's stdout cannot keep `!command` waiting for EOF."""
     capture = _ShellOutput(max_chars, host.shell_output_encoding(), output, windows=os.name == "nt")
-    proc = subprocess.Popen(host.shell_command(command), cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            stdin=subprocess.DEVNULL, **host.group_kwargs())
+    write, read = _output_streams()
+    try:
+        proc = subprocess.Popen(host.shell_command(command), cwd=cwd, stdout=write, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, **host.group_kwargs())
+    except BaseException:
+        write.close()
+        read.close()
+        raise
+    write.close()
     if started:
         started(proc)
-    done = threading.Event()
-    lock = threading.Lock()
+    read_pos = 0
 
-    def drain() -> None:
-        assert proc.stdout is not None
-        try:
-            with proc.stdout:
-                while not done.is_set():
-                    chunk = proc.stdout.read1(65536)
-                    if not chunk:
-                        break
-                    with lock:
-                        if done.is_set():
-                            break
-                        capture.write(chunk)
-        except (OSError, ValueError):
-            pass
-        finally:
-            done.set()
+    def pump(final: bool = False) -> None:
+        nonlocal read_pos
+        rounds = 0
+        while final or rounds < 16:
+            rounds += 1
+            read.seek(read_pos)
+            chunk = read.read(65536)
+            if not chunk:
+                return
+            read_pos += len(chunk)
+            capture.write(chunk)
 
-    threading.Thread(target=drain, name="freehand-shell-reader", daemon=True).start()
     try:
-        while not done.wait(0.1):
-            if cancel is not None and cancel.is_set():
+        while True:
+            pump()
+            if proc.poll() is not None:
+                proc.wait()
+                pump(final=True)
                 break
-        if cancel is not None and cancel.is_set():
-            done.set()
-            stop_shell(proc)
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=5)
-        else:
-            proc.wait()                           # the command ended; a background child it left waits as before
+            if cancel is not None and cancel.is_set():
+                stop_shell(proc)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+                pump(final=True)
+                break
+            time.sleep(0.05)
     except BaseException:                         # Ctrl-C in the terminal: the command goes with it
-        done.set()
         stop_shell(proc)
         raise
-    with lock:
-        return proc.returncode, capture.finish()
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            read.close()
+    rc = proc.returncode if proc.returncode is not None else (proc.wait() or 0)
+    return rc, capture.finish()
 
 
 def shown_so_far(chunks: list[bytes], limit: int = LIVE_TAIL_BYTES) -> str:

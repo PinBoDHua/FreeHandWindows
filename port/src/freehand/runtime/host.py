@@ -8,6 +8,7 @@ one tool runs (POSIX `bash -lc` everywhere except native Windows) and process-gr
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import re
@@ -613,6 +614,27 @@ def _lock_shared_windows(fd: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _unlock_shared_windows(fd: int) -> None:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    unlock = ctypes.WinDLL("kernel32", use_last_error=True).UnlockFileEx
+    unlock.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
+    unlock.restype = wintypes.BOOL
+    overlapped = (ctypes.c_void_p * 5)()
+    if not unlock(msvcrt.get_osfhandle(fd), 0, 1, 0, overlapped):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _windows_lock_busy(exc: OSError) -> bool:
+    """Whether a Windows lock failed because another holder has the range, not because it cannot be locked."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in (32, 33)            # ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    return exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+
+
 class FileLock:
     """An advisory lock on a file that works the same on POSIX and Windows."""
 
@@ -637,7 +659,9 @@ class FileLock:
                         else:
                             msvcrt.locking(self._fd, msvcrt.LK_NBLCK, 1)
                         break
-                    except OSError:
+                    except OSError as exc:
+                        if not _windows_lock_busy(exc):
+                            raise
                         if not self.blocking:
                             raise BlockingIOError("the file is locked") from None
                         time.sleep(0.05)
@@ -663,9 +687,12 @@ class FileLock:
             with contextlib.suppress(OSError):
                 if self._locked:
                     if IS_WINDOWS:
-                        import msvcrt
-                        os.lseek(self._fd, 0, os.SEEK_SET)
-                        msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                        if self.shared:
+                            _unlock_shared_windows(self._fd)
+                        else:
+                            import msvcrt
+                            os.lseek(self._fd, 0, os.SEEK_SET)
+                            msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
                     else:
                         import fcntl
                         fcntl.flock(self._fd, fcntl.LOCK_UN)

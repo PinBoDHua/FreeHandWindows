@@ -176,41 +176,63 @@ def _call_with_cancel(agent: Any, call: Any) -> Any:
 class _CancelableIterator:
     """Keep SDK streams interruptible on Windows while their reader waits for the next reply event."""
 
+    QUEUE_MAX = 64
+
     def __init__(self, agent: Any, iterable: Any, watch: _StallWatch) -> None:
         self.agent, self.iterable, self.watch = agent, iterable, watch
-        self.queue: queue.Queue[Any] = queue.Queue()
+        self.aborted = threading.Event()
+        self.queue: queue.Queue[Any] = queue.Queue(maxsize=self.QUEUE_MAX)
         if os.name == "nt":
             threading.Thread(target=self._read, name="freehand-stream-reader", daemon=True).start()
+
+    def _put(self, item: Any) -> bool:
+        while not self.aborted.is_set() and not self.watch.fired:
+            try:
+                self.queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _read(self) -> None:
         try:
             for item in self.iterable:
-                if self.watch.fired:
+                if self.aborted.is_set() or self.watch.fired:
                     return
-                self.queue.put(item)
+                if not self._put(item):
+                    return
         except BaseException as exc:          # noqa: BLE001
-            self.queue.put(exc)
+            if not self.aborted.is_set() and not self.watch.fired:
+                self._put(exc)
         finally:
-            self.queue.put(None)
+            if not self.aborted.is_set() and not self.watch.fired:
+                self._put(None)
 
     def __iter__(self) -> Any:
         if os.name != "nt":
             yield from self.iterable
             return
-        while True:
-            cancel = getattr(self.agent, "_cancel", None)
-            if cancel is not None and cancel.is_set():
-                raise OSError("cancelled")
-            self.watch.ended()
-            try:
-                item = self.queue.get(timeout=.1)
-            except queue.Empty:
-                continue
-            if item is None:
-                return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
+        try:
+            while True:
+                cancel = getattr(self.agent, "_cancel", None)
+                if cancel is not None and cancel.is_set():
+                    self.aborted.set()
+                    raise OSError("cancelled")
+                if self.watch.fired:
+                    self.aborted.set()
+                    raise self.watch.error()
+                self.watch.ended()
+                try:
+                    item = self.queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        finally:
+            self.aborted.set()
 
 
 class _CancelableLines:
@@ -681,36 +703,6 @@ def _abort_socket(sock: Any) -> None:
             pass
 
 
-def _windows_thread_id() -> int:
-    if os.name != "nt":
-        return 0
-    try:
-        import ctypes
-        return int(ctypes.windll.kernel32.GetCurrentThreadId())
-    except Exception:                       # noqa: BLE001
-        return 0
-
-
-def _cancel_windows_io(thread_id: int) -> None:
-    """Cancel a blocking recv/handshake on another thread: on Windows shutdown()/close() need not wake one."""
-    if os.name != "nt" or not thread_id:
-        return
-    try:
-        import ctypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenThread.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.OpenThread.restype = ctypes.c_void_p
-        kernel32.CancelSynchronousIo.argtypes = [ctypes.c_void_p]
-        kernel32.CancelSynchronousIo.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        handle = kernel32.OpenThread(0x0001, False, thread_id)      # THREAD_TERMINATE
-        if handle:
-            kernel32.CancelSynchronousIo(ctypes.c_void_p(handle))
-            kernel32.CloseHandle(ctypes.c_void_p(handle))
-    except Exception:                       # noqa: BLE001
-        pass
-
-
 class _SocketTracker:
     """Tracks live sockets of one in-flight call so cancel() cuts it even before response headers arrive."""
 
@@ -718,7 +710,6 @@ class _SocketTracker:
         self.agent = agent
         self._lock = threading.Lock()
         self._socks: list[Any] = []
-        self._threads: set[int] = set()
         self._aborted = False
 
     def track(self, sock: Any) -> Any:
@@ -729,20 +720,17 @@ class _SocketTracker:
                 _abort_socket(sock)
                 raise OSError("cancelled")
             self._socks.append(sock)
-            thread_id = _windows_thread_id()
-            if thread_id:
-                self._threads.add(thread_id)
         return sock
 
     def abort(self, *, cancel_io: bool = True) -> None:
+        """Cut every tracked socket. Waiters also use cancellation-aware threads and socket timeouts; I/O is never
+        cancelled by numeric thread ID, because Windows reuses thread IDs and a late cancel could hit an unrelated
+        thread's I/O. *cancel_io* is kept for existing callers and no longer changes the action."""
         with self._lock:
             self._aborted = True
-            live, threads = list(self._socks), list(self._threads)
+            live = list(self._socks)
         for sock in live:
             _abort_socket(sock)
-        if cancel_io:
-            for thread_id in threads:
-                _cancel_windows_io(thread_id)
 
     def __enter__(self) -> _SocketTracker:
         setter = getattr(self.agent, "_set_abort", None)
@@ -803,8 +791,7 @@ class _StallWatch:
                     break
             if self._done.wait(left):
                 return
-        # The Windows connection setup thread may have exited and its thread ID may have been reused.
-        self._tracker.abort(cancel_io=False)
+        self._tracker.abort()
 
     def start(self) -> _StallWatch:
         self.data()
@@ -898,9 +885,9 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
 def _open_request(agent: Any, opener: Any, req: urllib.request.Request, timeout: float) -> Any:
     """Open a request, but stay interruptible while the connection and the response headers are pending.
 
-    On Windows a thread blocked in recv() is not woken by shutdown() (or CancelSynchronousIo does not reach
-    Python's blocking socket call), so the wait happens on a helper thread and this one only waits for it in
-    short slices, checking the agent's cancel flag. A cancelled helper is left to its socket timeout.
+    On Windows a thread blocked in recv() is not woken by shutdown(), so the wait happens on a helper thread
+    and this one only waits for it in short slices, checking the agent's cancel flag. A cancelled helper is left to
+    its socket timeout.
     """
     if os.name != "nt":
         return opener.open(req, timeout=timeout)
@@ -958,7 +945,7 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                                     return read_stream(watch.lines(lines))
                                 finally:
                                     lines.aborted.set()
-                                    tracker.abort(cancel_io=False)
+                                    tracker.abort()
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)

@@ -746,8 +746,10 @@
               const html = !diff.kind && diff.patch.length <= 80_000 && diff.patch.split("\n", 2001).length <= 2000
                 ? diffHtml(diff.patch) : "";
               patch.classList.toggle("diff", Boolean(html));
-              if (html) patch.innerHTML = html;
-              else patch.textContent = diff.patch || emptyPatch[diff.kind]
+              if (html) {
+                patch.innerHTML = html;
+                applySplitWidths(patch);
+              } else patch.textContent = diff.patch || emptyPatch[diff.kind]
                 || tr("No textual difference.", "没有文本差异。");
               if (diff.cut) patch.append(text(tr("Diff truncated", "差异已截断")));
               const location = data.root + "/" + file.path;

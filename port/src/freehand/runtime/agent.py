@@ -1665,8 +1665,9 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
-        env = _host.shell_env(_shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy")))
+        env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        env = _host.shell_env(env)
         t1 = now()
         encoding = "utf-8" if _host.sandbox_image() else _host.shell_output_encoding()
         with contextlib.ExitStack() as stack:
@@ -2037,8 +2038,10 @@ class Agent:
                 m["tool_calls"] += 1
                 self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))  # replay needs all args
                 # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                output = str(self.out_path(k)) if name == "bash" and result is None else None
+                encoding = (("utf-8" if _host.sandbox_image() else _host.shell_output_encoding())
+                            if output else None)
+                self.observe("tool_start", name=name, args=args, output=output, encoding=encoding)
                 if result is None:
                     try:
                         if name == "bash":

@@ -139,7 +139,9 @@ def linked_file(c: Controller, raw: str) -> Path:
     valid = False
     try:
         workdir = Path(c.agent.cfg.get("workdir") or c.cwd).expanduser().resolve()
-        roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+        roots = {workdir, c.dir.resolve(), Path(tempfile.gettempdir()).resolve()}
+        if os.name != "nt":
+            roots.add(Path("/tmp").resolve())
         for name in dict.fromkeys(candidates):
             if os.name == "nt":
                 if re.match(r"^/[a-zA-Z]:[/\\]", name):

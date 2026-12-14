@@ -1019,7 +1019,14 @@ function diffHtml(patch, split = false) {
     const width = f.rows.reduce((longest, line) => Math.max(longest, [...line.slice(1)]
       .reduce((n, ch) => n + (ch.charCodeAt(0) > 255 ? 2 : 1), 0)), 12) + 10;
     return `<details class="d-file" data-path="${esc(f.path)}" open><summary>${fileIcon(f.path)}${esc(f.path)}`
-      + `</summary><div class="d-body${split ? " split" : ""}" style="--split-width:${width}ch">`
+      + `</summary><div class="d-body${split ? " split" : ""}" data-split-width="${width}">`
       + `${rows.join("")}</div></details>`;
   }).join("");
+}
+
+function applySplitWidths(root) {
+  if (!root || !root.querySelectorAll) return;
+  for (const body of root.querySelectorAll(".d-body[data-split-width]")) {
+    body.style.setProperty("--split-width", `${body.dataset.splitWidth}ch`);
+  }
 }

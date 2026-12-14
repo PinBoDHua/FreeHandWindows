@@ -448,7 +448,7 @@ class Controller:
         elif kind == "tool_start":
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
             if data["name"] == "bash":
-                self.follow_output()
+                self.follow_output(data.get("encoding"))
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
@@ -477,9 +477,10 @@ class Controller:
             self._said = ""
             self.emit({"type": kind, **data})
 
-    def follow_output(self) -> None:
+    def follow_output(self, encoding: str | None = None) -> None:
         """While a command runs, pass on what it prints. The runtime writes a command's output to a file of its own
         as it comes; that file is read here, so the runtime does not have to know anybody is watching."""
+        encoding = encoding or host.shell_output_encoding()
         out_dir = self.agent.out_dir
         try:
             before = set(os.listdir(out_dir))
@@ -489,7 +490,7 @@ class Controller:
 
         def read() -> None:
             path, sent, skipped = None, 0, False
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            decoder = codecs.getincrementaldecoder(encoding)("replace")
             while sent < OUTPUT_MAX:
                 done = stop.wait(TAIL_EVERY_S)
                 if path is None:

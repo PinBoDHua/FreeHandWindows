@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -914,3 +916,306 @@ def test_doctor_does_not_repair_a_different_owners_acl(tmp_path, monkeypatch, ca
     assert cli.main(["doctor", "--fix-permissions"]) == 1
     output = capsys.readouterr().out
     assert "Owned by another account" in output and "Sign in as the owner" in output
+
+
+# ---- Audit fixes: hooks, shells, process lifetime, and live output ------------------------------------------------ #
+def test_a_posix_hook_script_blocks_a_command_on_windows(tmp_path, isolated_home, monkeypatch):
+    from freehand import hooks, session
+
+    script = tmp_path / "check.sh"
+    script.write_text("""#!/bin/sh
+echo POSIX_HOOK_OK >&2
+exit 1
+""", encoding="utf-8", newline=chr(10))
+    session.save_setting("hooks", {"pre_bash": [{"command": str(script), "timeout_s": 10}]})
+    assert hooks.run_event("pre_bash", {"command": "echo forbidden"}, blocking=True) == "POSIX_HOOK_OK"
+
+    home = tmp_path / "hook-home"
+    hookdir = home / ".freehand" / "hooks"
+    hookdir.mkdir(parents=True)
+    (hookdir / "tilde.sh").write_text("""#!/bin/sh
+echo TILDE_BLOCK >&2
+exit 2
+""", encoding="utf-8", newline=chr(10))
+    monkeypatch.setenv("HOME", str(home))
+    session.save_setting("hooks", {"pre_bash": [{"command": "~/.freehand/hooks/tilde.sh", "timeout_s": 10}]})
+    assert hooks.run_event("pre_bash", {"command": "echo forbidden"}, blocking=True) == "TILDE_BLOCK"
+
+
+def test_a_posix_hook_is_not_silently_allowed_without_bash(tmp_path, isolated_home, monkeypatch):
+    from freehand import hooks, session
+
+    script = tmp_path / "check.sh"
+    script.write_text("""#!/bin/sh
+exit 1
+""", encoding="utf-8", newline=chr(10))
+    session.save_setting("hooks", {"pre_bash": [{"command": str(script), "timeout_s": 10}]})
+    monkeypatch.setenv("FREEHAND_SHELL", "cmd")
+    monkeypatch.setattr(host, "bash_path", lambda cwd=None: None)
+    reason = hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True)
+    assert reason and "Git Bash" in reason
+
+
+def test_hooks_hide_console_use_a_group_and_kill_the_tree_on_timeout(tmp_path, isolated_home, monkeypatch):
+    from freehand import hooks
+
+    script = tmp_path / "slow.py"
+    script.write_text("""import time
+time.sleep(30)
+""", encoding="utf-8")
+    monkeypatch.setattr(hooks, "configured",
+                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 1.0}])
+    real_popen = subprocess.Popen
+    calls = []
+
+    def start(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(hooks.subprocess, "Popen", start)
+    started = time.monotonic()
+    reason = hooks.run_event("pre_bash", {"command": "echo hi"}, blocking=True)
+    assert reason and "timed out" in reason and time.monotonic() - started < 8
+    hook_calls = [kwargs for _args, kwargs in calls if hasattr(kwargs.get("stdin"), "write")]
+    assert hook_calls
+    flags = hook_calls[0]["creationflags"]
+    assert flags & host.CREATE_NO_WINDOW and flags & host.CREATE_NEW_PROCESS_GROUP
+    assert any("taskkill" in str(args).lower() for args, _kwargs in calls)
+
+
+def test_run_shell_returns_when_a_background_child_holds_output_open(tmp_path, monkeypatch):
+    from freehand import inputs
+
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    started = time.monotonic()
+    code, output = inputs.run_shell("sleep 5 & echo background-started", tmp_path, 1000)
+    assert code == 0 and "background-started" in output
+    assert time.monotonic() - started < 4
+
+
+def test_own_command_is_executable_in_powershell_fallback(monkeypatch):
+    from freehand import session
+
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    command = session.own_command()
+    assert command.startswith("& '") and command.endswith(" -m freehand")
+    done = subprocess.run(host.shell_command(command + " --version"), capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "freehand" in (done.stdout + done.stderr).lower()
+
+
+def test_tool_bash_exposes_freehand_session_as_a_posix_path_in_git_bash(tmp_path, isolated_home, monkeypatch):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    work = tmp_path / "work"
+    work.mkdir()
+    directory = session.create(work, interactive=True, project=False)
+    agent = Agent(directory)
+    agent.log_to_stderr = False
+    agent.start()
+    output = agent.tool_bash({"command": 'printf "SESSION=%s" "$FREEHAND_SESSION"'}, 1)
+    assert f"SESSION={host.to_posix_path(directory)}" in output
+
+
+def test_install_codex_uses_hidden_group_and_kills_tree_on_timeout(monkeypatch):
+    from freehand import limits
+
+    seen, killed = {}, []
+
+    class FakeProc:
+        pid = 4242
+        returncode = None
+
+        def communicate(self, timeout=None):
+            if timeout == limits.INSTALL_TIMEOUT_S:
+                raise subprocess.TimeoutExpired("npm", timeout)
+            return "", ""
+
+    def popen(argv, **kwargs):
+        seen.update(kwargs)
+        return FakeProc()
+
+    monkeypatch.setattr(limits, "find_npm", lambda: "npm.cmd")
+    monkeypatch.setattr(limits, "find_codex", lambda: None)
+    monkeypatch.setattr(limits.subprocess, "Popen", popen)
+    monkeypatch.setattr(limits.host, "kill_tree", lambda proc: killed.append(proc))
+    result = limits.install_codex()
+    assert result["ok"] is False and "did not finish" in result["detail"]
+    flags = seen["creationflags"]
+    assert flags & host.CREATE_NO_WINDOW and flags & host.CREATE_NEW_PROCESS_GROUP
+    assert len(killed) == 1
+
+
+def test_copilot_bridge_starts_hidden_and_stops_its_process_tree(monkeypatch):
+    from freehand.runtime import copilot
+
+    seen = []
+    real = subprocess.Popen
+    script = ('import sys,json; print(json.dumps({"result": {"authenticated": True}}), flush=True); '
+              'sys.stdin.read()')
+
+    def start(args, **kwargs):
+        seen.append(kwargs)
+        return real([sys.executable, "-u", "-c", script], **kwargs)
+
+    monkeypatch.setattr(copilot, "available", lambda: True)
+    monkeypatch.setattr(copilot.subprocess, "Popen", start)
+    bridge = copilot.Bridge()
+    try:
+        assert bridge.request("status", timeout=10)["authenticated"] is True
+    finally:
+        bridge.close()
+    assert seen and seen[0]["creationflags"] & host.CREATE_NO_WINDOW
+    assert seen[0]["creationflags"] & host.CREATE_NEW_PROCESS_GROUP
+
+
+def test_blocking_file_lock_does_not_retry_non_contention_errors(tmp_path, monkeypatch):
+    def denied(fd):
+        error = PermissionError(13, "access denied")
+        error.winerror = 5
+        raise error
+
+    monkeypatch.setattr(host, "_lock_shared_windows", denied)
+    started = time.monotonic()
+    with pytest.raises(PermissionError):
+        host.FileLock(tmp_path / "x.lock", shared=True).acquire()
+    assert time.monotonic() - started < 2
+
+
+def test_cancelable_iterator_uses_a_bounded_queue_and_stops_on_cancel():
+    from freehand.runtime import providers
+
+    class Agent:
+        def __init__(self):
+            self._cancel = threading.Event()
+
+    class Watch:
+        fired = False
+
+        def ended(self):
+            pass
+
+        def error(self):
+            return TimeoutError("stalled")
+
+    agent = Agent()
+    iterator = providers._CancelableIterator(agent, iter(range(10000)), Watch())
+    assert iterator.queue.maxsize > 0
+    stream = iter(iterator)
+    assert next(stream) == 0
+    agent._cancel.set()
+    with pytest.raises(OSError, match="cancelled"):
+        next(stream)
+    assert iterator.aborted.is_set()
+
+
+def test_socket_tracker_aborts_sockets_without_thread_id_cancellation():
+    from freehand.runtime import providers
+
+    class Sock:
+        def __init__(self):
+            self.closed = False
+
+        def shutdown(self, how):
+            self.closed = True
+
+    class Agent:
+        pass
+
+    sock = Sock()
+    tracker = providers._SocketTracker(Agent())
+    tracker.track(sock)
+    tracker.abort(cancel_io=True)
+    assert sock.closed
+
+
+def test_controller_live_output_uses_the_commands_encoding(tmp_path):
+    from types import SimpleNamespace
+
+    from freehand import control
+
+    sample = "中文é".encode("oem", "ignore").decode("oem")
+    assert sample
+    ctl = object.__new__(control.Controller)
+    ctl.agent = SimpleNamespace(out_dir=tmp_path)
+    ctl.tail = None
+    events = []
+    ctl.emit = events.append
+    ctl.follow_output("oem")
+    try:
+        nl = chr(10)
+        (tmp_path / "t001_c1.txt").write_bytes(("$ echo" + nl + sample + nl).encode("oem"))
+        wait_until(lambda: any(e.get("type") == "tool_output" and sample in e["delta"] for e in events),
+                   timeout=5, what="the decoded live command output")
+    finally:
+        ctl.tail.set()
+
+
+def test_tui_live_output_uses_the_commands_encoding(tmp_path):
+    from rich.console import Console
+
+    from freehand import ui
+
+    sample = "中文é".encode("oem", "ignore").decode("oem")
+    assert sample
+    nl = chr(10)
+    path = tmp_path / "out.txt"
+    path.write_bytes(("$ echo " + sample + nl + sample + chr(13) + nl).encode("oem"))
+    renderer = ui.Renderer(Console(file=io.StringIO(), force_terminal=False, width=100), live=True,
+                           draw_spinner=False)
+    renderer("tool_start", {"name": "bash", "args": {"command": f"echo {sample}"}, "output": str(path),
+                            "encoding": "oem"})
+    assert renderer.live_tail(4) == [sample]
+    assert renderer.output_so_far() == sample + nl
+
+
+def test_context_command_uses_notepad_by_default_on_windows(tmp_path, isolated_home, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand import session, ui
+
+    from repl_driver import Driver
+
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.delenv("EDITOR", raising=False)
+    called = []
+    monkeypatch.setattr(ui.subprocess, "call", lambda argv: called.append(argv) or 0)
+    srv = FakeResponses([[say("hi")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        try:
+            drv.send("/context" + chr(13))
+            wait_until(lambda: called, what="the editor call")
+            assert Path(called[0][0]).name.lower() in ("notepad", "notepad.exe")
+            assert Path(called[0][-1]).name == "transcript.json"
+        finally:
+            drv.quit()
+    finally:
+        srv.close()
+
+
+def test_gc_removes_read_only_files_and_reports_failures_honestly(tmp_path, isolated_home, monkeypatch, capsys):
+    from freehand import cli
+
+    old = time.time() - 45 * 86400
+    entry = isolated_home / "trash" / "old-session"
+    entry.mkdir(parents=True)
+    read_only = entry / "pack.bin"
+    read_only.write_bytes(b"x" * 100)
+    os.chmod(read_only, stat.S_IREAD)
+    os.utime(entry, (old, old))
+    os.utime(read_only, (old, old))
+    assert cli.main(["gc"]) == 0
+    assert not entry.exists()
+    assert "removed trash/old-session (100 B)" in capsys.readouterr().out
+
+    second = isolated_home / "trash" / "stuck-session"
+    second.mkdir()
+    (second / "data.bin").write_bytes(b"y" * 40)
+    os.utime(second, (old, old))
+    monkeypatch.setattr(cli.shutil, "rmtree", lambda *a, **k: (_ for _ in ()).throw(PermissionError("busy")))
+    assert cli.main(["gc"]) == 0
+    out = capsys.readouterr().out
+    assert second.exists() and "could not remove trash/stuck-session" in out and "Freed 0 B." in out

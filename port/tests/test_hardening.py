@@ -22,6 +22,7 @@ from freehand import cli, hooks, mcp, server, session, stats
 from freehand.runtime import agent as runtime
 from freehand.runtime import shellenv, wsclient
 from freehand.snapshots import Snapshots
+from repl_driver import wait_until
 
 
 # ---- 1. Environment policy and folder trust ------------------------------------------------------------------------ #
@@ -96,8 +97,16 @@ def test_pre_and_post_bash_hooks_block_and_record(tmp_path):
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert "blocked by hook: blocked by policy" in outs[0]
     assert outs[1].startswith("allowed\n[exit 0")
-    records = [json.loads(line) for line in log_file.read_text().splitlines()]
-    assert any(r["event"] == "post_bash" and r["command"] == "echo allowed" for r in records)
+
+    def records() -> list[dict]:
+        try:
+            return [json.loads(line) for line in log_file.read_text().splitlines() if line.strip()]
+        except (FileNotFoundError, ValueError):
+            return []
+
+    wait_until(lambda: any(r["event"] == "post_bash" for r in records()), what="the post_bash hook")
+    assert any(r["event"] == "post_bash" and r["command"] == "echo allowed" for r in records())
+
 
 
 @pytest.mark.skipif(os.name == "nt", reason="background processes behave differently under cmd.exe")
@@ -134,6 +143,18 @@ def test_an_observational_hook_that_starts_a_background_process_returns_at_once(
                 os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_an_observational_hook_runs_in_the_background(tmp_path, monkeypatch):
+    marker = tmp_path / "hook-ran"
+    script = tmp_path / "slow.py"
+    script.write_text("import time\ntime.sleep(0.6)\nopen(" + repr(str(marker)) + ", 'w').write('ok')\n")
+    monkeypatch.setattr(hooks, "configured",
+                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 10.0}])
+    started = time.monotonic()
+    assert hooks.run_event("post_turn", {"command": "echo hi"}, blocking=False) is None
+    assert time.monotonic() - started < 0.4
+    wait_until(lambda: marker.exists(), timeout=10, what="the observational hook to finish")
 
 
 def test_a_blocking_hook_reason_comes_from_stdout_when_stderr_is_silent(tmp_path, monkeypatch):
@@ -388,6 +409,16 @@ def test_gc_keeps_a_recent_snapshot_of_a_missing_workdir_and_the_trace_of_a_tras
     os.utime(unmounted, (old_ts, old_ts))
     assert cli.main(["gc"]) == 0
     assert not unmounted.exists()
+
+
+
+def test_gc_keeps_the_trace_of_a_trash_entry_with_a_nanosecond_clash_suffix(tmp_path, isolated_home):
+    sid = "20261201-000000-abcdef"
+    trace = isolated_home / "trace" / sid
+    trace.mkdir(parents=True)
+    (isolated_home / "trash" / f"{sid}-{time.time_ns()}").mkdir(parents=True)
+    assert cli.main(["gc"]) == 0
+    assert trace.is_dir()
 
 
 @pytest.mark.parametrize("has_lock_file", [True, False], ids=["ran", "never-ran"])

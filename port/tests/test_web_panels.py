@@ -130,3 +130,19 @@ def test_paste_shortcut_is_ctrl_v_on_windows_and_cmd_v_on_mac():
     assert windows == [True, True, False, False]
     assert mac == [True, False]
 
+
+
+def test_split_diff_sets_its_width_with_cssom_not_a_blocked_style_attribute():
+    nl = chr(10)
+    patch = nl.join(["diff --git a/app.py b/app.py", "--- a/app.py", "+++ b/app.py", "@@ -1,2 +1,2 @@",
+                     "-old value", "+new value", " same"])
+    html = run(f"diffHtml({json.dumps(patch)}, true)", "md.js")
+    assert 'style=' not in html and 'data-split-width="' in html
+    applied = run("""(() => {
+      const props = [];
+      const body = {dataset: {splitWidth: "30"}, style: {setProperty: (name, value) => props.push([name, value])}};
+      const root = {querySelectorAll: (selector) => selector === ".d-body[data-split-width]" ? [body] : []};
+      applySplitWidths(root);
+      return props;
+    })()""", "md.js")
+    assert applied == [["--split-width", "30ch"]]

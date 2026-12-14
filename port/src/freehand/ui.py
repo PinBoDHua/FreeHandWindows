@@ -638,6 +638,7 @@ class Renderer:
         self.heard = False                   # a byte of this model call has come back
         self.server = "the server"           # who is waited for, by its host name
         self.tool_file: str | None = None    # where the running command's output is being written
+        self.tool_encoding: str | None = None  # how the running command's output file is encoded
         self._tail: tuple[Any, list[str]] = (None, [])
         self.logc: Any = None                # the full screen's LogConsole: lets a retry take a cut reply back
         self.call_state: tuple[Any, ...] | None = None
@@ -673,9 +674,10 @@ class Renderer:
             return []
         key = (path, st.st_size, int(time.time() * 5))
         if self._tail[0] != key:
+            encoding = self.tool_encoding or host.shell_output_encoding()
             with open(path, "rb") as f:
                 f.seek(max(st.st_size - 16384, 0))
-                text = f.read().decode("utf-8", "replace")
+                text = f.read().decode(encoding, "replace")
             if st.st_size <= 16384 and self.tool:                  # the file starts with the "$ command" line
                 prefix = f"$ {self.tool[1].get('command', '')}\n"
                 text = text[len(prefix):] if text.startswith(prefix) else text
@@ -687,7 +689,8 @@ class Renderer:
         """All the running command has written, for ctrl+o."""
         path = self.tool_file
         try:
-            text = Path(path).read_text(encoding="utf-8", errors="replace") if path else ""
+            encoding = self.tool_encoding or host.shell_output_encoding()
+            text = Path(path).read_text(encoding=encoding, errors="replace") if path else ""
         except OSError:
             return ""
         return text.split("\n", 1)[1] if text.startswith("$ ") and "\n" in text else text
@@ -890,6 +893,8 @@ class Renderer:
         elif kind == "tool_start":
             self.settle()
             self.tool_file, self._tail = data.get("output"), (None, [])
+            self.tool_encoding = ((data.get("encoding") or host.shell_output_encoding())
+                                  if self.tool_file else None)
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
@@ -1051,7 +1056,7 @@ class Renderer:
     def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
-        self.tool_file, self.heard = None, True
+        self.tool_file, self.tool_encoding, self.heard = None, None, True
         if name == "bash" and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
@@ -2562,10 +2567,9 @@ class Interactive:
         elif cmd == "/status":
             self.status()
         elif cmd == "/context":
-            editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
             path = self.dir / "transcript.json"
             before = path.read_bytes() if path.exists() else b""
-            subprocess.call(host.split_command(editor) + [str(path)])
+            subprocess.call(tui.editor_command(str(path), ""))
             if self.log is not None:              # the editor may have left the alternate screen
                 sys.stdout.write("\x1b[?1049h")
                 sys.stdout.flush()

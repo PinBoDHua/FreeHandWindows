@@ -73,15 +73,32 @@ def install_codex() -> dict[str, Any]:
     npm = find_npm()
     if not npm:
         return {"ok": False, "detail": "npm was not found. Install Node.js first, then try again."}
+    job = host.ProcessJob()
     try:
-        done = subprocess.run([npm, *CODEX_INSTALL.split()[1:]], capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=INSTALL_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen([npm, *CODEX_INSTALL.split()[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                                **host.group_kwargs())
+    except BaseException as exc:
+        job.close()
+        if isinstance(exc, OSError):
+            return {"ok": False, "detail": str(exc)[:300]}
+        raise
+    job.assign(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=INSTALL_TIMEOUT_S)
     except subprocess.TimeoutExpired:
+        host.kill_tree(proc)
+        job.close()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=5)
         return {"ok": False, "detail": "The installation did not finish in time."}
     except OSError as exc:
+        host.kill_tree(proc)
         return {"ok": False, "detail": str(exc)[:300]}
-    tail = "\n".join((done.stderr or done.stdout or "").strip().splitlines()[-6:])[:600]
-    return {"ok": done.returncode == 0 and find_codex() is not None, "detail": tail}
+    finally:
+        job.close()
+    tail = "\n".join((stderr or stdout or "").strip().splitlines()[-6:])[:600]
+    return {"ok": proc.returncode == 0 and find_codex() is not None, "detail": tail}
 
 
 def _rpc(command: list[str], calls: list[tuple[str, dict[str, Any] | None]], timeout: float) -> list[dict[str, Any]]:

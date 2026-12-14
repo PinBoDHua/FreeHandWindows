@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1081,7 +1083,6 @@ if ($owner -in $private -and -not $other -and $dacl -and $dacl -notmatch 'NO_ACC
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Offline environment and security self-check: zero API calls, zero cost."""
     import os as _os
-    import stat
 
     from freehand import session
     ok = True
@@ -1181,6 +1182,36 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _remove_tree(path: Path) -> None:
+    """Remove a directory tree, clearing Windows read-only attributes rather than silently leaving files behind."""
+    def make_writable(failed: str) -> None:
+        mode = os.stat(failed).st_mode
+        os.chmod(failed, mode | stat.S_IWRITE)
+
+    def retry(func: Any, failed: str, exc: Any) -> None:
+        try:
+            make_writable(failed)
+            if func is os.scandir:
+                with os.scandir(failed):
+                    pass
+            else:
+                func(failed)
+        except FileNotFoundError:
+            pass
+
+    if os.name == "nt":
+        for root, dirs, files in os.walk(path):
+            for name in (*dirs, *files):
+                with contextlib.suppress(OSError):
+                    candidate = os.path.join(root, name)
+                    if not os.stat(candidate, follow_symlinks=False).st_mode & stat.S_IWRITE:
+                        make_writable(candidate)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=lambda func, failed, exc: retry(func, failed, exc))
+    else:
+        shutil.rmtree(path, onerror=lambda func, failed, exc: retry(func, failed, exc))
+
+
 def cmd_gc(args: argparse.Namespace) -> int:
     """Reclaim disk space under ~/.freehand (old trash, orphan traces, stale snapshots, rotated logs, old outputs)."""
     from freehand import session
@@ -1192,14 +1223,29 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     def remove(path: Path, label: str) -> None:
         nonlocal freed
-        size = _dir_bytes(path)
-        freed += size
-        actions.append(f"  {'would remove' if dry else 'removed'} {label} ({_fmt_bytes(size)})")
-        if not dry:
+        before = _dir_bytes(path)
+        if dry:
+            freed += before
+            actions.append(f"  would remove {label} ({_fmt_bytes(before)})")
+            return
+        error: OSError | None = None
+        try:
             if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path, ignore_errors=True)
+                _remove_tree(path)
             else:
                 path.unlink(missing_ok=True)
+        except OSError as exc:
+            error = exc
+        left = path.exists() or path.is_symlink()
+        remaining = _dir_bytes(path) if left else 0
+        removed = max(0, before - remaining)
+        freed += removed
+        if not left:
+            actions.append(f"  removed {label} ({_fmt_bytes(before)})")
+        else:
+            detail = f": {error}" if error else ""
+            actions.append(f"  could not remove {label} ({_fmt_bytes(remaining)} left{detail})")
+
 
     # 1. Trash entries older than --days
     trash = home / "trash"
@@ -1215,11 +1261,11 @@ def cmd_gc(args: argparse.Namespace) -> int:
                     remove(entry, f"trash/{entry.name}")
                 else:
                     # A session in the trash can still be moved back, so its trace stays with it. A name clash in
-                    # the trash adds "-<unix time>" to the session's name.
+                    # the trash adds "-<time_ns>" (or an older "-<unix seconds>") to the session's name.
                     name = entry.name
                     trashed_ids.add(name)
                     head, _, tail = name.rpartition("-")
-                    if head and tail.isdigit() and len(tail) == 10:
+                    if head and tail.isdigit() and len(tail) >= 10:
                         trashed_ids.add(head)
             except OSError:
                 pass

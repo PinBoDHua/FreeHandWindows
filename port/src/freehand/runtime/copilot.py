@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import queue
-import signal
 import subprocess
 import sys
 import threading
@@ -14,9 +13,10 @@ import time
 from typing import Any, Callable
 
 try:
-    from . import auth
+    from . import auth, host
 except ImportError:
     import auth
+    import host
 
 IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
@@ -82,6 +82,7 @@ def ready() -> bool:
 class Bridge:
     def __init__(self) -> None:
         self.process: Any = None
+        self.job: Any = None
         self.events: Any = queue.Queue()
         self.lock = threading.Lock()
         self.identity: Any = None
@@ -106,13 +107,16 @@ class Bridge:
             if key.startswith("COPILOT_PROVIDER") or key in ("GITHUB_COPILOT_API_TOKEN", "COPILOT_API_URL"):
                 env.pop(key)
         python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
+        job = host.ProcessJob()
         try:
             proc = subprocess.Popen([python, "-u", "-m", "freehand.copilot_bridge"],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    text=True, encoding="utf-8", env=env, start_new_session=os.name != "nt")
+                                    text=True, encoding="utf-8", env=env, **host.group_kwargs())
         except OSError:
+            job.close()
             raise CopilotError("Could not start the Copilot SDK adapter. " + INSTALL) from None
-        self.process = proc
+        job.assign(proc)
+        self.process, self.job = proc, job
         atexit.register(self.close)
         events: Any = queue.Queue()
         self.events = events
@@ -191,17 +195,28 @@ class Bridge:
             self.idle.cancel()
         atexit.unregister(self.close)
         proc, self.process = self.process, None
+        job, self.job = self.job, None
         if proc is None:
+            if job is not None:
+                job.close()
             return
         try:
             if proc.poll() is None:
-                if os.name == "nt":
-                    proc.kill()
+                if job is not None and getattr(job, "handle", None):
+                    job.close()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        host.kill_tree(proc)
                 else:
-                    os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
+                    host.kill_tree(proc)
+            else:
+                proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        finally:
+            if job is not None:
+                job.close()
         for pipe in (proc.stdin, proc.stdout):
             if pipe:
                 pipe.close()

@@ -5452,6 +5452,7 @@ function drawChanges(preserve = true) {
     const list = el("div", "d-list");
     const diff = el("div", "diff" + (diffPreferences.wrap ? " wrap" : ""));
     diff.innerHTML = diffHtml(data.patch, diffPreferences.split);
+    applySplitWidths(diff);
     diff.querySelectorAll(".d-file").forEach((n) => {
       n.open = !folded.has(n.dataset.path);
       n.querySelector(".d-body").scrollLeft = horizontal.get(n.dataset.path) || 0;

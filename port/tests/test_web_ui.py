@@ -261,6 +261,8 @@ def test_diff_split_wrap_folds_current_file_and_live_refresh_position(page):
               "document.querySelector('[aria-label=\"Wrap diff lines\"]').click()")
     assert page.eval("document.querySelector('.diff').classList.contains('wrap')")
     assert page.eval("document.querySelector('.d-pair .d-del') !== null")
+    assert page.eval("getComputedStyle(document.querySelector('.d-body.split'))"
+                     ".getPropertyValue('--split-width').trim().endsWith('ch')")
     assert not page.eval("document.querySelector('.d-file').open")
     page.eval("document.querySelectorAll('.d-list button')[1].click(); window.beforeScroll=$('drawer-body').scrollTop")
     page.wait_for("document.querySelector('.d-list button[aria-current]').dataset.path === 'two.py'")

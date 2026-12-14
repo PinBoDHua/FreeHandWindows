@@ -1336,9 +1336,13 @@ def own_command() -> str:
     bundled CLI is the program itself, not a Python that takes `-m`."""
     import shutil
     import sys
+
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
+    prefix = host.quote_path(sys.executable)
+    if host.shell()[0] == "powershell":
+        prefix = f"& {prefix}"          # PowerShell needs the call operator for a quoted path in command position
     if getattr(sys, "frozen", False):
-        return host.quote_path(sys.executable)
-    return f"{host.quote_path(sys.executable)} -m freehand"
+        return prefix
+    return f"{prefix} -m freehand"
