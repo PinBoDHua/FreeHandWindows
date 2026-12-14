@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import base64
 import random
+import sys
 from io import BytesIO
+from types import SimpleNamespace
 
 import pytest
-from PIL import Image
+
+if sys.version_info >= (3, 11):
+    from PIL import Image
 
 from fakes import FakeResponses, say
 from freehand import attachments, inputs, session
@@ -18,6 +22,8 @@ page = web.page
 
 @pytest.fixture()
 def screenshot(tmp_path):
+    if sys.version_info < (3, 11):
+        pytest.skip("creating the large screenshot fixture requires Pillow 13")
     path = tmp_path / 'shot.png'
     data = random.Random(42).randbytes(1800 * 900 * 3)
     Image.frombytes('RGB', (1800, 900), data).save(path, compress_level=0)
@@ -102,6 +108,14 @@ def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
         web.stop(httpd, model)
 
 
+def test_older_terminal_keeps_fitting_images_and_reports_how_to_resize(monkeypatch):
+    monkeypatch.setattr(attachments, "sys", SimpleNamespace(version_info=(3, 10)))
+    assert attachments.prepare(web.PNG, len(web.PNG)) is web.PNG
+    with pytest.raises(ValueError, match="Web or desktop app"):
+        attachments.prepare(web.PNG + bytes(2048), 1024)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="terminal resizing requires Pillow 13")
 def test_fitting_bytes_are_untouched_and_smaller_gateway_budgets_keep_jpeg():
     out = BytesIO()
     image = Image.frombytes('RGB', (640, 320), random.Random(23).randbytes(640 * 320 * 3))
@@ -124,7 +138,8 @@ def test_large_corrupt_and_oversize_terminal_images_are_not_attached(tmp_path):
     with path.open('r+b') as stream:
         stream.truncate(20_000_000)
     found, notes = inputs.find_images(path.name, tmp_path)
-    assert not found and 'could not read' in notes[0]
+    message = 'could not read' if sys.version_info >= (3, 11) else 'Python 3.11+'
+    assert not found and message in notes[0]
 
 
 def test_large_image_errors_and_cancellation(tmp_path, isolated_home, page):

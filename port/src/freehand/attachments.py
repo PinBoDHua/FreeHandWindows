@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import sys
 from typing import Any
 
 from freehand.file_response import open_regular_file
@@ -48,6 +49,8 @@ def prepare(data: bytes, limit: int) -> bytes:
         raise ValueError("too large")
 
     # Only the terminal needs a decoder, and only for an oversized paste or file.
+    if sys.version_info < (3, 11):
+        raise ValueError("too large · use the Web or desktop app, or Python 3.11+ to resize this image")
     from PIL import Image, ImageOps
 
     try:
