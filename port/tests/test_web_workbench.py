@@ -20,7 +20,9 @@ client = wb.client
 
 def start(page, client, sid):
     page.navigate(server.address(client.httpd, client.hub) + "#" + sid)
-    page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)")
+    # The initial snapshot can render before the event stream is ready to accept a message.
+    page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)"
+                  " && Boolean(view.stream) && !sessionReady && !view.reconnecting")
 
 
 def test_long_session_loads_recent_history_then_earlier_turns(client, chrome_page):

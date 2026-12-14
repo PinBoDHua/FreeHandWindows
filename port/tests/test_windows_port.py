@@ -44,6 +44,13 @@ def test_git_bash_login_uses_the_current_path_even_when_started_from_another_bas
 
 
 def test_find_git_bash_next_to_git_on_path(tmp_path, monkeypatch):
+    import winreg
+
+    # Exercise portable discovery even on runners that also have a registered Git for Windows.
+    def unregistered(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(winreg, "OpenKey", unregistered)
     root = tmp_path / "Git with spaces"
     (root / "cmd").mkdir(parents=True)
     (root / "bin").mkdir()
@@ -332,12 +339,16 @@ def test_windows_update_handles_an_empty_feed_or_network_failure(monkeypatch, ca
 def test_doctor_repairs_private_state_permissions(tmp_path, monkeypatch, capsys):
     from freehand import cli
 
-    folder = tmp_path / "custom state"
+    folder = tmp_path.resolve() / "custom state"
     folder.mkdir()
     monkeypatch.setenv("FREEHAND_HOME", str(folder))
     draft = folder / "workbench.sqlite3"
     draft.write_bytes(b"fixture draft")
+    # Elevated Windows runners may assign new files to the Administrators group by default.
+    account = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], timeout=10)
+    sid = account.strip().rsplit(b",", 1)[1].strip(b'"').decode("ascii")
     for path, rule in [(folder, "*S-1-5-32-545:(OI)(CI)(IO)(R)"), (draft, "*S-1-5-32-545:(R)")]:
+        subprocess.run(["icacls", str(path), "/setowner", "*" + sid], check=True, capture_output=True, timeout=10)
         subprocess.run(["icacls", str(path), "/grant", rule], check=True, capture_output=True, timeout=10)
         assert cli._private_windows_acl(path) is False
     cli.main(["doctor", "--fix-permissions"])
@@ -752,9 +763,12 @@ def test_the_tool_decodes_cmd_output_in_the_console_code_page(monkeypatch):
 
     monkeypatch.setenv("FREEHAND_SHELL", "cmd")
     assert host.shell_output_encoding() == "oem"
-    result = subprocess.run(host.shell_command("echo 涓枃"), capture_output=True, stdin=subprocess.DEVNULL,
+    # Select a non-ASCII sample representable by the host OEM code page (e.g. 437 or 936).
+    sample = "中文éüΩあ".encode("oem", "ignore").decode("oem")
+    assert sample
+    result = subprocess.run(host.shell_command(f"echo {sample}"), capture_output=True, stdin=subprocess.DEVNULL,
                             **host.group_kwargs(), timeout=60)
-    assert "涓枃" in result.stdout.decode(host.shell_output_encoding(), "replace")
+    assert result.returncode == 0 and result.stdout.decode(host.shell_output_encoding()).strip() == sample
 
 
 def test_the_tool_decodes_powershell_output_in_its_own_encoding(monkeypatch):

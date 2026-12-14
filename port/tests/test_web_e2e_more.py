@@ -367,7 +367,7 @@ def test_a_reply_stopped_midway_stays_and_the_model_goes_on_from_it(tmp_path, is
         page.wait_for(f"{IDLE} && document.body.innerText.includes('the model has what it wrote so far')")
         page.eval("window.__beforeReload = 1; location.reload()")
         page.wait_for("!window.__beforeReload && (typeof view !== 'undefined' && view.state) "
-                      "&& Boolean(document.querySelector('.say.cut'))")
+                      "&& Boolean(document.querySelector('.say.cut')) && view.stream && !sessionReady")
         assert page.eval("document.querySelector('.say.cut').dataset.raw") == "Half of a reply"
         send(page, "go on")
         page.wait_for("document.body.innerText.includes('going on')")

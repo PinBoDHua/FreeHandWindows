@@ -5,10 +5,8 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import threading
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -105,21 +103,18 @@ def test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o
         srv.close()
 
 
-def test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc():
+def test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc(tmp_path):
     r, log, _ = screen()
-    out = Path(os.environ.get("TMPDIR", "/tmp")) / f"fh-tail-{os.getpid()}.txt"
+    out = tmp_path / "tail.txt"
     command = "cat > notes.md << 'EOF'\nfirst line\nsecond line\nEOF\nwc -l notes.md"
     out.write_text(f"$ {command}\n3 notes.md\n")
-    try:
-        r.expanded = True
-        r("model_call", {"turn": 1})
-        r("tool_start", {"name": "bash", "args": {"command": command}, "output": str(out)})
-        r.group.block.changed()
-        text = "\n".join(log.lines)
-        assert "running" in text and "3 notes.md" in text                   # what it wrote so far
-        assert "first line" in text and "second line" in text and "EOF" in text   # the heredoc whole
-    finally:
-        out.unlink()
+    r.expanded = True
+    r("model_call", {"turn": 1})
+    r("tool_start", {"name": "bash", "args": {"command": command}, "output": str(out)})
+    r.group.block.changed()
+    text = "\n".join(log.lines)
+    assert "running" in text and "3 notes.md" in text
+    assert "first line" in text and "second line" in text and "EOF" in text
 
 
 def test_your_own_command_streams_its_output_to_the_screen(tmp_path):

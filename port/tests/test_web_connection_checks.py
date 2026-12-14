@@ -208,7 +208,7 @@ def test_welcome_connects_with_inline_retry_and_returns_to_the_unsent_draft(clie
                 page.wait_for("!dialog.open && input.value === 'Unsent first message'")
                 continue
             click(page, "dialog input[type=password]")
-            key(page, "a", 2)
+            page.eval("dialog.querySelector('input[type=password]').select()")
             page.call("Input.insertText", {"text": "fixture-valid"})
             click(page, ".connect-dialog .settings-actions .ink")
             page.wait_for("!dialog.open && view.overview.ready && document.activeElement === input")

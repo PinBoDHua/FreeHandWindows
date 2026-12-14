@@ -22,5 +22,6 @@ try {
   console.error(error.message);
   process.exitCode = 1;
 } finally {
-  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // The background CLI acknowledges shutdown before Windows releases its web.log handle.
+  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 14, retryDelay: 100 });
 }

@@ -97,7 +97,7 @@ def test_concurrent_cli_launches_share_one_background_process(tmp_path, monkeypa
         try:
             results = []
             for proc in (first, second):
-                out, err = proc.communicate(timeout=20)
+                out, err = proc.communicate(timeout=daemon.START_TIMEOUT_S + 5)
                 assert proc.returncode == 0, err
                 results.append(json.loads(out))
             state = daemon.read_state()
