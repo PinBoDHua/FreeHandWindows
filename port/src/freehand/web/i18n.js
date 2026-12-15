@@ -273,7 +273,7 @@
     ["Curated MCP servers bundled with Freehand. Add one here; it is saved to config.json and new sessions are "
       + "told about it."]: "随 Freehand 一起提供的精选 MCP 服务。在下方添加后会写入 config.json，新会话即可使用。",
     "Core reference": "核心参考", "Documentation": "文档检索", "Browser automation": "浏览器自动化",
-    "Web search": "网页搜索", "Developer platforms": "开发平台",
+    "Computer Use": "自动电脑操作", "Web search": "网页搜索", "Developer platforms": "开发平台",
   });
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });

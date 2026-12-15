@@ -16,16 +16,16 @@ def test_catalog_entries_are_well_formed_and_bundled_skills_are_complete():
     names = [entry["name"] for entry in builtins.MCP_CATALOG]
     assert len(ids) == len(set(ids)) and len(names) == len(set(names))
     assert {"fetch", "time", "memory", "sequential-thinking", "filesystem", "markitdown", "context7",
-            "microsoft-learn", "playwright", "chrome-devtools", "github", "exa", "brave-search", "tavily",
-            "firecrawl", "supabase", "sentry"} <= set(ids)
+            "microsoft-learn", "playwright", "chrome-devtools", "computer-use", "github", "exa", "brave-search",
+            "tavily", "firecrawl", "supabase", "sentry"} <= set(ids)
     for entry in builtins.MCP_CATALOG:
         assert entry["title"] and entry["description"] and entry["zh"]
-        assert entry["category"] in ("core", "docs", "browser", "search", "platform")
+        assert entry["category"] in ("core", "docs", "browser", "computer", "search", "platform")
         assert entry["repo"].startswith("https://github.com/")
         spec = builtins.mcp_spec(entry["id"])
         assert ("url" in spec) != ("command" in spec), entry["id"]
         if "command" in spec:
-            assert spec["command"] in ("npx", "uvx") and isinstance(spec.get("args"), list)
+            assert spec["command"] in ("npx", "uvx", "dsh") and isinstance(spec.get("args"), list)
         else:
             assert spec["url"].startswith("https://")
         for var in entry["env"]:
@@ -206,6 +206,15 @@ def test_settings_api_lists_and_installs_builtin_mcp_presets(tmp_path, isolated_
         assert Path(spec["env"]["MEMORY_FILE_PATH"]).resolve() == (auth.home() / "mcp-memory.json").resolve()
         memory_row = next(item for item in data["mcp_builtin"] if item["id"] == "memory")
         assert memory_row["installed"] is True and memory_row["installed_as"] == "remember"
+
+        status, data = client.request("/api/mcp", {"builtin": "computer-use"})
+        assert status == 200
+        assert {"name": "dsh_cua", "target": "dsh", "kind": "command"} in data["mcp"]
+        spec = session.load_settings()["mcp_servers"]["dsh_cua"]
+        assert spec["command"] == "dsh" and spec["args"] == ["--profile", "cua-mcp"]
+        assert spec["env"] == {"DSH_CUA_CONSENT": "allow"} and spec["persistent"] is True
+        assert spec["timeout"] == 600 and spec["idle_s"] == 1800
+        assert next(item for item in data["mcp_builtin"] if item["id"] == "computer-use")["installed"]
 
         status, _ = client.request("/api/mcp", {"builtin": "not-a-preset"})
         assert status == 400

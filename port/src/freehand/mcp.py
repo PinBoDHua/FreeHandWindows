@@ -46,6 +46,7 @@ from freehand.runtime import auth, host
 PROTOCOL = "2025-06-18"
 TIMEOUT_S = 120.0
 DAEMON_IDLE_S = 300.0
+MAX_TIMEOUT_S = 86400.0
 _SAFE_EXT = re.compile(r"^[a-z0-9]{1,10}$")
 
 
@@ -65,6 +66,22 @@ def servers(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
     found = settings.get("mcp_servers")
     return {str(k): v for k, v in found.items() if isinstance(v, dict) and (v.get("command") or v.get("url"))} \
         if isinstance(found, dict) else {}
+
+
+def _seconds(value: Any, default: float) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= MAX_TIMEOUT_S:
+        return float(value)
+    return float(default)
+
+
+def server_timeout(spec: dict[str, Any], default: float = TIMEOUT_S) -> float:
+    """How long one tool call waits by default: the server's configured ``timeout`` in seconds, else *default*."""
+    return _seconds(spec.get("timeout"), default)
+
+
+def idle_timeout(spec: dict[str, Any], default: float = DAEMON_IDLE_S) -> float:
+    """How long a persistent daemon stays alive without a caller: the server's ``idle_s``, else *default*."""
+    return _seconds(spec.get("idle_s"), default)
 
 
 def describe(spec: dict[str, Any]) -> str:
@@ -468,8 +485,10 @@ def _unlink_socket(path: Path, ident: tuple[int, int] | None) -> None:
         path.unlink(missing_ok=True)
 
 
-def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
-    """Keep one stdio MCP server alive until nothing has called it for *idle_s* seconds."""
+def serve_daemon(name: str, spec: dict[str, Any], idle_s: float | None = None) -> int:
+    """Keep one stdio MCP server alive until nothing has called it for *idle_s* (or the spec's ``idle_s``) seconds."""
+    if idle_s is None:
+        idle_s = idle_timeout(spec)
     if hasattr(socket, "AF_UNIX"):
         return _serve_unix_daemon(name, spec, idle_s)
     return _serve_tcp_daemon(name, spec, idle_s)

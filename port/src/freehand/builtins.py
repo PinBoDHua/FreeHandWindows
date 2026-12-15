@@ -109,6 +109,20 @@ MCP_CATALOG: list[dict[str, Any]] = [
         "spec": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest"]},
     },
     {
+        "id": "computer-use", "name": "dsh_cua", "title": "Computer Use", "category": "computer",
+        "description": "Observe and operate desktop applications through DeepSeek Harness Computer Use: read the "
+                       "screen, click, type, scroll and drag with DeepSeek-V4.1-Flash-1214 or later.",
+        "zh": "通过 DeepSeek Harness 自动电脑操作桌面应用：读取屏幕、点击、输入、滚动和拖拽，支持 "
+              "DeepSeek-V4.1-Flash-1214 及更新模型。",
+        "repo": "https://github.com/deepseek-ai/deepseek-harness",
+        "requires": ["DeepSeek Harness (dsh 0.3.0-rc2+)", "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"], "env": [],
+        # A persistent connection keeps the CUA program environment and its App/Window objects alive between calls.
+        # FreeHand declines MCP elicitation requests, so the preset grants application access up front; the model
+        # already runs commands with the person's account permissions.
+        "spec": {"command": "dsh", "args": ["--profile", "cua-mcp"],
+                 "env": {"DSH_CUA_CONSENT": "allow"}, "persistent": True, "timeout": 600, "idle_s": 1800},
+    },
+    {
         "id": "github", "name": "github", "title": "GitHub", "category": "platform",
         "description": "GitHub repositories, issues, pull requests and code search.",
         "zh": "操作 GitHub 仓库、议题、拉取请求与代码搜索。",
@@ -210,6 +224,12 @@ SKILL_INFO: dict[str, dict[str, str]] = {
         "zh": "使用 Playwright 测试本地 Web 应用：操作界面、截图并查看浏览器日志。",
         "source": "anthropics/skills", "license": "Apache-2.0",
         "repo": "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
+    },
+    "computer-use": {
+        "summary": "Operate desktop apps with DeepSeek Harness Computer Use: call cua_run_code and view screenshots.",
+        "zh": "通过 DeepSeek Harness 自动电脑操作桌面应用：调用 cua_run_code 并查看截图。",
+        "source": "FreeHand Windows", "license": "MIT",
+        "repo": "https://github.com/PinBoDHua/FreeHandWindows/tree/main/port/src/freehand/builtin_skills/computer-use",
     },
     "mcp-builder": {
         "summary": "Guide and templates for building high-quality MCP servers in Python or TypeScript.",

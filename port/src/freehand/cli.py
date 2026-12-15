@@ -937,6 +937,8 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             elif preset["requires"]:
                 print("Needs " + ", ".join(preset["requires"]) + " on this computer.")
             print(f"New sessions are told about it; `freehand mcp tools {name}` checks that it answers.")
+            if args.builtin in builtin_catalog.SKILL_INFO:
+                print(f"Optional workflow notes: `freehand skills add {args.builtin}`.")
             return 0
         if not args.server:
             print("Give the server a name, or use --builtin ID.", file=sys.stderr)
@@ -980,6 +982,11 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             return 0
         print(f"{args.server} is not running in the background.", file=sys.stderr)
         return 1
+    requested = getattr(args, "timeout", None)
+    timeout = float(requested) if requested is not None else mcp.server_timeout(spec)
+    if not (0 < timeout < float("inf")):
+        print("--timeout must be a positive finite number of seconds.", file=sys.stderr)
+        return 2
     try:
         if action == "call":
             text = sys.stdin.read() if args.arguments == "-" else args.arguments
@@ -991,7 +998,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             if not isinstance(arguments, dict):
                 print("The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.", file=sys.stderr)
                 return 2
-        with mcp.open_client(args.server, spec, timeout=args.timeout) as client:
+        with mcp.open_client(args.server, spec, timeout=timeout) as client:
             if action == "call":
                 result = client.call(args.tool, arguments)
                 output = mcp.result_text(result)
@@ -1017,6 +1024,60 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     except mcp.McpError as exc:
         print(f"{args.server}: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+MAX_CONTEXT_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+def cmd_image(args: argparse.Namespace) -> int:
+    """Add local images to a session's transcript so the model sees them on its next call (e.g. MCP screenshots)."""
+    raw_session = args.session or os.environ.get("FREEHAND_SESSION")
+    if not raw_session:
+        print("No session: run this from a Freehand session command or pass --session DIR.", file=sys.stderr)
+        return 2
+    root = Path(raw_session)
+    try:
+        cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        data = json.loads((root / "transcript.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"Cannot read the session at {root}: {exc}", file=sys.stderr)
+        return 1
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        print(f"{root / 'transcript.json'} is not a session transcript.", file=sys.stderr)
+        return 1
+    name = str(cfg.get("provider") or providers.RESPONSES) if isinstance(cfg, dict) else providers.RESPONSES
+    try:
+        provider = providers.get(name)
+    except ValueError as exc:
+        print(f"Cannot add images: {exc}.", file=sys.stderr)
+        return 1
+    parts = []
+    for raw_path in args.paths:
+        path = Path(raw_path)
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            print(f"Cannot read {path}: {exc}", file=sys.stderr)
+            return 1
+        if len(raw) > MAX_CONTEXT_IMAGE_BYTES:
+            print(f"{path} is larger than {MAX_CONTEXT_IMAGE_BYTES // (1024 * 1024)} MB.", file=sys.stderr)
+            return 1
+        part = runtime.image_part(raw)
+        if part is None:
+            print(f"{path} is not a PNG, JPEG, GIF or WebP image.", file=sys.stderr)
+            return 1
+        parts.append(part)
+    items.append(provider.user(parts))
+    payload = {**data, "items": items} if isinstance(data, dict) else items
+    try:
+        runtime.write_json(root / "transcript.json", payload)
+    except OSError as exc:
+        print(f"Cannot update {root / 'transcript.json'}: {exc}", file=sys.stderr)
+        return 1
+    print(f"Added {len(parts)} image{'s' if len(parts) != 1 else ''} to {root / 'transcript.json'}; "
+          "they will be sent on the next model call.")
     return 0
 
 
@@ -1239,6 +1300,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         clip = ("osascript" if sys.platform == "darwin"
                 else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if host.path_executable('node') else 'no'}")
+    # Computer Use is optional: DeepSeek Harness's dsh serves `dsh --profile cua-mcp` for the dsh_cua preset.
+    dsh = host.find_program("dsh")
+    if dsh:
+        try:
+            said = subprocess.run([dsh, "--version"], capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=5).stdout.strip().splitlines()
+            version = said[0].strip() if said else ""
+        except (OSError, subprocess.SubprocessError):
+            version = ""
+        if version:
+            from freehand import builtins as builtin_catalog, mcp as mcp_client
+            installed = builtin_catalog.mcp_installed_name(mcp_client.servers(session.load_settings()),
+                                                           "computer-use")
+            state = (f"configured as {installed}" if installed
+                     else "available — `freehand mcp add --builtin computer-use`")
+            row(True, "computer use", f"dsh {version} ({state})")
+        else:
+            row(None, "computer use", "dsh found but --version gave no answer")
+    else:
+        row(None, "computer use", "not available (optional; install DeepSeek Harness for dsh)")
     if sys.platform == "win32":
         working = False
         if host.conpty_supported():
@@ -1590,7 +1671,12 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("tool")
     c.add_argument("arguments", nargs="?", default="{}")
     for x in (t, c):
-        x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
+        x.add_argument("--timeout", type=float, default=None,
+                       help="seconds to wait for the server (default: its timeout, else 120)")
+    p = sub.add_parser("image", help="add local images (such as MCP screenshots) to a session's transcript")
+    p.add_argument("paths", nargs="+", metavar="PATH")
+    p.add_argument("--session", help="session directory (default: $FREEHAND_SESSION)")
+    p.set_defaults(func=cmd_image)
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")

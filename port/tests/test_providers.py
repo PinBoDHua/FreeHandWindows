@@ -540,7 +540,7 @@ def test_service_presets_configure_chat_sessions(tmp_path, monkeypatch, capsys):
     assert "New sessions use DeepSeek" in capsys.readouterr().out
     cfg = json.loads((session.create(tmp_path, interactive=True) / "config.json").read_text())
     assert cfg["provider"] == "openai-chat" and cfg["api_base"] == "https://api.deepseek.com/v1"
-    assert cfg["api_key_env"] == "DEEPSEEK_API_KEY" and cfg["model"] == "deepseek-v4-pro"
+    assert cfg["api_key_env"] == "DEEPSEEK_API_KEY" and cfg["model"] == "deepseek-flash"
     assert cfg["context_window"] == 1048576
 
 

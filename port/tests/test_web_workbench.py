@@ -697,6 +697,8 @@ def test_builtin_mcp_and_skill_catalogs_install_from_settings(client, chrome_pag
     wait_until(lambda: session.read_settings().get("mcp_servers", {}).get("context7")
                == {"url": "https://mcp.context7.com/mcp"}, what="the built-in MCP preset to be added")
     chrome_page.wait_for(f"{pane}.textContent.includes('Added')")
+    assert "Computer Use" in chrome_page.eval(f"{pane}.textContent")
+    assert "DeepSeek Harness (dsh 0.3.0-rc2+)" in chrome_page.eval(f"{pane}.textContent")
 
     chrome_page.eval("[...document.querySelectorAll('#dialog nav button')].find(b => b.dataset.tab === 'skills')"
                      ".click()")

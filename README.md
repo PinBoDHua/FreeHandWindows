@@ -21,6 +21,20 @@ API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会�
 冻结为会话快照并在提供方之间稳定重放；Web 界面的图片与文件附件会分组显示在消息气泡上方。
 [上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...a5e3ebefb17393649549ff855551e4fd74bccadc)
 
+## Windows 本地更新 · 2026-12-15
+
+- **Computer Use（自动电脑操作）**：新增内置 `computer-use` MCP 预设，一键接入 DeepSeek Harness 官方的
+  `dsh --profile cua-mcp`（`dsh_cua`），供 DeepSeek-V4.1-Flash-1214（`deepseek-flash`）读取屏幕并操作 Windows
+  桌面应用；持久连接保留 `cua_run_code` 的程序状态，单次调用默认等待 600 秒，空闲 30 分钟后退出。终端
+  `freehand mcp add --builtin computer-use` 或 Web **设置 → MCP 服务 → 内置推荐 → 自动电脑操作** 均可添加。
+  [自动电脑操作说明](port/docs/computer-use.md)
+- **模型与检查**：DeepSeek 服务预设的默认模型更新为 `deepseek-flash`；`freehand doctor` 显示 `dsh` 版本以及
+  Computer Use 预设是否已添加；`freehand mcp catalog` 与设置页内置目录会列出该预设。
+- **查看截图**：新增 `freehand image PATH...`，把 MCP 返回的截图按当前提供方的原生格式写入会话
+  `transcript.json`，模型在下一轮即可看到；另附内置 `computer-use` 技能记录 FreeHand 侧调用流程。
+- **MCP 配置**：stdio 服务器可设置默认 `timeout`（秒）与持久守护进程的 `idle_s`，`freehand mcp tools` / `call`
+  在未指定 `--timeout` 时使用服务器配置。
+
 ## Windows 本地更新 · 2026-12-11
 
 - 在集成终端的 `+` 旁选择 Git Bash、PowerShell 7、Windows PowerShell 或命令提示符。行模式的“打开控制台”使用当前标签
@@ -178,6 +192,7 @@ CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的 Core 矩阵包
 port/                 Freehand 源码（Windows 移植）
   install.ps1         Windows 安装脚本
   docs/windows.md     Windows 平台说明、限制与排错
+  docs/computer-use.md Computer Use（DSH CUA）配置、权限与排错
   src/freehand/
     runtime/host.py   跨平台 shell / 进程 / 锁 / 路径基础层
     winpty.py         ConPTY 实现
@@ -201,7 +216,9 @@ commit `a5e3ebe` plus the official fix commits pushed on 2026-12-15. The CLI, TU
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
-and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
+and TCP MCP transport (including `--persistent` daemons), Computer Use through DeepSeek Harness's `dsh --profile
+cua-mcp` server (a built-in `computer-use` MCP preset and `freehand image` for MCP screenshots), and Windows desktop
+packaging (NSIS/portable + `icon.ico`).
 
 Previous v0.1.4 verification on Windows 10: **2130 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped**
 in the real-browser suite (Chrome for Testing 159), plus 50 Windows-specific tests. The Windows desktop build produces

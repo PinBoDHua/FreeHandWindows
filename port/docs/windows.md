@@ -170,6 +170,21 @@ and the working folder passed to the lookup. Windows shims can use `.com`, `.exe
 order. If a tool is missing, add its installation folder to `PATH` and restart Freehand. To run a local MCP
 server intentionally, configure its full path. Freehand omits command arguments from startup error messages.
 
+## Computer Use
+
+The built-in `computer-use` MCP preset runs DeepSeek Harness's `dsh --profile cua-mcp` server, which on Windows is
+the `dsh.cmd` shim installed by the DeepSeek Harness desktop app (or a specific executable you configure). FreeHand
+resolves that shim through `PATH` and `PATHEXT`; the preset keeps one persistent connection so `cua_run_code`
+programs retain their variables and App/Window objects, and sets `DSH_CUA_CONSENT=allow` because FreeHand cannot
+answer MCP elicitation requests. `freehand doctor` shows the `dsh` version it finds and whether the preset is added;
+`freehand mcp stop dsh_cua` ends the connection.
+
+DeepSeek's Windows computer-use provider supports native Windows 11 x64 (not WSL) and needs the desktop app to
+provide its helper, an unlocked interactive desktop, and Windows Graphics Capture for screenshots. A locked screen
+or UAC prompt blocks it. Screenshots returned through MCP are saved to temporary files; `freehand image PATH` adds
+them to the current session's transcript for the model to view. See [computer-use.md](computer-use.md) for setup,
+limits and troubleshooting.
+
 ## Desktop app
 
 The Windows targets are an NSIS installer and a portable executable:

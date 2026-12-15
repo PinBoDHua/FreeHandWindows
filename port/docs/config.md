@@ -410,6 +410,11 @@ An entry of `mcp_servers` is `{"command": "...", "args": [...], "env": {...}}` f
 or `{"url": "...", "headers": {...}}` for one over HTTP. `${NAME}` in `env` and `headers` values is read from the
 environment at each call. HTTP MCP needs the service's final address when the service redirects to another origin.
 
+Optional stdio-server fields: `persistent: true` keeps one process alive between calls (with a caller-driven
+`timeout` in seconds for `tools`/`call`, default 120, and `idle_s` idle seconds before the daemon exits, default
+300). The built-in `computer-use` preset, for example, writes `dsh_cua` with `persistent: true`, `timeout: 600`,
+`idle_s: 1800` and `DSH_CUA_CONSENT=allow`; see [Computer Use](computer-use.md).
+
 ## There is no project configuration
 
 A repository cannot change Freehand's settings: a file in it could point requests (and your key) at another

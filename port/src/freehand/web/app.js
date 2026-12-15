@@ -6416,7 +6416,7 @@ async function openSettings(tab = null, adding = null) {
         if (catalog.length) {
           const langZh = document.documentElement.lang === "zh-CN";
           const categories = { core: "Core reference", docs: "Documentation", browser: "Browser automation",
-            search: "Web search", platform: "Developer platforms" };
+            computer: "Computer Use", search: "Web search", platform: "Developer platforms" };
           pane.append(el("h3", "", "Built-in catalog"));
           pane.append(el("p", "lede", "Curated MCP servers bundled with Freehand. Add one here; it is saved to "
             + "config.json and new sessions are told about it."));
