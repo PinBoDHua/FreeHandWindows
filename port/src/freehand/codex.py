@@ -3,18 +3,23 @@
 FreeHand's own ChatGPT sign-in is scoped to api.openai.com and cannot read plan limits. Codex's OAuth sign-in can:
 Codex CLI and Magpie ask chatgpt.com/backend-api/wham/usage with it for the 5-hour and weekly windows. This module
 reads, in order, FreeHand's own Codex quota sign-in (kept in auth.json), the Codex CLI's login (CODEX_HOME/auth.json,
-refreshing and writing rotated tokens back safely), and offers the same device-code sign-in Codex CLI uses.
+refreshing and writing rotated tokens back safely), and offers Codex CLI's own sign-ins: browser OAuth on
+localhost:1455 (default) and device code (when that port is busy).
 
 Standard library only, like limits.py, so the frozen CLI bundles it without extra dependencies.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import platform
+import secrets
 import threading
 import time
 import urllib.error
@@ -26,6 +31,9 @@ from freehand.runtime import auth, host
 
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"     # Codex CLI's own OAuth client
 CODEX_CLIENT_VERSION = "0.169.1"
+CODEX_CALLBACK_PORT = 1455
+CODEX_CALLBACK_PATH = "/auth/callback"
+CODEX_SCOPES = "openid profile email offline_access api.connectors.read api.connectors.invoke"
 WHAM_URL = "https://chatgpt.com/backend-api/wham/usage"
 HTTP_TIMEOUT_S = 10
 REFRESH_TIMEOUT_S = 30
@@ -550,3 +558,110 @@ def login(store: auth.Store | None = None, *, notify: Callable[[dict[str, Any]],
         record = _device_exchange(ok[0], ok[1])
         store.set_codex_oauth(record)
         return record
+
+
+class _PortBusy(OSError):
+    """The fixed Codex callback port could not be opened, so the device-code sign-in is tried instead."""
+
+
+class _CallbackServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def browser_login(store: auth.Store | None = None, *, notify: Callable[[dict[str, Any]], Any] | None = None,
+                  stop: threading.Event | None = None, timeout: float = DEVICE_TIMEOUT_S) -> dict[str, Any]:
+    """Codex CLI's default sign-in: the browser returns to localhost:1455/auth/callback with a one-time code."""
+    store = store or auth.Store()
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    state = secrets.token_urlsafe(32)
+    redirect = f"http://localhost:{CODEX_CALLBACK_PORT}{CODEX_CALLBACK_PATH}"
+    result: dict[str, str] = {}
+    done = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _page(self, status: int, message: str) -> None:
+            body = ("<!doctype html><meta charset='utf-8'><title>Freehand</title><body style='font-family:system-ui;"
+                    "padding:48px;text-align:center'><h1 style='font-size:20px'>Freehand</h1><p>"
+                    + message + "</p></body>").encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != CODEX_CALLBACK_PATH:
+                return self._page(404, "Not found.")
+            query = {key: values[0] for key, values in urllib.parse.parse_qs(parsed.query).items()}
+            if query.get("state") != state:
+                return self._page(400, "This sign-in link does not match the pending Freehand sign-in.")
+            if query.get("error"):
+                self._page(400, "ChatGPT was not connected. You can close this window.")
+            elif not query.get("code"):
+                self._page(400, "The callback did not contain an authorization code.")
+                query = {"error": "missing_code"}
+            else:
+                self._page(200, "Signed in. You can close this window and return to Freehand.")
+            result.update(query)
+            done.set()
+
+    try:
+        server = _CallbackServer(("127.0.0.1", CODEX_CALLBACK_PORT), Handler)
+    except OSError as exc:
+        raise _PortBusy(f"localhost:{CODEX_CALLBACK_PORT} is busy ({exc})") from None
+    deadline = time.monotonic() + timeout
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
+    thread.start()
+    try:
+        params = urllib.parse.urlencode({
+            "response_type": "code", "client_id": CODEX_CLIENT_ID, "redirect_uri": redirect,
+            "scope": CODEX_SCOPES, "code_challenge": challenge, "code_challenge_method": "S256",
+            "id_token_add_organizations": "true", "codex_cli_simplified_flow": "true", "state": state,
+            "originator": "codex_cli_rs"})
+        if notify is not None:
+            notify({"url": _auth_base() + "/oauth/authorize?" + params, "code": None})
+        while not done.wait(0.1):
+            if stop is not None and stop.is_set():
+                raise _SignInError("The ChatGPT sign-in was cancelled.")
+            if time.monotonic() >= deadline:
+                raise _SignInError("The ChatGPT sign-in timed out. Try again.")
+    finally:
+        server.shutdown()
+        server.server_close()
+    if result.get("error"):
+        raise _SignInError(f"ChatGPT sign-in was not completed ({result['error']}).")
+    form = urllib.parse.urlencode({"grant_type": "authorization_code", "code": result["code"],
+                                   "redirect_uri": redirect, "client_id": CODEX_CLIENT_ID,
+                                   "code_verifier": verifier}).encode("utf-8")
+    try:
+        data = _http_json("POST", _auth_base() + "/oauth/token",
+                          headers=_headers(content_type="application/x-www-form-urlencoded"), body=form,
+                          timeout=REFRESH_TIMEOUT_S)
+    except urllib.error.HTTPError as exc:
+        status, ecode, message, _ = _error_info(exc)
+        tail = f": {message or ecode}" if message or ecode else ""
+        raise _SignInError(f"ChatGPT refused the sign-in (HTTP {status}{tail}).") from None
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise _SignInError(f"Could not finish the ChatGPT sign-in ({str(reason)[:120]}).") from None
+    try:
+        record = _record(data)
+    except ValueError as exc:
+        raise _SignInError(str(exc)) from None
+    store.set_codex_oauth(record)
+    return record
+
+
+def sign_in(store: auth.Store | None = None, *, notify: Callable[[dict[str, Any]], Any] | None = None,
+            stop: threading.Event | None = None, timeout: float = DEVICE_TIMEOUT_S) -> dict[str, Any]:
+    """Codex CLI's browser sign-in, falling back to device code when localhost:1455 cannot be opened."""
+    try:
+        return browser_login(store=store, notify=notify, stop=stop, timeout=timeout)
+    except _PortBusy:
+        return login(store=store, notify=notify, stop=stop, timeout=timeout)

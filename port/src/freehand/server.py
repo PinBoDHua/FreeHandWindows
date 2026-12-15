@@ -835,7 +835,7 @@ class Hub:
         return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
 
     def sign_in_codex(self) -> dict[str, Any]:
-        """Start the Codex device-code sign-in used only to read ChatGPT plan limits; settings() reports its code."""
+        """Start the Codex quota sign-in (browser OAuth, else device code); settings() reports its address and code."""
         from freehand import codex, limits
         state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "codex"}
         ready, stop = threading.Event(), threading.Event()
@@ -846,7 +846,7 @@ class Hub:
 
         def run() -> None:
             try:
-                codex.login(auth.Store(), notify=notify, stop=stop)
+                codex.sign_in(auth.Store(), notify=notify, stop=stop)
                 limits.forget("chatgpt")
                 state["done"] = True
             except Exception as exc:  # noqa: BLE001  (a refused code, no network: all are told to the person)

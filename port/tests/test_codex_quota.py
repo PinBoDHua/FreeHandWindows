@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -256,7 +257,7 @@ def test_hub_codex_signin_route_and_logout(client, monkeypatch):
         store.set_codex_oauth(record)
         return record
 
-    monkeypatch.setattr(codex, "login", fake_login)
+    monkeypatch.setattr(codex, "sign_in", fake_login)
     status, body = client.request("/api/login", {"service": "codex"})
     assert status == 200
     assert body["signin"]["service"] == "codex" and body["signin"]["code"] == "WXYZ-1234"
@@ -270,3 +271,56 @@ def test_hub_codex_signin_route_and_logout(client, monkeypatch):
     assert auth.Store().codex_oauth()["tokens"]["account_id"] == "acct"
     status, _ = client.request("/api/logout", {"service": "codex"})
     assert status == 200 and auth.Store().codex_oauth() is None
+
+
+def test_browser_oauth_callback_saves_signin_without_device_auth(monkeypatch):
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    monkeypatch.setattr(codex, "CODEX_CALLBACK_PORT", port)
+
+    def routes(method, path, headers, raw):
+        if path == "/oauth/token":
+            form = dict(urllib.parse.parse_qsl(raw.decode("utf-8")))
+            assert form["grant_type"] == "authorization_code" and form["code"] == "browser-code"
+            assert form["redirect_uri"] == f"http://localhost:{port}/auth/callback"
+            assert form["client_id"] == codex.CODEX_CLIENT_ID and form["code_verifier"]
+            return 200, {"access_token": "access-browser", "refresh_token": "refresh-browser",
+                         "id_token": codex_id_token("acct-browser", "plus")}
+        return 404, {}
+
+    api = Api(routes)
+    try:
+        monkeypatch.setenv("FREEHAND_AUTH_BASE", api.base)
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(
+            {"record": codex.browser_login(notify=lambda info: result.update(info), timeout=5)}), daemon=True)
+        thread.start()
+        deadline = time.time() + 5
+        while "url" not in result and time.time() < deadline:
+            time.sleep(0.02)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(result["url"]).query))
+        assert result["url"].startswith(api.base + "/oauth/authorize?")
+        assert query["client_id"] == codex.CODEX_CLIENT_ID and query["response_type"] == "code"
+        assert query["redirect_uri"] == f"http://localhost:{port}/auth/callback"
+        assert query["scope"] == codex.CODEX_SCOPES and query["code_challenge_method"] == "S256"
+        assert query["codex_cli_simplified_flow"] == "true" and query["originator"] == "codex_cli_rs"
+        callback = (f"http://127.0.0.1:{port}/auth/callback?code=browser-code&state="
+                    + urllib.parse.quote(query["state"]))
+        with urllib.request.urlopen(callback, timeout=5) as response:
+            assert response.status == 200 and "Signed in" in response.read().decode("utf-8")
+        thread.join(timeout=5)
+        assert not thread.is_alive() and result["record"]["tokens"]["access_token"] == "access-browser"
+        assert auth.Store().codex_oauth()["tokens"]["account_id"] == "acct-browser"
+    finally:
+        api.close()
+
+
+def test_browser_login_falls_back_to_device_when_callback_port_is_busy(monkeypatch):
+    def busy(**_kwargs):
+        raise codex._PortBusy("busy")
+
+    monkeypatch.setattr(codex, "browser_login", busy)
+    monkeypatch.setattr(codex, "login", lambda **_kwargs: {"ok": "device"})
+    assert codex.sign_in() == {"ok": "device"}
