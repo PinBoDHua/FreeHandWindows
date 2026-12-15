@@ -831,8 +831,38 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
 
 def cmd_skills(args: argparse.Namespace) -> int:
-    """The skills a session started here would be told about, and where they are looked for."""
-    from freehand import session
+    """The skills a session started here would be told about, where they are looked for, and the built-in catalog."""
+    from freehand import builtins as builtin_catalog, session
+    action = getattr(args, "action", None) or "list"
+    if action in ("builtin", "catalog"):
+        for s in builtin_catalog.skill_catalog():
+            tag = " (installed)" if s["installed"] else ""
+            print(f"{s['name']}  {s['summary']}{tag}\n    {s['source']} · {s['license']} · {s['repo']}")
+        print("Install a built-in skill with `freehand skills add NAME`.")
+        return 0
+    if action == "add":
+        names = list(getattr(args, "name", None) or [])
+        if not names:
+            print("Name a built-in skill (`freehand skills builtin` lists them).", file=sys.stderr)
+            return 2
+        failed = 0
+        for name in names:
+            if name not in builtin_catalog.SKILL_INFO:
+                print(f"No built-in skill is called {name!r}.", file=sys.stderr)
+                failed = 2
+                continue
+            try:
+                target = builtin_catalog.install_skill(name, replace=bool(getattr(args, "replace", False)))
+            except FileExistsError:
+                print(f"{name} is already installed. Use --replace to overwrite it.", file=sys.stderr)
+                failed = max(failed, 1)
+                continue
+            except OSError as exc:
+                print(f"Could not install {name}: {exc}", file=sys.stderr)
+                failed = max(failed, 1)
+                continue
+            print(f"Installed {name} at {target}")
+        return failed
     cwd = Path.cwd()
     trusted = session.trust(cwd) is True
     found = session.skills(cwd, project=trusted)
@@ -842,6 +872,7 @@ def cmd_skills(args: argparse.Namespace) -> int:
         print("No skills. A skill is a directory with a SKILL.md that opens with `name:` and `description:`, in:")
         for d in session.skill_dirs(cwd, project=trusted):
             print(f"  {d}")
+        print("Built-in skills you can install: `freehand skills builtin`.")
     if not trusted:
         print("This folder is not trusted, so its own skills are left out.")
     return 0
@@ -869,9 +900,47 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             print(f"{name}  {label}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
-                  "`freehand mcp add NAME --url URL`.")
+                  "`freehand mcp add NAME --url URL`; `freehand mcp catalog` lists built-in presets.")
+        return 0
+    if action == "catalog":
+        from freehand import builtins as builtin_catalog
+        for entry in builtin_catalog.mcp_catalog_view(known):
+            marker = f" [added as {entry['installed_as']}]" if entry["installed"] else ""
+            needs = f" · needs {', '.join(entry['requires'])}" if entry["requires"] else ""
+            env = f" · env {', '.join(entry['env'])}" if entry["env"] else ""
+            print(f"{entry['id']}  {entry['title']}: {entry['description']}{marker}\n"
+                  f"    {entry['repo']}{needs}{env}")
+        print("Add one with `freehand mcp add --builtin ID` (or `freehand mcp add NAME --builtin ID`).")
         return 0
     if action == "add":
+        from freehand import builtins as builtin_catalog
+        if getattr(args, "builtin", None):
+            if args.url or args.argv or args.env or args.header or getattr(args, "persistent", False):
+                print("--builtin cannot be combined with --url, --env, --header, --persistent or a command.",
+                      file=sys.stderr)
+                return 2
+            preset = builtin_catalog.mcp_preset(args.builtin)
+            if preset is None:
+                print(f"No built-in MCP server is called {args.builtin!r}; `freehand mcp catalog` lists them.",
+                      file=sys.stderr)
+                return 2
+            name = args.server or preset["name"]
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                print("A server's name is letters, digits, `_`, `.` and `-`.", file=sys.stderr)
+                return 2
+            spec = builtin_catalog.mcp_spec(args.builtin)
+            session.save_setting_entry("mcp_servers", name, spec)
+            label = spec["url"] if spec.get("url") else " ".join([spec["command"], *spec.get("args", [])])
+            print(f"Added {name} from built-in preset {args.builtin}: {label}")
+            if preset["env"]:
+                print("Set " + ", ".join(preset["env"]) + " in the environment before using it.")
+            elif preset["requires"]:
+                print("Needs " + ", ".join(preset["requires"]) + " on this computer.")
+            print(f"New sessions are told about it; `freehand mcp tools {name}` checks that it answers.")
+            return 0
+        if not args.server:
+            print("Give the server a name, or use --builtin ID.", file=sys.stderr)
+            return 2
         pairs = {}
         for kind, items in (("env", args.env), ("headers", args.header)):
             bad = [i for i in items if "=" not in i]
@@ -1484,13 +1553,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
-    sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
+    p = sub.add_parser("skills", help="list skills, or the built-in catalog: `skills builtin`, `skills add NAME`")
+    p.add_argument("action", nargs="?", choices=["list", "builtin", "catalog", "add"], default="list")
+    p.add_argument("name", nargs="*", help="built-in skill name(s) to install")
+    p.add_argument("--replace", action="store_true", help="overwrite an installed skill of the same name")
+    p.set_defaults(func=cmd_skills)
     p = sub.add_parser("mcp", help="MCP servers: list, add, remove, stop; `tools` and `call` reach one from a command")
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")
     m.add_parser("list", help="the servers in config.json")
-    a = m.add_parser("add", help="add a server: `add NAME -- COMMAND [ARGS...]` or `add NAME --url URL`")
-    a.add_argument("server", metavar="NAME")
+    m.add_parser("catalog", help="built-in MCP server presets")
+    a = m.add_parser("add", help="add a server: `add NAME --builtin ID`, `add NAME -- COMMAND [ARGS...]` or "
+                                  "`add NAME --url URL`")
+    a.add_argument("server", metavar="NAME", nargs="?")
+    a.add_argument("--builtin", metavar="ID", help="add a built-in preset from `freehand mcp catalog`")
     a.add_argument("--url", help="a server reached over HTTP")
     a.add_argument("--header", action="append", default=[], metavar="NAME=VALUE",
                    help="a header for --url; ${VAR} is taken from the environment at each call")

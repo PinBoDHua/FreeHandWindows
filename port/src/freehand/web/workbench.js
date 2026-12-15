@@ -2904,10 +2904,37 @@
             await post("skill", { name: target, text, replace: Boolean(existing), version: existing?.version });
             await open("skills"); toast("Skill saved");
           }, "ink")));
-      body.replaceChildren(heading(tr("Your skills", "你的技能"),
+      const bundled = data.builtin || [];
+      const installNote = el("p", "lede", tr("Bundled with Freehand. Install one to add it to your skills; it can "
+        + "then be edited like any other.", "随 Freehand 一起提供。安装后会加入“你的技能”，可以像其他技能一样编辑。"));
+      const bundledRows = bundled.map((skill) => {
+        const summary = tr(skill.summary || skill.description, skill.zh || skill.summary || skill.description);
+        const detail = `${summary} · ${skill.source} · ${skill.license}`;
+        const controls = [];
+        if (skill.installed) {
+          controls.push(el("span", "has", tr("Installed", "已安装")));
+          controls.push(button(tr("Replace…", "覆盖安装…"), async () => {
+            if (await danger(tr(`Replace skill “${skill.name}”?`, `替换技能“${skill.name}”？`),
+              tr("Reinstalling replaces your local copy, including any edits.",
+                "重新安装会覆盖你本地的副本及改动。"), tr("Replace", "替换"))) {
+              await post("skill-install", { name: skill.name, replace: true, confirm: true });
+              await open("skills"); toast(tr("Skill installed", "技能已安装"));
+            }
+          }));
+        } else {
+          controls.push(button(tr("Install", "安装"), async () => {
+            await post("skill-install", { name: skill.name });
+            await open("skills"); toast(tr("Skill installed", "技能已安装"));
+          }, "ink"));
+        }
+        return card(skill.name, detail, ...controls);
+      });
+      const sections = [heading(tr("Your skills", "你的技能"),
         button(tr("Import…", "导入…"), () => upload.click()), button(tr("New skill", "新建技能"), () => edit(null))),
       ...rows, ...(rows.length ? [] : [el("div", "card empty", tr("No skills yet. Write one, or import a SKILL.md.",
-        "还没有技能。新建一个，或导入 SKILL.md。"))]), upload, sheet);
+        "还没有技能。新建一个，或导入 SKILL.md。"))]), upload, sheet];
+      if (bundledRows.length) sections.push(heading(tr("Built-in skills", "内置技能")), installNote, ...bundledRows);
+      body.replaceChildren(...sections);
     },
     async appearance(body) {
       body.replaceChildren();

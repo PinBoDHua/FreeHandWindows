@@ -39,8 +39,8 @@ from itertools import count
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, ui, usercommands,
-                      workbench)
+from freehand import (__version__, attachments, builtins as builtin_catalog, connections, export, mcp,
+                      modelicons, session, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history, recent_history
 from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
@@ -712,6 +712,7 @@ class Hub:
                 "values": {k: s.get(k) for k in SETTINGS},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
+                "mcp_builtin": builtin_catalog.mcp_catalog_view(mcp.servers(s)),
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
@@ -1410,6 +1411,16 @@ class Handler(BaseHTTPRequestHandler):
             name = str(data.get("name") or "")
             if data.get("remove"):
                 session.save_setting_entry("mcp_servers", name, None)
+                return hub.settings(hub.location(data))
+            preset = data.get("builtin")
+            if preset is not None:
+                if not isinstance(preset, str) or builtin_catalog.mcp_preset(preset) is None:
+                    raise ApiError(400, "Unknown built-in MCP server.")
+                if not name:
+                    name = builtin_catalog.mcp_preset(preset)["name"]
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                    raise ApiError(400, "A server's name is letters, digits, `_`, `.` and `-`.")
+                session.save_setting_entry("mcp_servers", name, builtin_catalog.mcp_spec(preset))
                 return hub.settings(hub.location(data))
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
                 raise ApiError(400, "A server's name is letters, digits, `_`, `.` and `-`.")

@@ -23,7 +23,7 @@ from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, attachments, limits, session, stats, workbench_state
+from freehand import __version__, attachments, builtins as builtin_catalog, limits, session, stats, workbench_state
 from freehand.file_response import open_regular_file
 from freehand.runtime import auth, host
 from freehand.terminals import Terminal, windows_terminal_env, windows_terminal_profiles
@@ -668,7 +668,7 @@ class Workbench:
                 raw = path.read_bytes()
                 rows.append({"name": path.parent.name, "text": raw.decode("utf-8"), "path": str(path),
                              "version": hashlib.sha256(raw).hexdigest()})
-            return {"items": rows}
+            return {"items": rows, "builtin": builtin_catalog.skill_catalog()}
         if action in ("git-summary", "scripts"):
             _, cwd, project = self.place(data)
             if action == "scripts":
@@ -835,6 +835,24 @@ class Workbench:
                     else:
                         settings[key] = value
             return {"ok": True}
+        if action == "skill-install":
+            name = data.get("name")
+            require(isinstance(name, str) and name in builtin_catalog.SKILL_INFO, "Unknown built-in skill.")
+            root = auth.home() / "skills"
+            target = root / name
+            replace = data.get("replace") is True
+            if target.exists() or target.is_symlink():
+                require(replace and data.get("confirm") is True,
+                        "This skill is already installed. Confirm replacement.", 409)
+                require(not target.is_symlink(), "A linked skill cannot be replaced here.")
+            with session._settings_lock():
+                try:
+                    builtin_catalog.install_skill(name, replace=replace)
+                except FileExistsError:
+                    raise WorkbenchError("This skill is already installed. Confirm replacement.", 409) from None
+                except OSError:
+                    raise WorkbenchError("The built-in skill could not be installed.") from None
+            return {"ok": True, "name": name}
         if action == "skill":
             name = data.get("name", "")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", name),

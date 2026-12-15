@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from freehand import server, session
+from freehand.runtime import auth
 from test_server import Client
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -683,3 +684,28 @@ def test_a_turn_says_what_it_is_doing():
     now = doing({"type": "model_call"}, doing({"type": "tool_end"}, now))
     assert now == {"kind": "thinking", "label": "Build the site"}
     assert doing({"type": "turn_end"}, now) is None
+
+def test_builtin_mcp_and_skill_catalogs_install_from_settings(client, chrome_page):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    pane = "document.querySelector('dialog.settings .pane')"
+    chrome_page.eval("void openSettings('mcp')")
+    chrome_page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Built-in catalog')")
+    assert "Context7" in chrome_page.eval(f"{pane}.textContent")
+    chrome_page.eval(f"[...{pane}.querySelectorAll('.card')].find(c => c.querySelector('b')?.textContent === 'Context7')"
+                     ".querySelector('button').click()")
+    wait_until(lambda: session.read_settings().get("mcp_servers", {}).get("context7")
+               == {"url": "https://mcp.context7.com/mcp"}, what="the built-in MCP preset to be added")
+    chrome_page.wait_for(f"{pane}.textContent.includes('Added')")
+
+    chrome_page.eval("[...document.querySelectorAll('#dialog nav button')].find(b => b.dataset.tab === 'skills')"
+                     ".click()")
+    chrome_page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Built-in skills')"
+                         " && " + pane + ".textContent.includes('systematic-debugging')")
+    chrome_page.eval(f"[...{pane}.querySelectorAll('.card')].find(c => c.querySelector('b')?.textContent === 'pdf')"
+                     ".querySelector('button').click()")
+    wait_until(lambda: (auth.home() / "skills" / "pdf" / "SKILL.md").is_file(), what="the pdf skill to install")
+    chrome_page.wait_for(f"{pane}.textContent.includes('Installed')")
+    assert "pdf" in [s["name"] for s in session.skills(client.hub.cwd, project=False)]
+    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert not chrome_page.exceptions

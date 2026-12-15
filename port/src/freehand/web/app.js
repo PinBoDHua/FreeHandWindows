@@ -6412,6 +6412,48 @@ async function openSettings(tab = null, adding = null) {
           pane.append(row, tools);
         }
         if (!data.mcp.length) pane.append(el("div", "card empty", "No MCP servers yet."));
+        const catalog = data.mcp_builtin || [];
+        if (catalog.length) {
+          const langZh = document.documentElement.lang === "zh-CN";
+          const categories = { core: "Core reference", docs: "Documentation", browser: "Browser automation",
+            search: "Web search", platform: "Developer platforms" };
+          pane.append(el("h3", "", "Built-in catalog"));
+          pane.append(el("p", "lede", "Curated MCP servers bundled with Freehand. Add one here; it is saved to "
+            + "config.json and new sessions are told about it."));
+          for (const key of [...new Set(catalog.map((item) => item.category))]) {
+            pane.append(el("h4", "mcp-category", categories[key] || key));
+            for (const entry of catalog.filter((item) => item.category === key)) {
+              const meta = [];
+              if (entry.requires && entry.requires.length) {
+                meta.push((langZh ? "需要 " : "Needs ") + entry.requires.join(langZh ? "、" : ", "));
+              }
+              if (entry.env && entry.env.length) {
+                meta.push((langZh ? "环境变量 " : "Environment ") + entry.env.join(langZh ? "、" : ", "));
+              }
+              const source = entry.repo.replace(/^https:\/\/github\.com\//, "GitHub · ");
+              const detail = [langZh && entry.zh ? entry.zh : entry.description, ...meta, source].join(" · ");
+              const controls = [];
+              const install = async () => {
+                if (await post("/api/mcp", { name: entry.name, builtin: entry.id })) {
+                  toast(`${entry.name} added` + (entry.env && entry.env.length
+                    ? `; set ${entry.env.join(", ")} in the environment` : ""));
+                }
+              };
+              if (entry.installed) {
+                controls.push(el("span", "has", "Added"));
+              } else if (data.mcp.some((m) => m.name === entry.name)) {
+                controls.push(...ask(`builtin:${entry.id}`, `There is a server named ${entry.name}. Replace it?`,
+                  "Replace", install));
+              } else {
+                const add = el("button", "btn ink", "Add");
+                add.type = "button";
+                add.addEventListener("click", install);
+                controls.push(add);
+              }
+              pane.append(card(entry.title || entry.name, detail, ...controls));
+            }
+          }
+        }
         pane.append(el("h3", "", "Add a server"));
         const form = el("form");
         const field = (label, detail, placeholder, key) => {

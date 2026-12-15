@@ -62,7 +62,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 freehand = [
     "prompt.md", "model-icons.json", "model-icons.LICENSE", "model-metadata.json", "windows-release.json",
-    "runtime/*.sh", "web/*",
+    "runtime/*.sh", "web/*", "builtin_skills/**/*",
 ]
 
 [tool.pytest.ini_options]

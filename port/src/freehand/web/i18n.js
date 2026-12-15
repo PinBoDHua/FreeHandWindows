@@ -259,6 +259,7 @@
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
     [/^(\d+) stopped$/, "$1 条已停止"], [/^Ran (\d+) commands?$/, "运行了 $1 条命令"], [/^· (\d+) failed$/, "· $1 条失败"],
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
+    [/^There is a server named (.+)\. Replace it\?$/, "已有名为 $1 的服务器。要替换吗？"],
     [/^Show (\d+) more$/, "再显示 $1 个"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
   const translate = (source) => {
@@ -267,6 +268,13 @@
     for (const [re, to] of patterns) if (re.test(key)) return key.replace(re, to);
     return null;
   };
+  Object.assign(zh, {
+    "Built-in catalog": "内置推荐", "Built-in skills": "内置技能", "Added": "已添加",
+    ["Curated MCP servers bundled with Freehand. Add one here; it is saved to config.json and new sessions are "
+      + "told about it."]: "随 Freehand 一起提供的精选 MCP 服务。在下方添加后会写入 config.json，新会话即可使用。",
+    "Core reference": "核心参考", "Documentation": "文档检索", "Browser automation": "浏览器自动化",
+    "Web search": "网页搜索", "Developer platforms": "开发平台",
+  });
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
