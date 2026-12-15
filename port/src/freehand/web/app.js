@@ -660,7 +660,7 @@ function openSelectMenu(select) {
   const host = select.closest("dialog");
   (host || document.body).append(pop);
   const box = select.getBoundingClientRect();
-  pop.style.minWidth = `${Math.min(Math.max(box.width, 200), innerWidth - 16)}px`;
+  pop.style.minWidth = `${Math.min(box.width, innerWidth - 16)}px`;
   const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), Math.max(innerWidth - pop.offsetWidth - 8, 8));
   const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
   pop.style.left = `${left}px`;

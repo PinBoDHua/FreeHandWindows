@@ -26,6 +26,15 @@ def test_a_settings_select_opens_the_apps_list_and_picks_an_option(page):
     assert page.eval(f"{SELECT}.getAttribute('aria-expanded') === 'true'")
     assert page.eval(f"{MENU}.querySelector('[role=option][aria-selected=true]').textContent") == "14 px"
     assert page.eval(f"Boolean({MENU}.querySelector('[role=option][aria-selected=true] .i'))")
+    # the list lines up with its control: same width and text start, right edges level
+    geometry = page.eval(f"""(() => {{
+      const box = {SELECT}.getBoundingClientRect(), pop = {MENU}.getBoundingClientRect();
+      const label = {MENU}.querySelector('.select-option-label').getBoundingClientRect();
+      const pad = parseFloat(getComputedStyle({SELECT}).paddingLeft);
+      return [Math.abs(pop.width - box.width), Math.abs(pop.right - box.right),
+              Math.abs(label.left - (box.left + pad))];
+    }})()""")
+    assert max(geometry) < 1, geometry
     ui.review_screenshots(page, "select-menu-settings")
     # clicking a row updates the native select, runs its change listeners and hands focus back
     ui.click(page, '.pop.select-menu [data-value="16"]')
