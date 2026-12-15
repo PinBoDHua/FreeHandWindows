@@ -15,10 +15,10 @@ or, for a service that bills an API account instead of a plan:
 or a state that says why there is nothing: "missing" (the program that knows is not installed), "signed_out" or
 "error", each with a `detail` the page can show. Nothing is estimated: a service without a reader has no row.
 
-ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05; the
-ChatGPT web backend rejects it with 401, checked 2026-12-15), but the Codex CLI can, through its app server
-(`account/rateLimits/read`). So that is asked, when it is installed and signed in; its numbers are those of the account
-Codex is signed in to.
+ChatGPT: FreeHand's own ChatGPT sign-in cannot read the plan's limits (api.openai.com reports none, checked
+2026-12-05; the ChatGPT web backend rejects it with 401, checked 2026-12-15). Codex's OAuth sign-in can: codex.usage()
+reads chatgpt.com/backend-api/wham/usage with FreeHand's Codex quota sign-in or ~/.codex/auth.json (like Magpie), and
+the Codex CLI's app server is kept as a fallback for a login stored in a keychain FreeHand cannot read.
 
 DeepSeek: the API key's account balance comes from the official, read-only `GET /user/balance` endpoint. The address is
 fixed here (never taken from a connection's api_base), so the saved key cannot be sent to a server of someone else's
@@ -41,7 +41,7 @@ from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__
+from freehand import __version__, codex
 from freehand.runtime import auth, host, providers
 
 CODEX_TIMEOUT_S = 15
@@ -202,18 +202,17 @@ def _codex_windows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     return windows
 
 
-def chatgpt() -> dict[str, Any]:
-    """The ChatGPT plan's limits as the Codex CLI reports them."""
+def _chatgpt_app_server() -> dict[str, Any] | None:
+    """The plan limits as the Codex CLI's app server reports them, when that CLI is installed."""
     # "service" is the name ui.service_text gives a session on this plan: how the page pairs the two
-    base = {"source": "Codex CLI", "manage": auth.USAGE_URL, "service": "ChatGPT plan"}
-    codex = find_codex()
-    if not codex:
-        return {**base, "state": "missing", "install": CODEX_INSTALL, "login": CODEX_LOGIN,
-                "can_install": find_npm() is not None}
+    base = {"source": "Codex CLI", "manage": auth.USAGE_URL, "service": "ChatGPT plan", "signin": "codex"}
+    codex_cli = find_codex()
+    if not codex_cli:
+        return None
     try:
         # account/read first: it refreshes a token that has expired since Codex was last used
-        _, limits = _rpc([codex, "app-server"], [("account/read", {"refreshToken": True}),
-                                                 ("account/rateLimits/read", None)], CODEX_TIMEOUT_S)
+        _, limits = _rpc([codex_cli, "app-server"], [("account/read", {"refreshToken": True}),
+                                                      ("account/rateLimits/read", None)], CODEX_TIMEOUT_S)
     except (OSError, ValueError) as exc:
         return {**base, "state": "error", "detail": str(exc)[:200]}
     if "error" in limits:
@@ -227,6 +226,36 @@ def chatgpt() -> dict[str, Any]:
     if not windows:
         return {**base, "state": "error", "detail": "Codex returned no limits for this account."}
     return {**base, "state": "ok", "plan": str(snapshot.get("planType") or ""), "windows": windows}
+
+
+def chatgpt() -> dict[str, Any]:
+    """The ChatGPT plan's limits: through Codex's OAuth sign-in and wham/usage first, else the Codex CLI app server."""
+    # "service" is the name ui.service_text gives a session on this plan: how the page pairs the two
+    base = {"source": "Codex CLI", "manage": auth.USAGE_URL, "service": "ChatGPT plan"}
+    try:
+        direct = codex.usage()
+    except Exception as exc:  # noqa: BLE001  a broken credential store must not take the whole limits page down
+        direct = {"ok": False, "state": "error", "source": "ChatGPT",
+                  "detail": f"Could not read the Codex sign-in ({exc})."[:200]}
+    failure = None
+    if direct is not None:
+        if direct.get("ok"):
+            result = {"state": "ok", "source": direct.get("source") or "ChatGPT", "manage": auth.USAGE_URL,
+                      "service": "ChatGPT plan", "windows": direct.get("windows") or []}
+            if direct.get("plan"):
+                result["plan"] = str(direct["plan"])
+            if direct.get("own"):
+                result["signout"] = "codex"
+            return result
+        failure = {**base, "state": direct.get("state") or "error", "source": direct.get("source") or "ChatGPT",
+                   "detail": direct.get("detail") or "", "signin": "codex"}
+    app = _chatgpt_app_server()
+    if app is not None:
+        return app
+    if failure is not None:
+        return failure
+    return {**base, "state": "missing", "install": CODEX_INSTALL, "login": CODEX_LOGIN,
+            "can_install": find_npm() is not None, "signin": "codex"}
 
 
 def _error_detail(body: bytes) -> str:
@@ -330,14 +359,19 @@ READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "deepsee
 INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}
 
 
+def forget(service: str) -> None:
+    """Forget a cached reading, after the credential it came from changed."""
+    with _lock:
+        _cache.pop(service, None)
+
+
 def install(service: str) -> dict[str, Any]:
     """Install the program that reports *service*'s limits, then forget what was read before it was there."""
     installer = INSTALLERS.get(service)
     if installer is None:
         return {"ok": False, "detail": "Nothing to install for this service."}
     result = installer()
-    with _lock:
-        _cache.pop(service, None)
+    forget(service)
     return result
 
 

@@ -1940,3 +1940,5 @@ dialog.settings .card .what .svc-line .svc-quota { flex: none; display: inline-f
   color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
 dialog.settings .card .what .svc-line .svc-quota.low { color: var(--red); }
 dialog.settings .card .what .svc-line .svc-quota .quota-ring { width: 12px; height: 12px; }
+dialog.settings .usage-limit-group > .fine-print .btn { height: 24px; padding: 0 8px; margin-left: 8px;
+  font-size: 12px; vertical-align: -1px; }

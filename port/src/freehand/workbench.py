@@ -641,7 +641,10 @@ class Workbench:
         if action == "limits":
             rows = []
             for cred in self.hub.credentials():      # a service nothing can report on has no row: none is made up
-                found = limits.read(cred["id"], data.get("fresh") == "1") if cred["present"] else None
+                # ChatGPT always has a row: it can sign in with Codex here when no FreeHand ChatGPT login exists
+                if not cred["present"] and cred["id"] != "chatgpt":
+                    continue
+                found = limits.read(cred["id"], data.get("fresh") == "1")
                 if found:
                     rows.append({"id": cred["id"], "name": cred["name"], **found})
             return {"items": rows}

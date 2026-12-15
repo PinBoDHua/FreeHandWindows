@@ -86,6 +86,7 @@ def isolated_home(tmp_path, monkeypatch):
     home inside it would put the snapshot store into its own snapshots (each checkpoint copying the last one)."""
     home = tmp_path.parent / f"{tmp_path.name}-home"
     monkeypatch.setenv("FREEHAND_HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex"))      # never read a real Codex CLI sign-in in tests
     monkeypatch.delenv("FREEHAND_AUTH_BASE", raising=False)
     for key in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "FREEHAND_COPILOT_PYTHON"):
         monkeypatch.delenv(key, raising=False)

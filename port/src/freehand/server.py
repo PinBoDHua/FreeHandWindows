@@ -767,6 +767,10 @@ class Hub:
                 raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
+        elif service == "codex":
+            from freehand import codex, limits
+            codex.logout(store)
+            limits.forget("chatgpt")
         else:
             raise ApiError(400, "There is no such credential.")
 
@@ -827,6 +831,34 @@ class Hub:
 
         self.signin = state
         threading.Thread(target=run, name="freehand-signin", daemon=True).start()
+        ready.wait(20)
+        return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
+
+    def sign_in_codex(self) -> dict[str, Any]:
+        """Start the Codex device-code sign-in used only to read ChatGPT plan limits; settings() reports its code."""
+        from freehand import codex, limits
+        state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": "codex"}
+        ready, stop = threading.Event(), threading.Event()
+
+        def notify(message: dict) -> None:
+            state.update({k: message.get(k) for k in ("url", "code")})
+            ready.set()
+
+        def run() -> None:
+            try:
+                codex.login(auth.Store(), notify=notify, stop=stop)
+                limits.forget("chatgpt")
+                state["done"] = True
+            except Exception as exc:  # noqa: BLE001  (a refused code, no network: all are told to the person)
+                state["error"] = str(exc) or exc.__class__.__name__
+            finally:
+                ready.set()
+
+        with self._signin_lock:
+            if self.signin.get("service") == "codex" and not (self.signin.get("done") or self.signin.get("error")):
+                return dict(self.signin)
+            self.signin = state
+        threading.Thread(target=run, name="freehand-codex-signin", daemon=True).start()
         ready.wait(20)
         return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
 
@@ -1359,6 +1391,8 @@ class Handler(BaseHTTPRequestHandler):
                 session.save_setting(key, value)
             return hub.settings(hub.location(data))
         if parts == ["api", "login"]:
+            if data.get("service") == "codex":
+                return {"signin": hub.sign_in_codex()}
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
             if data.get("service") == "copilot":

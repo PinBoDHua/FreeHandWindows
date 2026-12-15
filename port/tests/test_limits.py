@@ -100,7 +100,7 @@ def test_without_codex_the_row_says_how_to_get_it(monkeypatch):
     monkeypatch.setattr(limits, "find_codex", lambda: None)
     found = limits.read("chatgpt", fresh=True)
     assert found["state"] == "missing" and found["install"] == "npm install -g @openai/codex"
-    assert found["manage"] == "https://chatgpt.com/settings/usage"
+    assert found["manage"] == "https://chatgpt.com/settings/usage" and found["signin"] == "codex"
     assert limits.read("anthropic") is None             # nothing reports it, so nothing is shown
 
 
@@ -110,7 +110,9 @@ def test_limits_lists_only_services_in_use_that_can_report(client, monkeypatch):
     rows = [{"id": "chatgpt", "name": "ChatGPT", "present": False}, {"id": "anthropic", "name": "Anthropic",
                                                                    "present": True}]
     monkeypatch.setattr(client.hub, "credentials", lambda: rows)
-    assert get(client, "limits")[1] == {"items": []}
+    items = get(client, "limits")[1]["items"]
+    assert [(r["id"], r["name"], r["state"], r.get("signin")) for r in items] == [
+        ("chatgpt", "ChatGPT", "missing", "codex")]
     rows[0]["present"] = True
     items = get(client, "limits")[1]["items"]
     assert [(r["id"], r["name"], r["state"]) for r in items] == [("chatgpt", "ChatGPT", "missing")]

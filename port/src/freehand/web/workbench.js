@@ -247,6 +247,39 @@
   const active = (body) => body.isConnected
     && (!body.closest("dialog") || body.closest("dialog").open)
     && (!body.closest("#drawer") || !$("drawer").hidden);
+  // Codex device-code sign-in for ChatGPT plan limits: opens ChatGPT's device page and polls until the backend has
+  // saved the Codex sign-in. It is only for reading limits; the model connection keeps its own sign-in.
+  const signInCodex = async (body, again) => {
+    const response = await api("/api/login", { service: "codex" });
+    if (response?.signin?.error) throw new Error(response.signin.error);
+    let signin = response?.signin || null, opened = false;
+    const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
+    notice.setAttribute("role", "status");
+    body.prepend(notice);
+    try {
+      for (let i = 0; i < 600 && active(body); i++) {
+        if (signin?.error) throw new Error(signin.error);
+        if (signin?.url && !opened) {
+          opened = true;
+          window.open(signin.url, "_blank", "noopener");
+          const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
+          link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+          notice.replaceChildren(text(signin.code
+            ? tr(`Enter code ${signin.code} on the ChatGPT page.`, `在 ChatGPT 页面输入代码 ${signin.code}。`)
+            : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
+        }
+        if (signin?.done) {
+          toast(tr("Signed in with ChatGPT", "已使用 ChatGPT 登录"));
+          await again();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        const next = await api(withCwd("/api/settings")).catch(() => null);
+        if (next?.signin) signin = next.signin;
+      }
+      if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
+    } finally { notice.remove(); }
+  };
   const size = (n) => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : fileSize(n || 0);
   const newSession = async () => { await ensureSession(); return Boolean(view.session); };
   const explainFolder = (body) => body.append(panelEmpty("folder", tr("No conversation yet", "还没有会话"), tr(
@@ -365,7 +398,7 @@
     return `${currencyMark(currency)}${n.toLocaleString(undefined, { minimumFractionDigits: 2,
       maximumFractionDigits: 2 })}`;
   };
-  function planLimits(items, again) {
+  function planLimits(items, again, host) {
     const box = el("div", "usage-limits");
     const until = (t) => {
       const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
@@ -411,14 +444,24 @@
         }
       } else {
         const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
-        hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
-          + "which is not installed on this computer. Install it and sign in to see your limits here.",
-          `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
-          : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
-            `${item.source} 已安装但尚未登录。`)
-            : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
-              + (item.detail ? ` ${item.detail}` : "")));
+        if (item.signin) {
+          hint.append(text(item.detail || tr("Sign in with ChatGPT to read your plan's 5-hour and weekly limits.",
+            "使用 ChatGPT 登录后即可查看订阅的 5 小时与每周额度。"), "lede"));
+        } else {
+          hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
+            + "which is not installed on this computer. Install it and sign in to see your limits here.",
+            `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
+            : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
+              `${item.source} 已安装但尚未登录。`)
+              : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
+                + (item.detail ? ` ${item.detail}` : "")));
+        }
         const steps = el("div", "steps");
+        if (item.signin === "codex") {
+          steps.append(button(tr("Sign in with ChatGPT", "使用 ChatGPT 登录"), async () => {
+            await signInCodex(host, again);
+          }, "ink"));
+        }
         for (const command of (missing ? [item.install, item.login] : [item.login]).filter(Boolean)) {
           steps.append(el("code", "", command));
         }
@@ -450,12 +493,18 @@
       const foot = el("p", "lede fine-print", item.state === "ok"
         ? (hasBalances ? tr(`Reported by ${item.source} for the API key in use. `,
           `由 ${item.source} 按当前使用的 API 密钥报告。`)
-          : tr(`Reported by the ${item.source} for the account it is signed in to. `,
+          : tr(`Reported by ${item.source} for the account it is signed in to. `,
             `由 ${item.source} 按其登录的账号报告。`)) : "");
       if (item.manage) {
         const link = el("a", "", hasBalances ? tr("Top up ↗", "去充值 ↗") : tr("Manage usage ↗", "管理用量 ↗"));
         link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
         foot.append(link);
+      }
+      if (item.state === "ok" && item.signout) {
+        foot.append(button(tr("Sign out", "退出登录"), async () => {
+          await api("/api/logout", { service: item.signout });
+          await again();
+        }, "quiet-btn"));
       }
       group.append(foot);
       box.append(group);
@@ -1358,7 +1407,7 @@
       const drawLimits = () => {
         const shown = limitItems.filter((item) => !service || item.service === service);
         limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Quota & balance", "额度与余额")),
-          planLimits(shown, () => loadLimits(true))] : []));
+          planLimits(shown, () => loadLimits(true), body)] : []));
       };
       const loadLimits = async (fresh) => {
         const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));

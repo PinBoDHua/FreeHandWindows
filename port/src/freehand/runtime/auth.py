@@ -195,7 +195,8 @@ def _dpapi(data: bytes, *, decrypt: bool = False) -> bytes:
 
 
 class Store:
-    """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
+    """auth.json: {"active": <subject>, "accounts": {<subject>: record}, "api_keys": {...}, "codex_oauth": {...}},
+    plus a stable per-install host ID."""
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root else home()
@@ -286,6 +287,45 @@ class Store:
         except (OSError, ValueError):
             return {}
         return {k: v for k, v in keys.items() if isinstance(v, str) and v} if isinstance(keys, dict) else {}
+
+    def codex_oauth(self) -> dict[str, Any] | None:
+        """FreeHand's own Codex sign-in, used only to read ChatGPT plan limits (never model requests)."""
+        try:
+            record = self.load().get("codex_oauth")
+        except (OSError, ValueError, AuthError):
+            return None
+        return record if isinstance(record, dict) and isinstance(record.get("tokens"), dict) else None
+
+    def set_codex_oauth(self, record: dict[str, Any] | None) -> None:
+        """Keep or remove the Codex quota sign-in. The Codex CLI's own auth.json is never touched."""
+        with self._locked():
+            data = self.load()
+            if record is None:
+                if "codex_oauth" in data:
+                    data.pop("codex_oauth", None)
+                    self.save(data)
+            else:
+                data["codex_oauth"] = record
+                self.save(data)
+
+    def update_codex_oauth(self, previous_refresh: str, tokens: dict[str, Any], *, clear: bool = False) -> bool:
+        """Apply rotated Codex tokens over the sign-in a refresh started from; False when it changed meanwhile."""
+        with self._locked():
+            data = self.load()
+            record = data.get("codex_oauth")
+            current = record.get("tokens") if isinstance(record, dict) else None
+            if not isinstance(current, dict) or current.get("refresh_token") != previous_refresh:
+                return False
+            if clear:
+                data.pop("codex_oauth", None)
+            else:
+                for key in ("access_token", "id_token", "refresh_token"):
+                    value = tokens.get(key)
+                    if isinstance(value, str) and value:
+                        current[key] = value
+                record["last_refresh"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self.save(data)
+            return True
 
     def set_api_key(self, name: str, value: str | None) -> bool:
         """Save a key under *name*, or remove it with None. Returns whether anything changed."""

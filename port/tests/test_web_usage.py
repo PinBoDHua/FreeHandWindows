@@ -220,3 +220,48 @@ def test_models_connections_and_the_sidebar_show_the_deepseek_balance(client, ch
     chrome_page.wait_for("document.querySelector('#service-card').textContent.includes('余额')")
     assert "已充值" in chrome_page.eval("document.querySelector('#service-card').textContent")
     assert not chrome_page.exceptions
+
+
+def test_usage_page_offers_codex_signin_for_chatgpt_limits(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000;
+      const missing = [{ id: 'chatgpt', name: 'ChatGPT', service: 'ChatGPT plan', state: 'missing',
+        source: 'Codex CLI', install: 'npm install -g @openai/codex', login: 'codex login',
+        can_install: false, signin: 'codex' }];
+      const items = [{ id: 's1', updated: now - 60, cost: 1, plan: true, service: 'ChatGPT plan',
+        cost_known: true, model: 'gpt-6.3-astra', input: 100, output: 10 }];
+      let signed = false, logins = 0;
+      const real = window.fetch, answer = (data) => Promise.resolve(new Response(JSON.stringify(data)));
+      window.fetch = (path, options) => {
+        const p = String(path);
+        if (p.startsWith('/api/workbench/usage')) return answer({ items, note: '' });
+        if (p.startsWith('/api/workbench/limits')) return answer({ items: signed ? [{
+          ...missing[0], state: 'ok', source: 'ChatGPT', signin: undefined, signout: 'codex', plan: 'plus',
+          windows: [{ id: 'primary', minutes: 300, used_percent: 4, resets_at: now + 9000 },
+                    { id: 'secondary', minutes: 10080, used_percent: 41, resets_at: now + 500000 }] }] : missing });
+        if (p.startsWith('/api/login')) { logins++; signed = true;
+          return answer({ signin: { done: true, service: 'codex' } }); }
+        return real(path, options);
+      };
+      window.__codexLogins = () => logins;
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-filter select'))")
+    picked = "document.querySelector('dialog.settings .usage-filter select')"
+    chrome_page.eval(f"{picked}.value = 'ChatGPT plan'; {picked}.dispatchEvent(new Event('change'))")
+    chrome_page.wait_for("Boolean(document.querySelector('.usage-limit-hint .btn.ink'))")
+    button = "[...document.querySelectorAll('.usage-limit-hint .btn')].find(b => b.textContent === 'Sign in with ChatGPT')"
+    assert chrome_page.eval(f"Boolean({button})")
+    chrome_page.eval(f"{button}.click()")
+    chrome_page.wait_for("document.querySelectorAll('.usage-limit').length === 2")
+    assert chrome_page.eval("window.__codexLogins()") == 1
+    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit .left')].map(n => n.textContent)") \
+        == ["96% left", "59% left"]
+    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit .what b')].map(n => n.textContent)") \
+        == ["5h limit", "Weekly limit"]
+    assert "Reported by ChatGPT" in chrome_page.eval("document.querySelector('.usage-limit-group .fine-print').textContent")
+    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit-group .fine-print button')]"
+                            ".some(b => b.textContent === 'Sign out')")
+    assert not chrome_page.exceptions
