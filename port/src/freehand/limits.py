@@ -293,7 +293,8 @@ def _get_json(url: str, key: str, timeout: float = HTTP_TIMEOUT_S) -> dict[str, 
     request = urllib.request.Request(url, headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json",
         "User-Agent": f"freehand/{__version__}"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    # Read the system proxy on every call: urllib's global opener caches it from the first request.
+    with urllib.request.build_opener().open(request, timeout=timeout) as response:
         raw = response.read(MAX_BALANCE_BYTES + 1)
     if len(raw) > MAX_BALANCE_BYTES:
         raise ValueError("the answer was too large")

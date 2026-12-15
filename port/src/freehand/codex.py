@@ -74,7 +74,9 @@ def _headers(token: str | None = None, account_id: str = "", content_type: str =
 def _http_json(method: str, url: str, *, headers: dict[str, str] | None = None, body: bytes | None = None,
                timeout: float = HTTP_TIMEOUT_S, limit: int = MAX_BYTES) -> dict[str, Any]:
     request = urllib.request.Request(url, data=body, method=method, headers=headers or {})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    # A fresh opener reads the system proxy now: urllib's global opener caches proxies from its first request, so a
+    # service started before Clash/VPN was turned on would otherwise keep bypassing it until restarted.
+    with urllib.request.build_opener().open(request, timeout=timeout) as response:
         raw = response.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("the answer was too large")
@@ -461,10 +463,12 @@ def _device_start() -> dict[str, Any]:
         if status == 404:
             raise _SignInError("ChatGPT does not offer a device code for this sign-in right now.") from None
         tail = f": {message or code}" if message or code else ""
-        raise _SignInError(f"ChatGPT gave no sign-in code (HTTP {status}{tail}).") from None
+        hint = " Turn on your proxy or VPN and try again." if status == 403 else ""
+        raise _SignInError(f"ChatGPT gave no sign-in code (HTTP {status}{tail}).{hint}") from None
     except (OSError, http.client.HTTPException, ValueError) as exc:
         reason = getattr(exc, "reason", exc)
-        raise _SignInError(f"Could not reach ChatGPT for a sign-in code ({str(reason)[:120]}).") from None
+        raise _SignInError(f"Could not reach ChatGPT for a sign-in code ({str(reason)[:120]}). "
+                           "Check that your proxy or VPN can reach auth.openai.com, then try again.") from None
     device_id, code = data.get("device_auth_id"), data.get("user_code") or data.get("usercode")
     if not isinstance(device_id, str) or not device_id or not isinstance(code, str) or not code:
         raise _SignInError("ChatGPT gave no sign-in code.")
