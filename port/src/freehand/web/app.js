@@ -2924,7 +2924,8 @@ function modelName(name, text) {
 }
 
 // The service beside Settings. Where it reports what is left of a plan (/api/workbench/limits), a ring shows its
-// shortest limit and hovering lists them all; a service that reports nothing is a name only.
+// shortest limit and hovering lists them all; an API account's balance shows as an amount with its breakdown. A
+// service that reports nothing is a name only.
 const serviceLimits = { name: null, item: null, at: 0, asking: false, drawn: "" };
 function limitName(w) {
   return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
@@ -2935,9 +2936,20 @@ function resetsIn(t) {
   const h = Math.floor(mins % 1440 / 60), m = mins % 60;
   return `Resets in ${d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`}`;
 }
+function serviceBalanceText(balance) {
+  const marks = { CNY: "¥", JPY: "¥", USD: "$", EUR: "€", GBP: "£" };
+  const mark = marks[balance.currency] || `${balance.currency} `;
+  const n = Number(balance.total);
+  return mark + (Number.isFinite(n)
+    ? n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : String(balance.total));
+}
 function paintService() {
   const name = serviceLimits.name, item = serviceLimits.item, node = $("service"), card = $("service-card");
-  const windows = item && item.state === "ok" ? item.windows : [];
+  const ok = item && item.state === "ok";
+  const windows = ok && Array.isArray(item.windows) ? item.windows : [];
+  const balances = ok && Array.isArray(item.balances) ? item.balances : [];
+  const firstBalance = balances[0] || null;
+  const lowBalance = Boolean(firstBalance) && (item.available === false || !(Number(firstBalance.total) > 0));
   const left = (w) => Math.round(100 - w.used_percent);
   const ring = (n) => {
     const mark = el("span", "quota-ring" + (n <= 10 ? " low" : ""));
@@ -2945,24 +2957,53 @@ function paintService() {
     return mark;
   };
   // the button is rebuilt only when what it shows changed: one rebuilt under the pointer loses the click in progress
-  const drawn = JSON.stringify([name, windows.map(left)]);
+  const drawn = JSON.stringify([name, windows.map(left),
+    balances.map((b) => [b.currency, b.total, b.topped_up, b.granted]), item?.available]);
   if (drawn !== serviceLimits.drawn) {
     serviceLimits.drawn = drawn;
     $("service-wrap").hidden = !name;
     node.replaceChildren(el("span", "name", name || ""));
-    node.title = windows.length ? "" : "The service this conversation uses";
+    node.title = windows.length || balances.length ? "" : "The service this conversation uses";
     // the shortest window is the one a long task runs into first: of five hours and a week, the five hours
     const first = [...windows].sort((a, b) => (a.minutes || Infinity) - (b.minutes || Infinity))[0];
     if (first) node.prepend(ring(left(first)));
+    else if (firstBalance) {
+      node.prepend(el("span", "quota-amount" + (lowBalance ? " low" : ""), serviceBalanceText(firstBalance)));
+    }
   }
-  card.hidden = !windows.length;
-  if (!windows.length) return;
-  card.replaceChildren(el("b", "", item.plan ? `${name} · ${item.plan}` : name));
-  for (const w of windows) {
-    const row = el("span", "row");
-    row.append(ring(left(w)), el("span", "what", limitName(w)), el("span", "left", `${left(w)}% left`));
-    card.append(row);
-    if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
+  card.hidden = !windows.length && !balances.length;
+  if (card.hidden) return;
+  card.replaceChildren(el("b", "", windows.length && item.plan ? `${name} · ${item.plan}` : name));
+  if (windows.length) {
+    for (const w of windows) {
+      const row = el("span", "row");
+      row.append(ring(left(w)), el("span", "what", limitName(w)), el("span", "left", `${left(w)}% left`));
+      card.append(row);
+      if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
+    }
+    return;
+  }
+  for (const b of balances) {
+    const total = el("span", "balance-total");
+    total.append(el("span", "what", "Balance"), el("span", "left", serviceBalanceText(b)));
+    card.append(total);
+    const line = el("span", "balance-line"), parts = [];
+    for (const [field, word] of [["topped_up", "Topped up"], ["granted", "Granted"]]) {
+      if (b[field] == null) continue;
+      const part = el("span");
+      part.append(el("span", "", word), " ", el("span", "raw", serviceBalanceText({ ...b, total: b[field] })));
+      parts.push(part);
+    }
+    if (parts.length) {
+      parts.forEach((part, i) => { if (i) line.append(" · "); line.append(part); });
+      card.append(line);
+    }
+  }
+  if (item.available === false) card.append(el("span", "when warn-line", "Unavailable"));
+  if (item.manage) {
+    const link = el("a", "when", "Top up ↗");
+    link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
+    card.append(link);
   }
 }
 async function drawService(name, fresh = false) {

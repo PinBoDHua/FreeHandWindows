@@ -130,6 +130,45 @@
   // the saved model list a connection is being edited to: ticking a checklist row edits only this map, so the
   // page is not redrawn (focus and scroll stay) and drafts of other connections are never touched
   const modelListDrafts = new Map();
+  // Quota for the saved connections (Settings -> Models): one request shared by the page, cached for a minute so
+  // opening and closing a card does not ask the service again. Balances are money; windows are plan percentages.
+  const quotaCache = { items: new Map(), loaded: false, at: 0, pending: null };
+  const quotaWindowName = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
+    : w.minutes >= 1440 ? tr(`${Math.round(w.minutes / 1440)}-day limit`, `${Math.round(w.minutes / 1440)} 天限额`)
+      : w.minutes ? tr(`${Math.round(w.minutes / 60)}h limit`, `${Math.round(w.minutes / 60)} 小时限额`)
+        : tr("Limit", "限额");
+  const quotaSummary = (item) => {
+    if (!item || item.state !== "ok") return null;
+    if (Array.isArray(item.balances) && item.balances.length) {
+      const b = item.balances[0], parts = [];
+      if (b.topped_up != null) parts.push(`${tr("Topped up", "充值")} ${quotaAmount(b.topped_up, b.currency)}`);
+      if (b.granted != null) parts.push(`${tr("Granted", "赠金")} ${quotaAmount(b.granted, b.currency)}`);
+      const low = item.available === false || !(Number(b.total) > 0);
+      return { text: `${tr("Balance", "余额")} ${quotaAmount(b.total, b.currency)}`, low,
+        title: [item.source, b.currency, ...parts].filter(Boolean).join(" · ") };
+    }
+    const windows = Array.isArray(item.windows) ? item.windows : [];
+    if (!windows.length) return null;
+    const left = (w) => Math.round(100 - w.used_percent);
+    const first = [...windows].sort((a, b) => (a.minutes || Infinity) - (b.minutes || Infinity))[0];
+    return { text: tr(`${left(first)}% left`, `剩余 ${left(first)}%`), low: left(first) <= 10, windows, first,
+      title: windows.map((w) => `${quotaWindowName(w)}: ${left(w)}%`).join(" · ") };
+  };
+  const loadQuota = (fresh = false) => {
+    if (!fresh && quotaCache.loaded && Date.now() - quotaCache.at < 60000) {
+      return Promise.resolve(quotaCache.items);
+    }
+    if (quotaCache.pending) return quotaCache.pending;
+    quotaCache.pending = request("limits", fresh ? { fresh: 1 } : {})
+      .then((found) => {
+        quotaCache.items = new Map((found.items || []).map((item) => [item.id, item]));
+        quotaCache.loaded = true; quotaCache.at = Date.now();
+        return quotaCache.items;
+      })
+      .catch(() => quotaCache.items)
+      .finally(() => { quotaCache.pending = null; });
+    return quotaCache.pending;
+  };
   const updateConnectionChecks = () => document.querySelectorAll("[data-connection-check]")
     .forEach((node) => node.updateCheck());
   const discoveryMessage = (error) => {
@@ -316,8 +355,16 @@
   }
   // a bar for each day (each month, for the year), each painted as the bars of the README's benchmark chart; the
   // hovered one says what was spent then and by then
-  // How much of each plan is left, for the services that report it (/api/workbench/limits). Every service is drawn
-  // the same way from the same shape; one that needs a program this machine lacks says which.
+  // How much of each plan or account is left, for the services that report it (/api/workbench/limits). Every service
+  // is drawn from the same shape: plan windows as rings, API-account balances as amounts; a service that needs a
+  // program this machine lacks says which.
+  const currencyMark = (code) => ({ CNY: "¥", JPY: "¥", USD: "$", EUR: "€", GBP: "£" })[code] || `${code} `;
+  const quotaAmount = (text, currency) => {
+    const n = Number(text);
+    if (!Number.isFinite(n)) return `${currencyMark(currency)}${text}`;
+    return `${currencyMark(currency)}${n.toLocaleString(undefined, { minimumFractionDigits: 2,
+      maximumFractionDigits: 2 })}`;
+  };
   function planLimits(items, again) {
     const box = el("div", "usage-limits");
     const until = (t) => {
@@ -336,7 +383,7 @@
       if (item.plan) head.append(el("span", "plan", item.plan));
       group.append(head);
       if (item.state === "ok") {
-        for (const w of item.windows) {
+        for (const w of Array.isArray(item.windows) ? item.windows : []) {
           const left = Math.round(100 - w.used_percent), row = el("div", "usage-limit"), what = el("div", "what");
           what.append(el("b", "", name(w)), el("span", "", w.resets_at ? until(w.resets_at) : ""));
           const ring = el("span", "ring" + (left <= 10 ? " low" : ""));
@@ -344,6 +391,23 @@
           ring.setAttribute("aria-hidden", "true");
           row.append(what, el("span", "left", tr(`${left}% left`, `剩余 ${left}%`)), ring);
           group.append(row);
+        }
+        for (const b of Array.isArray(item.balances) ? item.balances : []) {
+          const row = el("div", "usage-limit balance"), what = el("div", "what"), parts = [];
+          if (b.topped_up != null) parts.push(`${tr("Topped up", "充值")} ${quotaAmount(b.topped_up, b.currency)}`);
+          if (b.granted != null) parts.push(`${tr("Granted", "赠金")} ${quotaAmount(b.granted, b.currency)}`);
+          if (b.used != null) parts.push(`${tr("Used", "已用")} ${quotaAmount(b.used, b.currency)}`);
+          if (b.limit != null) parts.push(`${tr("Key limit", "密钥限额")} ${quotaAmount(b.limit, b.currency)}`);
+          what.append(el("b", "", tr("Available balance", "可用余额")),
+            el("span", "", [b.currency, ...parts].join(" · ")));
+          row.append(what, el("span", "left", quotaAmount(b.total, b.currency)));
+          group.append(row);
+        }
+        if (item.available === false) {
+          const warning = el("div", "usage-limit-hint");
+          warning.append(text(tr("This account cannot make API requests right now.",
+            "该账户当前无法发起 API 请求。"), "lede"));
+          group.append(warning);
         }
       } else {
         const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
@@ -355,8 +419,8 @@
             : tr(`The ${item.source} could not report your limits.`, `${item.source} 未能返回额度。`)
               + (item.detail ? ` ${item.detail}` : "")));
         const steps = el("div", "steps");
-        for (const command of missing ? [item.install, item.login] : [item.login]) {
-          if (command) steps.append(el("code", "", command));
+        for (const command of (missing ? [item.install, item.login] : [item.login]).filter(Boolean)) {
+          steps.append(el("code", "", command));
         }
         if (missing && item.can_install) {
           steps.append(button(tr("Install Codex CLI…", "安装 Codex CLI…"), async () => {
@@ -382,11 +446,14 @@
         hint.append(steps);
         group.append(hint);
       }
+      const hasBalances = Array.isArray(item.balances) && item.balances.length > 0;
       const foot = el("p", "lede fine-print", item.state === "ok"
-        ? tr(`Reported by the ${item.source} for the account it is signed in to. `,
-          `由 ${item.source} 按其登录的账号报告。`) : "");
+        ? (hasBalances ? tr(`Reported by ${item.source} for the API key in use. `,
+          `由 ${item.source} 按当前使用的 API 密钥报告。`)
+          : tr(`Reported by the ${item.source} for the account it is signed in to. `,
+            `由 ${item.source} 按其登录的账号报告。`)) : "");
       if (item.manage) {
-        const link = el("a", "", tr("Manage usage ↗", "管理用量 ↗"));
+        const link = el("a", "", hasBalances ? tr("Top up ↗", "去充值 ↗") : tr("Manage usage ↗", "管理用量 ↗"));
         link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
         foot.append(link);
       }
@@ -1203,7 +1270,9 @@
       // Rows that do not say their service (a server from before they did) are all shown: none can be told apart.
       const known = data.items.some((s) => s.service);
       const current = known ? (view.state || view.overview || {}).service || "" : "";
-      const services = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      const baseServices = [...new Set([current, ...data.items.map((s) => s.service)].filter(Boolean))];
+      const filterServices = () => [...new Set([...baseServices,
+        ...limitItems.map((item) => item.service).filter(Boolean)])];
       let service = current, limitItems = [];
       const mine = (s) => !service || s.service === service;
       const onPlan = () => Boolean(service) && data.items.some((s) => s.service === service && s.plan);
@@ -1288,20 +1357,29 @@
       const limitsBox = el("div", "usage-limits-slot");
       const drawLimits = () => {
         const shown = limitItems.filter((item) => !service || item.service === service);
-        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Plan limits", "订阅额度")),
+        limitsBox.replaceChildren(...(shown.length ? [el("h3", "", tr("Quota & balance", "额度与余额")),
           planLimits(shown, () => loadLimits(true))] : []));
       };
       const loadLimits = async (fresh) => {
         const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
         if (!active(body)) return;
         limitItems = found.items;
+        fillFilter();
         drawLimits();
       };
-      loadLimits(false);
       const filter = el("label", "usage-filter");
-      filter.append(el("span", "", tr("Service", "服务")), select([["", tr("All services", "全部服务")],
-        ...services.map((name) => [name, name])], service, (value) => { service = value; drawLimits(); draw(); }));
-      filter.hidden = !services.length;
+      let filterNames = "";
+      const fillFilter = () => {
+        const names = filterServices();
+        if (names.join("\n") === filterNames) return;
+        filterNames = names.join("\n");
+        filter.replaceChildren(el("span", "", tr("Service", "服务")),
+          select([["", tr("All services", "全部服务")], ...names.map((name) => [name, name])], service,
+            (value) => { service = value; drawLimits(); draw(); }));
+        filter.hidden = !names.length;
+      };
+      fillFilter();
+      loadLimits(false);
       body.replaceChildren(filter, limitsBox, result,
         text(data.note, "lede fine-print"),
         text(tr("Usage follows call dates when available. Older sessions may use their last activity date.",
@@ -1440,12 +1518,53 @@
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
+      const quotaIdOf = (p) => {
+        if (p.config.provider === "copilot" || p.config.gateway) return null;
+        // identity, not just the connection's name: a connection named DeepSeek at another address uses another key
+        const service = data.presets.find((x) => x.id !== "custom"
+          && (x.config.api_base || "") === (p.config.api_base || "")
+          && x.config.provider === p.config.provider
+          && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+        const sameKey = service?.config.auth === "chatgpt"
+          || (p.config.api_key_env || service?.config.api_key_env) === service?.config.api_key_env;
+        if (service && sameKey && quotaCache.items.has(service.id)) return service.id;
+        return signs(p) && quotaCache.items.has("chatgpt") ? "chatgpt" : null;
+      };
+      const quotaChipOf = (p) => {
+        const id = quotaIdOf(p), summary = quotaSummary(id ? quotaCache.items.get(id) : null);
+        if (!summary) return null;
+        const chip = el("span", "svc-quota" + (summary.low ? " low" : ""));
+        if (summary.windows) {
+          const left = Math.round(100 - summary.first.used_percent);
+          const mark = el("span", "quota-ring" + (left <= 10 ? " low" : ""));
+          mark.style.setProperty("--left", String(left));
+          mark.setAttribute("aria-hidden", "true");
+          chip.append(mark);
+        }
+        chip.append(el("span", "", summary.text));
+        chip.title = summary.title;
+        return chip;
+      };
+      // chips are updated in place when quota arrives: an open card keeps its focus, scroll and drafts
+      const paintQuota = () => {
+        for (const line of body.querySelectorAll(".model-conn")) {
+          const p = data.items.find((x) => x.id === line.dataset.connection);
+          const sub = line.querySelector(".svc-line");
+          if (!p || !sub) continue;
+          const next = quotaChipOf(p), chip = sub.querySelector(".svc-quota");
+          if (!next) chip?.remove();
+          else if (!chip) sub.append(next);
+          else if (chip.textContent !== next.textContent || chip.className !== next.className
+            || chip.title !== next.title) chip.replaceWith(next);
+        }
+      };
+      const refreshQuota = (fresh = false) => loadQuota(fresh).then(() => { if (active(body)) paintQuota(); });
       const save = async (p, change, key = null) => {
         await post("connection", { id: p.id, name: p.name, config: { ...p.config, ...change }, key });
         await loadOverview();
         if (!view.session) { view.models = null; drawModel(); }
         data = await request("connections");
-        if (active(body)) draw();
+        if (active(body)) { draw(); refreshQuota(true); }
       };
       const draw = () => {
         if (options.connected) {
@@ -1485,6 +1604,7 @@
           for (const p of data.items) nodes.push(...row(p, p.id === data.active));
         }
         body.replaceChildren(...nodes);
+        paintQuota();
       };
       const row = (p, isDefault) => {
         const open = modelsView.open === p.id;
@@ -2082,6 +2202,7 @@
         } finally { notice.remove(); }
       };
       draw();
+      if (!options.connected) refreshQuota();
     },
     // how commands and requests behave, whatever the model: folded at the foot of General
     async limits(body) {

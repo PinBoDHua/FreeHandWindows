@@ -1918,3 +1918,25 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
     width: 0; flex: 1; min-width: 0;
   }
 }
+
+/* quota and balance: a service's plan windows as rings, an API account's balance as an amount */
+.quota-amount { flex: none; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums;
+  color: var(--ok); }
+.quota-amount.low { color: var(--red); }
+#service-card .balance-total { grid-column: 1 / -1; display: flex; align-items: baseline;
+  justify-content: space-between; gap: 12px; }
+#service-card .balance-total .what { color: var(--muted); }
+#service-card .balance-total .left { font-size: 14px; font-weight: 600; }
+#service-card .balance-line { grid-column: 1 / -1; margin: -1px 0 6px; font-size: 11.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+#service-card .balance-line .raw { color: var(--ink); }
+#service-card .warn-line { color: var(--red); }
+#service-card a.when { grid-column: 1 / -1; width: fit-content; margin: 0; color: var(--accent);
+  text-decoration: none; }
+#service-card a.when:hover { text-decoration: underline; }
+dialog.settings .usage-limit.balance { grid-template-columns: minmax(0, 1fr) auto; }
+dialog.settings .card .what .svc-line .svc-quota { flex: none; display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 8px; border-radius: 999px; background: var(--fill); font-size: 11.5px; font-weight: 500;
+  color: var(--soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+dialog.settings .card .what .svc-line .svc-quota.low { color: var(--red); }
+dialog.settings .card .what .svc-line .svc-quota .quota-ring { width: 12px; height: 12px; }

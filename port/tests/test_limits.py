@@ -169,3 +169,129 @@ def test_usage_rows_say_which_service_and_whether_a_plan_paid(client):
     config.update(provider="openai-responses", api_base="https://api.openai.com/v1")
     (c.dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert (row()["service"], row()["plan"]) == ("ChatGPT plan", True)
+
+
+# ---- DeepSeek account balance: a saved API key against a scripted answer; nothing here reaches api.deepseek.com ----
+import io
+import threading
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_REAL_GET_JSON = limits._get_json
+
+
+@pytest.fixture()
+def deepseek_ok(monkeypatch):
+    def answer(url, key, timeout=limits.HTTP_TIMEOUT_S):
+        answer.calls.append((url, key, timeout))
+        return {"is_available": True, "balance_infos": [
+            {"currency": "CNY", "total_balance": "5.95", "granted_balance": "0.00", "topped_up_balance": "5.95"}]}
+    answer.calls = []
+    monkeypatch.setattr(limits.providers, "api_key", lambda name: "test-deepseek-key" if name == "DEEPSEEK_API_KEY" else None)
+    monkeypatch.setattr(limits, "_get_json", answer)
+    limits._cache.clear()
+    yield answer
+    limits._cache.clear()
+
+
+def test_deepseek_balance_comes_from_the_fixed_official_endpoint(client, deepseek_ok, monkeypatch):
+    rows = [{"id": "deepseek", "name": "DeepSeek", "present": True}]
+    monkeypatch.setattr(client.hub, "credentials", lambda: rows)
+    items = get(client, "limits")[1]["items"]
+    assert [(r["id"], r["name"], r["state"], r["service"]) for r in items] == [
+        ("deepseek", "DeepSeek", "ok", "DeepSeek API")]
+    item = items[0]
+    assert item["source"] == "DeepSeek API" and item["manage"] == "https://platform.deepseek.com/top_up"
+    assert item["available"] is True
+    assert item["balances"] == [{"currency": "CNY", "total": "5.95", "granted": "0.00", "topped_up": "5.95"}]
+    assert item["checked"] > 0
+    # the endpoint is fixed, never the connection's api_base, so the key goes to DeepSeek only
+    assert deepseek_ok.calls == [(limits.DEEPSEEK_BALANCE_URL, "test-deepseek-key", limits.HTTP_TIMEOUT_S)]
+    assert limits.DEEPSEEK_BALANCE_URL == "https://api.deepseek.com/user/balance"
+    assert get(client, "limits")[1]["items"][0]["checked"] == item["checked"]      # cached for a minute
+    assert len(deepseek_ok.calls) == 1
+    get(client, "limits", fresh=1)
+    assert len(deepseek_ok.calls) == 2
+    rows[0]["present"] = False
+    assert get(client, "limits", fresh=1)[1]["items"] == []                          # no key, no invented row
+
+
+def test_deepseek_balance_keeps_currencies_and_refuses_odd_answers(deepseek_ok, monkeypatch):
+    payload = {"is_available": False, "balance_infos": [
+        {"currency": "usd", "total_balance": 3, "granted_balance": "1.25", "topped_up_balance": 1.75},
+        {"currency": "CNY", "total_balance": "NaN", "topped_up_balance": "1"},
+        {"currency": "", "total_balance": "2"},
+        {"currency": "CNY", "total_balance": True},
+        "not an object"]}
+    monkeypatch.setattr(limits, "_get_json", lambda *a, **k: payload)
+    found = limits.read("deepseek")
+    assert found["state"] == "ok" and found["available"] is False
+    assert found["balances"] == [{"currency": "USD", "total": "3", "granted": "1.25", "topped_up": "1.75"}]
+    for bad in ({}, {"balance_infos": []}, {"balance_infos": "nope"}):
+        monkeypatch.setattr(limits, "_get_json", lambda *a, **k: bad)
+        assert limits.read("deepseek", fresh=True)["state"] == "error"
+
+
+def test_deepseek_balance_explains_auth_network_and_shape_failures(deepseek_ok, monkeypatch):
+    def fail(exc):
+        def call(*a, **k):
+            raise exc
+        monkeypatch.setattr(limits, "_get_json", call)
+
+    fail(urllib.error.HTTPError(limits.DEEPSEEK_BALANCE_URL, 401, "Unauthorized", {},
+                                io.BytesIO(b'{"error":{"message":"Authentication Fails"}}')))
+    found = limits.read("deepseek", fresh=True)
+    assert found["state"] == "error" and "rejected the API key (HTTP 401)" in found["detail"]
+    assert "test-deepseek-key" not in found["detail"]
+    fail(urllib.error.HTTPError(limits.DEEPSEEK_BALANCE_URL, 429, "Too Many Requests", {}, io.BytesIO(b"")))
+    assert "rate-limited" in limits.read("deepseek", fresh=True)["detail"]
+    fail(urllib.error.HTTPError(limits.DEEPSEEK_BALANCE_URL, 500, "Server Error", {}, io.BytesIO(b"")))
+    assert limits.read("deepseek", fresh=True)["detail"] == "DeepSeek could not report the balance (HTTP 500)."
+    fail(urllib.error.HTTPError(limits.DEEPSEEK_BALANCE_URL, 503, "Unavailable", {},
+                                io.BytesIO(b'{"error":{"message":"maintenance"}}')))
+    assert limits.read("deepseek", fresh=True)["detail"] == (
+        "DeepSeek could not report the balance (HTTP 503: maintenance).")
+    fail(urllib.error.URLError("offline"))
+    assert "Could not reach DeepSeek" in limits.read("deepseek", fresh=True)["detail"]
+    fail(ValueError("not JSON"))
+    assert "unreadable balance" in limits.read("deepseek", fresh=True)["detail"]
+    monkeypatch.setattr(limits.providers, "api_key", lambda name: None)
+    assert "No DeepSeek API key is saved" in limits.read("deepseek", fresh=True)["detail"]
+
+
+def test_deepseek_http_request_sends_the_bearer_key_and_stays_bounded(deepseek_ok, monkeypatch):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization"), self.headers.get("Accept")))
+            if self.path == "/large":
+                body = b"x" * (limits.MAX_BALANCE_BYTES + 1)
+            else:
+                body = json.dumps({"is_available": True, "balance_infos": [
+                    {"currency": "CNY", "total_balance": "5.95"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        monkeypatch.setattr(limits, "DEEPSEEK_BALANCE_URL", base + "/user/balance")
+        monkeypatch.setattr(limits, "_get_json", _REAL_GET_JSON)       # exercise the real HTTP helper, not the double
+        found = limits.deepseek()
+        assert found["state"] == "ok" and found["balances"][0]["total"] == "5.95"
+        assert seen[-1] == ("/user/balance", "Bearer test-deepseek-key", "application/json")
+        assert limits._get_json(base + "/user/balance", "test-deepseek-key") == {
+            "is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "5.95"}]}
+        with pytest.raises(ValueError, match="too large"):
+            limits._get_json(base + "/large", "test-deepseek-key")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

@@ -339,6 +339,8 @@
     "Clear the screen": "清屏", "Hide the terminal": "隐藏终端", "Dismiss": "关闭提示",
     "Previous match": "上一个匹配", "Next match": "下一个匹配", "Sessions": "会话", "Suggestions": "建议",
     "Details": "详情", "Conversation turns": "会话轮次", "Conversation preview": "会话预览", "Undo": "撤销",
+    "Balance": "余额", "Topped up": "已充值", "Granted": "赠金", "Unavailable": "不可用",
+    "Top up ↗": "去充值 ↗",
     "Only archived sessions": "只有已归档的会话", "Unarchive": "取消归档",
     "Archived": "已归档", "Unarchived": "已取消归档", "Pinned to the top": "已置顶", "Unpinned": "已取消置顶",
   });

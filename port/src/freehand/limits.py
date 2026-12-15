@@ -3,37 +3,56 @@
 One reader per service, keyed by the row ID of `Hub.credentials()`; a reader returns the same shape whatever is behind
 it, so the page draws every service the same way and a new one is added here only:
 
-    {"state": "ok", "plan": "plus", "source": "Codex CLI",
+    {"state": "ok", "plan": "plus", "source": "Codex CLI", "service": "ChatGPT plan",
      "windows": [{"id": "primary", "minutes": 300, "used_percent": 4.0, "resets_at": 1796487151}]}
+
+or, for a service that bills an API account instead of a plan:
+
+    {"state": "ok", "source": "DeepSeek API", "service": "DeepSeek API",
+     "manage": "https://platform.deepseek.com/top_up", "available": true,
+     "balances": [{"currency": "CNY", "total": "5.95", "granted": "0.00", "topped_up": "5.95"}]}
 
 or a state that says why there is nothing: "missing" (the program that knows is not installed), "signed_out" or
 "error", each with a `detail` the page can show. Nothing is estimated: a service without a reader has no row.
 
-ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05), but
-the Codex CLI can, through its app server (`account/rateLimits/read`). So that is asked, when it is installed and
-signed in; its numbers are those of the account Codex is signed in to.
+ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05; the
+ChatGPT web backend rejects it with 401, checked 2026-12-15), but the Codex CLI can, through its app server
+(`account/rateLimits/read`). So that is asked, when it is installed and signed in; its numbers are those of the account
+Codex is signed in to.
+
+DeepSeek: the API key's account balance comes from the official, read-only `GET /user/balance` endpoint. The address is
+fixed here (never taken from a connection's api_base), so the saved key cannot be sent to a server of someone else's
+choosing.
 """
 from __future__ import annotations
 
 import contextlib
+from decimal import Decimal, InvalidOperation
+import http.client
 import json
 import os
 import signal
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import Future, TimeoutError
 from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__
-from freehand.runtime import auth, host
+from freehand.runtime import auth, host, providers
 
 CODEX_TIMEOUT_S = 15
 INSTALL_TIMEOUT_S = 300
+HTTP_TIMEOUT_S = 8
+MAX_BALANCE_BYTES = 64 * 1024
 CACHE_S = 60                    # the page may be opened often; the service is asked at most this often
 CODEX_INSTALL = "npm install -g @openai/codex"
 CODEX_LOGIN = "codex login"
+DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+DEEPSEEK_TOP_UP = "https://platform.deepseek.com/top_up"
 
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _lock = threading.Lock()
@@ -210,7 +229,102 @@ def chatgpt() -> dict[str, Any]:
     return {**base, "state": "ok", "plan": str(snapshot.get("planType") or ""), "windows": windows}
 
 
-READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt}
+def _error_detail(body: bytes) -> str:
+    """The service's own explanation of a failed balance request, reduced to one bounded line."""
+    text = body.decode("utf-8", "replace").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    message = ""
+    if isinstance(data, dict):
+        error = data.get("error")
+        message = ((error.get("message") if isinstance(error, dict) else error)
+                   or data.get("message") or data.get("detail") or "")
+    if not isinstance(message, str) or not message.strip():
+        message = " ".join(text.split())[:160]
+    lines = message.strip().splitlines()
+    return lines[0][:160] if lines else ""
+
+
+def _http_failure(service: str, exc: urllib.error.HTTPError) -> str:
+    """A failed HTTP answer from a balance endpoint: what to do about an auth or rate-limit error, else the code."""
+    with contextlib.suppress(OSError, http.client.HTTPException):
+        detail = _error_detail(exc.read(MAX_BALANCE_BYTES))
+    if exc.code in (401, 403):
+        return f"{service} rejected the API key (HTTP {exc.code}). Replace it in Settings → Models."
+    if exc.code == 429:
+        return f"{service} rate-limited the balance check (HTTP 429). Try again shortly."
+    ending = f": {detail})." if detail else ")."
+    return f"{service} could not report the balance (HTTP {exc.code}{ending}"
+
+
+def _get_json(url: str, key: str, timeout: float = HTTP_TIMEOUT_S) -> dict[str, Any]:
+    """A small JSON object from *url*, authenticated with *key* as a bearer token."""
+    request = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {key}", "Accept": "application/json",
+        "User-Agent": f"freehand/{__version__}"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(MAX_BALANCE_BYTES + 1)
+    if len(raw) > MAX_BALANCE_BYTES:
+        raise ValueError("the answer was too large")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("the answer was not a JSON object")
+    return data
+
+
+def _amount(value: Any) -> str | None:
+    """A decimal amount exactly as the service wrote it, or None when it is not a finite number."""
+    if isinstance(value, bool) or value is None:
+        return None
+    text = value.strip() if isinstance(value, str) else str(value)
+    if not text or len(text) > 40:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return text if number.is_finite() else None
+
+
+def deepseek() -> dict[str, Any]:
+    """The DeepSeek API account's balance for the saved key."""
+    base = {"source": "DeepSeek API", "service": "DeepSeek API", "manage": DEEPSEEK_TOP_UP}
+    key = providers.api_key("DEEPSEEK_API_KEY")
+    if not key:
+        return {**base, "state": "error", "detail": "No DeepSeek API key is saved. Add one in Settings → Models."}
+    try:
+        data = _get_json(DEEPSEEK_BALANCE_URL, key)
+    except urllib.error.HTTPError as exc:
+        return {**base, "state": "error", "detail": _http_failure("DeepSeek", exc)}
+    except (OSError, http.client.HTTPException) as exc:
+        reason = getattr(exc, "reason", exc)
+        return {**base, "state": "error",
+                "detail": f"Could not reach DeepSeek to read the balance ({str(reason)[:120]})."}
+    except ValueError as exc:
+        return {**base, "state": "error", "detail": f"DeepSeek returned an unreadable balance ({exc})."[:200]}
+    balances = []
+    infos = data.get("balance_infos")
+    for info in infos[:8] if isinstance(infos, list) else []:
+        if not isinstance(info, dict):
+            continue
+        currency = info.get("currency")
+        total = _amount(info.get("total_balance"))
+        if not isinstance(currency, str) or not currency.strip() or len(currency) > 8 or total is None:
+            continue
+        item = {"currency": currency.strip().upper(), "total": total}
+        for name, field in (("granted", "granted_balance"), ("topped_up", "topped_up_balance")):
+            amount = _amount(info.get(field))
+            if amount is not None:
+                item[name] = amount
+        balances.append(item)
+    if not balances:
+        return {**base, "state": "error", "detail": "DeepSeek returned no balance information."}
+    return {**base, "state": "ok", "available": data.get("is_available") is not False, "balances": balances}
+
+
+READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "deepseek": deepseek}
 
 
 INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}

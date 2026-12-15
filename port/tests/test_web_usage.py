@@ -134,3 +134,89 @@ def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_mone
     chrome_page.eval(choose % "")
     chrome_page.wait_for(f"{total} === '$47.00'")
     assert chrome_page.eval("document.querySelector('.usage-total .label').textContent") == "Spent in the last 7 days"
+
+
+def test_usage_page_shows_a_deepseek_api_balance(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000, items = [{ id: 's1', updated: now - 60, cost: 0.2, plan: false,
+        service: 'DeepSeek API', cost_known: true, model: 'deepseek-flash', input: 1000, output: 100 }];
+      const limits = [{ id: 'deepseek', name: 'DeepSeek', service: 'DeepSeek API', state: 'ok',
+        source: 'DeepSeek API', manage: 'https://platform.deepseek.com/top_up', available: true,
+        balances: [{ currency: 'CNY', total: '5.95', granted: '0.00', topped_up: '5.95' }] }];
+      const real = window.fetch, answer = (data) => Promise.resolve(new Response(JSON.stringify(data)));
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage') ? answer({ items, note: '' })
+        : String(path).startsWith('/api/workbench/limits') ? answer({ items: limits }) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-filter select'))")
+    picked = "document.querySelector('dialog.settings .usage-filter select')"
+    chrome_page.eval(f"{picked}.value = 'DeepSeek API'; {picked}.dispatchEvent(new Event('change'))")
+    chrome_page.wait_for("Boolean(document.querySelector('.usage-limit.balance'))")
+    assert chrome_page.eval("document.querySelector('.usage-limits-slot h3').textContent") == "Quota & balance"
+    assert chrome_page.eval("[...document.querySelectorAll('.usage-limit.balance .what b')]"
+                            ".map(n => n.textContent)") == ["Available balance"]
+    assert chrome_page.eval("document.querySelector('.usage-limit.balance .what span').textContent") \
+        == "CNY · Topped up ¥5.95 · Granted ¥0.00"
+    assert chrome_page.eval("document.querySelector('.usage-limit.balance .left').textContent") == "¥5.95"
+    link = "document.querySelector('.usage-limit-group .fine-print a')"
+    assert chrome_page.eval(f"[{link}.textContent, {link}.href]") == [
+        "Top up ↗", "https://platform.deepseek.com/top_up"]
+    review_screenshots(chrome_page, "usage-balance")
+    assert not chrome_page.exceptions
+
+
+def test_models_connections_and_the_sidebar_show_the_deepseek_balance(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const connections = { active: 'ds1', presets: [
+          { id: 'chatgpt', name: 'ChatGPT', config: { provider: 'openai-responses', auth: 'chatgpt' } },
+          { id: 'deepseek', name: 'DeepSeek', config: { provider: 'openai-chat',
+            api_base: 'https://api.deepseek.com/v1', auth: 'api_key', api_key_env: 'DEEPSEEK_API_KEY',
+            model: 'deepseek-v4-pro' } }],
+        items: [{ id: 'ds1', name: 'DeepSeek', default_model: null, models: ['deepseek-flash'],
+          config: { provider: 'openai-chat', model: 'deepseek-flash', api_base: 'https://api.deepseek.com/v1',
+            auth: 'api_key', api_key_env: 'DEEPSEEK_API_KEY' },
+          credential: { ready: true, source: 'saved' } }] };
+      const limits = [{ id: 'deepseek', name: 'DeepSeek', service: 'DeepSeek API', state: 'ok',
+        source: 'DeepSeek API', manage: 'https://platform.deepseek.com/top_up', available: true,
+        balances: [{ currency: 'CNY', total: '5.95', granted: '0.00', topped_up: '5.95' }] }];
+      const real = window.fetch, answer = (data) => Promise.resolve(new Response(JSON.stringify(data)));
+      window.fetch = (path, options) => {
+        const p = String(path);
+        if (p.startsWith('/api/workbench/connection-models')) {
+          return answer({ models: ['deepseek-flash'], current: 'deepseek-flash', metadata: {} });
+        }
+        if (p.startsWith('/api/workbench/connections')) return answer(connections);
+        if (p.startsWith('/api/workbench/limits')) return answer({ items: limits });
+        return real(path, options);
+      };
+    })()""")
+    chrome_page.eval("void openSettings('account')")
+    chrome_page.wait_for("Boolean(document.querySelector('#dialog .model-conn .svc-quota'))")
+    assert chrome_page.eval("document.querySelector('#dialog .model-conn .svc-quota').textContent") \
+        == "Balance ¥5.95"
+    assert chrome_page.eval("document.querySelector('#dialog .model-conn .svc-quota').title") \
+        == "DeepSeek API · CNY · Topped up ¥5.95 · Granted ¥0.00"
+    # the sidebar indicator shows the same balance and its breakdown on hover/focus; zero or unavailable turns red
+    chrome_page.eval("drawService('DeepSeek API')")
+    chrome_page.wait_for("document.querySelector('#service .quota-amount')?.textContent === '¥5.95'")
+    assert not chrome_page.eval("$('service-wrap').hidden || $('service-card').hidden")
+    card = "document.querySelector('#service-card').textContent"
+    assert chrome_page.eval("[...document.querySelectorAll('#service-card .balance-total .what')]"
+                            ".map(n => n.textContent)") == ["Balance"]
+    assert chrome_page.eval(f"{card}.includes('Topped up ¥5.95') && {card}.includes('Granted ¥0.00')")
+    link = "document.querySelector('#service-card a')"
+    assert chrome_page.eval(f"[{link}.textContent, {link}.href]") == [
+        "Top up ↗", "https://platform.deepseek.com/top_up"]
+    chrome_page.eval("serviceLimits.item.available = false; paintService()")
+    assert chrome_page.eval("document.querySelector('#service .quota-amount').classList.contains('low')")
+    assert "Unavailable" in chrome_page.eval("document.querySelector('#service-card').textContent")
+    chrome_page.eval("serviceLimits.item.available = true; paintService()")
+    review_screenshots(chrome_page, "models-quota")
+    chrome_page.eval("freehandLanguage('zh'); paintService()")
+    chrome_page.wait_for("document.querySelector('#service-card').textContent.includes('余额')")
+    assert "已充值" in chrome_page.eval("document.querySelector('#service-card').textContent")
+    assert not chrome_page.exceptions
