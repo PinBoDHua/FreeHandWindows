@@ -15,9 +15,10 @@ Windows 安装包和便携版由本移植项目从该源码构建。
 桌面版已内置 Python。单独运行源码时，Python 3.10 终端可以直接发送符合模型大小限制的图片，
 需要自动压缩大图时请使用 Python 3.11 以上版本、Web 界面或桌面版。
 
-截至 2026-12-14，已同步到官方 `main` 的 [`a5e3ebe`](https://github.com/microsoft/FreeHand/commit/a5e3ebe)。
-本次更新支持在本地压缩大图、复制和保存预览图片，模型选择器和输入栏会显示连接来源。
-同时加强了 Git 分支和远程仓库名称校验，并覆盖回退时文件名含通配符的情况。
+截至 2026-12-15，官方 `main` 的 [`a5e3ebe`](https://github.com/microsoft/FreeHand/commit/a5e3ebe) 已同步。
+本移植同时包含官方仓库最新推送的 6 个修复提交：预算上限在历史花费未知时停止后续请求并支持缺少计数文件的会话恢复；
+API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会报告当前提示窗口和导入上下文大小；本地图片附件会
+冻结为会话快照并在提供方之间稳定重放；Web 界面的图片与文件附件会分组显示在消息气泡上方。
 [上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...a5e3ebefb17393649549ff855551e4fd74bccadc)
 
 ## Windows 本地更新 · 2026-12-11
@@ -196,7 +197,7 @@ The first Windows preview is an **unsigned** community build. The desktop app in
 Python 3.10 can send images that fit the model limit. For automatic resizing, use Python 3.11+, the web UI or desktop.
 
 This workspace contains a native **Windows port of microsoft/FreeHand**, based on v0.1.5 and updated through upstream
-commit `a5e3ebe`. The CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
+commit `a5e3ebe` plus the official fix commits pushed on 2026-12-15. The CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio

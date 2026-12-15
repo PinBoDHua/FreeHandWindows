@@ -17,7 +17,8 @@ def test_terminal_reports_the_protected_repository_without_exiting(project, monk
     c = nested_turn(project)
     output = io.StringIO()
     app = ui.Interactive(c.dir, c.cwd, console=Console(file=output, width=160, force_terminal=False))
-    choices = iter([1] if action == "undo" else [0, 0])
+    # A rewound conversation can now be recovered without counters, but the protected files stay refused.
+    choices = iter([1] if action == "undo" else [0, 1])
     monkeypatch.setattr(app, "select", lambda *args, **kwargs: next(choices))
     app.save_messages([{**record, "time": app.snaps.entries()[0]["time"]}
                        for record in app.messages()])

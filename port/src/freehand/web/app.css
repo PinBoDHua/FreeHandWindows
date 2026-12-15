@@ -381,8 +381,8 @@ main:has(#log > .welcome) #dock::before { display: none; }
   border-radius: 17px 17px 5px 17px; background: var(--tint); white-space: pre-wrap; line-height: 1.65; }
 .you.queued > .text { border-style: dashed; }
 .you .tag { display: block; font-size: 12px; color: var(--faint); }
-.you .pics, .note.queued .pics { display: flex; gap: 8px; flex-wrap: wrap; max-width: 100%; }
-.you .pics { justify-content: flex-end; }
+.you .pics, .you .sent-files, .note.queued .pics { display: flex; gap: 8px; flex-wrap: wrap; max-width: 100%; }
+.you .pics, .you .sent-files { justify-content: flex-end; }
 .note.queued .pics { margin-top: 8px; }
 .you .pics img, .note.queued .pics img { height: 84px; max-width: min(240px, 100%); object-fit: cover;
                  object-position: top left;
@@ -393,7 +393,8 @@ main:has(#log > .welcome) #dock::before { display: none; }
 .you .acts .act { display: inline-flex; padding: 4px; border-radius: 6px; color: var(--faint); }
 .you .acts .act:hover { background: var(--hover); color: var(--ink); }
 .you .acts .i { width: 15px; height: 15px; }
-.you .sent-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: 100%; }
+.you.has-attachments { gap: 8px; }
+.you.has-attachments > .text { margin-top: 2px; }
 .you .sent-file { display: inline-flex; align-items: center; gap: 9px; min-width: 0; max-width: 100%;
   padding: 9px 14px; border: 1px solid var(--hair); border-radius: 999px; background: var(--bg);
   font-size: 13px; font-weight: 500; white-space: nowrap; }

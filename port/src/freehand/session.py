@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import modelmetadata
-from freehand.runtime import auth, host, providers
+from freehand.runtime import auth, host, imagefiles, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, plan_signs
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -266,17 +266,19 @@ def fit_effort(effort: Any, efforts: list[str]) -> Any:
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
+    # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
+    routed = config.get("provider") == providers.COPILOT and model == "auto"
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model)}
+        changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
     else:
         defaults = config.get("model_defaults") or {}
         changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
                                                 "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not changed.get("context_window"):
+        if not routed and not changed.get("context_window"):
             changed["context_window"] = context_window(model)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
@@ -484,7 +486,7 @@ def discovery_target(cfg: dict[str, Any], submitted_key: str | None = None) -> t
     """Bind the model list address and its credential together. A gateway has a single list across providers."""
     gw = cfg.get("gateway")
     if gw:
-        return str(gw["api_base"]), providers.api_key(str(gw.get("api_key_env") or "")), False
+        return str(gw["api_base"]), providers.request_key(str(gw.get("api_key_env") or "")), False
     base = str(cfg.get("api_base") or "")
     if discover_with_plan(cfg):
         # A refresh cut short after the server rotates the token signs the person out. Keep its normal timeout.
@@ -492,7 +494,7 @@ def discovery_target(cfg: dict[str, Any], submitted_key: str | None = None) -> t
     if cfg.get("auth") in ("none", "google", "chatgpt"):
         return base, None, False
     env = providers.key_env(cfg, providers.get(cfg.get("provider")))
-    return base, submitted_key or providers.api_key(str(env or "")), False
+    return base, submitted_key or providers.request_key(str(env or "")), False
 
 
 def models_cache() -> dict[str, Any]:
@@ -909,7 +911,7 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
     for name in ("config.json", "prompt.md"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)

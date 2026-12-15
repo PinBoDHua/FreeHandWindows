@@ -486,7 +486,14 @@ def cmd_check(args: argparse.Namespace) -> int:
             return 1
         base = str(cfg.get("api_base") or "")
         env = str(cfg.get("api_key_env") or "")
-        key = providers.api_key(env) if cfg.get("auth") in ("api_key", "auto") else None
+        if cfg.get("auth") in ("api_key", "auto"):
+            try:
+                key = providers.request_key(env)
+            except auth.NeedLogin as exc:
+                print(exc, file=sys.stderr)
+                return 1
+        else:
+            key = None
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:

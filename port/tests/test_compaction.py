@@ -138,16 +138,22 @@ def test_split_keeps_tool_pairs_and_native_reasoning(provider):
     assert "truncated" in summary_input
 
 
-def test_split_and_rolling_summary(tmp_path):
+@pytest.mark.parametrize("capped", [False, True])
+def test_split_and_rolling_summary(tmp_path, capped):
     srv = FakeResponses([[say("updated history")], [say("task checkpoint")]])
     try:
-        a, _ = agent(tmp_path, srv.url)
+        a, _ = agent(tmp_path, srv.url, max_cost_usd=0.00001 if capped else None)
         a.items = [user(c.PREFIX + "previous checkpoint" + c.SUFFIX), user("old request"),
                    say("old answer"), user("current request"), call("bash", 1, command="cat log"),
                    {"type": "function_call_output", "call_id": "call_bash_1", "output": "a" * 14000},
                    call("bash", 2, command="tail log"),
                    {"type": "function_call_output", "call_id": "call_bash_2", "output": "b" * 1200}]
         a.save_transcript()
+        if capped:
+            original = copy.deepcopy(a.items)
+            assert a.run_turn()[0] == "stopped_max_cost"
+            assert len(srv.requests) == 1 and a.items == original
+            return
         assert a.compact_context()
         assert len(srv.requests) == 2
         assert "previous checkpoint" in str(srv.requests[0]["input"])
@@ -419,3 +425,42 @@ def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
     a.call_model = respond
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
+
+
+@pytest.mark.parametrize("summary", [False, True])
+def test_unknown_cost_blocks_the_next_request_and_survives_restart(tmp_path, summary):
+    first = say("summary") if summary else call("bash", 1, command="true")
+    server = FakeResponses([[first], [say("unexpected")], [say("unexpected")]])
+    try:
+        a, runtime = agent(tmp_path, server.url, max_cost_usd=1, pricing_per_token=None,
+                           compaction={"enabled": summary})
+        status, message = a.run_turn(interactive=True)
+        assert status == "stopped_max_cost" and "new session" in message
+        assert len(server.requests) == 1
+        resumed = runtime.Agent(a.h)
+        assert resumed.start()
+        resumed.cfg["pricing_per_token"] = {"input": 0.00001, "output": 0.00002}
+        assert resumed.run_turn()[0] == "stopped_max_cost"
+        assert len(server.requests) == 1
+    finally:
+        server.close()
+
+
+def test_unknown_cost_without_cap_allows_continuation(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="true")], [say("done")]])
+    try:
+        a, _ = agent(tmp_path, server.url, pricing_per_token=None, compaction={"enabled": False})
+        assert a.run_turn() == ("done", "done")
+        assert len(server.requests) == 2 and a.meta["cost_known"] is False
+    finally:
+        server.close()
+
+
+def test_zero_budget_prevents_even_the_first_summary(tmp_path):
+    server = FakeResponses([[say("unexpected")]])
+    try:
+        a, _ = agent(tmp_path, server.url, max_cost_usd=0)
+        assert a.run_turn()[0] == "stopped_max_cost"
+        assert not server.requests
+    finally:
+        server.close()
