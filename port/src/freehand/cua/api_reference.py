@@ -56,9 +56,11 @@ readonly appHandle / windowId strings. Image (CuaScreenshot) has readonly attach
 
 ### Setup and discovery
 - cua.getCapabilities() -> {platform: 'windows', permissions: {accessibility: true, screenRecording: true},
-  appLevelAccessibility: false, systemInput: true, keyboard: ['window'], sessionLocked: boolean, methods:
+  appLevelAccessibility: false, systemInput: boolean, keyboard: ['window'], sessionLocked: boolean, methods:
   string[], coordinateSpace: 'screenshot-pixels', browser: false} - inspect reported permissions, sessionLocked
-  and methods without touching the desktop.
+  and methods without touching the desktop. systemInput is false when the person disabled system mouse and
+  keyboard input in FreeHand's Computer Use settings; then all input stays in the background window-message route
+  and foreground SendInput / toggleMouse calls fail with SYSTEM_INPUT_DISABLED.
 - cua.listApps() -> CuaAppInfo[] - running applications that own a visible or minimized top-level window. `id`
   is an absolute executable path; pass it unchanged to cua.getApp (or pass an absolute .exe path, which is
   launched if it has no window).
@@ -149,10 +151,12 @@ observe first.
   action changed nothing.
 - Error codes appear at the start of program exceptions: APP_NOT_FOUND, WINDOW_NOT_FOUND, AMBIGUOUS_WINDOW,
   STALE_HANDLE, STALE_SNAPSHOT, ELEMENT_NOT_FOUND, SCREENSHOT_REQUIRED, WINDOW_CHANGED, FOREGROUND_REQUIRED,
-  WINDOW_OBSCURED, SESSION_LOCKED, UNSUPPORTED, INVALID_ARGUMENT, UIA_TIMEOUT, RUNNER_STOPPED. On SESSION_LOCKED
-  stop and ask the person to unlock the desktop. On FOREGROUND_REQUIRED or WINDOW_OBSCURED explain the focus
-  change, call app.activate(), observe again, then retry. An unknown `cua` method means the reference is stale or
-  incomplete: call cua_get_api_reference again.
+  WINDOW_OBSCURED, SYSTEM_INPUT_DISABLED, SESSION_LOCKED, UNSUPPORTED, INVALID_ARGUMENT, UIA_TIMEOUT,
+  RUNNER_STOPPED. On SESSION_LOCKED stop and ask the person to unlock the desktop. On FOREGROUND_REQUIRED or
+  WINDOW_OBSCURED explain the focus change, call app.activate(), observe again, then retry. On
+  SYSTEM_INPUT_DISABLED keep using background window messages (or ask the person to enable system mouse and
+  keyboard in Settings → Computer Use). An unknown `cua` method means the reference is stale or incomplete:
+  call cua_get_api_reference again.
 - FreeHand's native backend does not implement application consent prompts; applications visible in this Windows
   session are available to the program.
 """

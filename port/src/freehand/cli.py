@@ -982,6 +982,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
             return 0
         print(f"{args.server} is not running in the background.", file=sys.stderr)
         return 1
+    spec_args = [str(item) for item in spec.get("args") or []]
+    if os.environ.get("FREEHAND_SESSION") and "cua" in spec_args and "serve" in spec_args:
+        try:                                   # a shared CUA daemon follows whichever session is calling it
+            session._atomic_write_json(auth.home() / "mcp" / "cua-session.json",
+                                       {"session": os.environ["FREEHAND_SESSION"]})
+        except OSError:
+            pass
     requested = getattr(args, "timeout", None)
     timeout = float(requested) if requested is not None else mcp.server_timeout(spec)
     if not (0 < timeout < float("inf")):

@@ -32,6 +32,10 @@ API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会�
 - **命令行与检查**：`freehand mcp add --builtin computer-use` 或 Web **设置 → MCP 服务 → 内置推荐 → 自动电脑操作**
   一键添加；`freehand cua probe` 查看能力、JS 运行时和当前应用；`freehand doctor` 显示原生后端、JS 运行时及预设状态。
 - **模型**：DeepSeek 服务预设默认模型更新为 `deepseek-flash`（DeepSeek-V4.1-Flash-1214）。
+- **后台操作、实时预览与虚拟指针**：原生后端默认通过后台窗口消息操作，不抢占焦点；**设置 → 自动电脑操作** 新增
+  「显示实时预览」「显示操作动画」「允许请求使用系统鼠标和键盘」三个开关。模型操作窗口时，会话右下方出现小窗实时
+  预览（约 0.7 秒刷新、仅读取目标窗口、不抢焦点），并显示虚拟指针与点击/滚动/拖拽/输入动画；关闭动画后指针直接
+  定位，关闭系统键鼠后 `systemInput` 为 false、全部输入走后台窗口消息。
 - **查看截图**：新增 `freehand image PATH...`，把 MCP 返回的截图按当前提供方的原生格式写入会话
   `transcript.json`，模型在下一轮即可看到；另附内置 `computer-use` 技能记录 FreeHand 侧调用流程。
 - **MCP 配置**：stdio 服务器可设置默认 `timeout`（秒）与持久守护进程的 `idle_s`，`freehand mcp tools` / `call`

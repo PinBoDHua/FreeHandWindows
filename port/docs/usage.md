@@ -199,7 +199,9 @@ freehand cua probe                  # capabilities, JavaScript runtime and runni
 ```
 
 The preset adds `freehand_cua`, a persistent `freehand cua serve` MCP server exposing `cua_get_api_reference`,
-`cua_run_code` and `cua_reset`. The backend reads windows through Windows UI Automation, captures windows as PNG and
+`cua_run_code` and `cua_reset`. **Settings → Computer Use** controls the live preview panel and virtual pointer
+with operation animations, and whether the model may use system mouse and keyboard input or stays on background
+window messages. The backend reads windows through Windows UI Automation, captures windows as PNG and
 sends background window messages or foreground `SendInput` mouse/keyboard events. `cua_run_code` programs run in a
 persistent Node.js worker — the desktop app uses its bundled Electron runtime automatically; a standalone CLI needs
 Node.js 22+ on `PATH` (or `FREEHAND_NODE`). Screenshots returned by MCP are saved to files; `freehand image PATH`

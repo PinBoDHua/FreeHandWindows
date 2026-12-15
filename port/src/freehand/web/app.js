@@ -6091,8 +6091,9 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
-              ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
+              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["computer", "Computer Use"],
+              ["skills", "Skills"], ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"],
+              ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
 const SETTINGS_HEADS = {
@@ -6102,6 +6103,7 @@ const SETTINGS_HEADS = {
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
+  computer: ["Computer Use", "How Freehand's native Windows desktop automation behaves while the model works."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
   workspaces: ["Workspaces", "Folders Freehand made so a conversation could work apart from your checkout."],
@@ -6385,6 +6387,25 @@ async function openSettings(tab = null, adding = null) {
         const limits = el("div", "settings-more");
         pane.append(limits);
         window.freehandWorkbench?.render("limits", limits);
+      },
+      computer() {
+        const v = data.values;
+        pane.append(el("h3", "", "Desktop automation"));
+        const save = (key, on) => post("/api/settings", {key, value: on});
+        pane.append(card("Live preview",
+          "While the model operates an application, show a small live preview window with a virtual pointer.",
+          toggle(v.computer_preview !== false, (on) => save("computer_preview", on), "Live preview")));
+        pane.append(card("Operation animations",
+          "Animate the virtual pointer for pointer actions. This adds a small delay and uses extra CPU; "
+          + "turn it off for faster execution.",
+          toggle(v.computer_animations !== false, (on) => save("computer_animations", on), "Operation animations")));
+        pane.append(card("Allow system mouse and keyboard",
+          "Allow the model to bring a window to the foreground and use the real system mouse and keyboard when "
+          + "background window messages are not enough. Background operations remain the default.",
+          toggle(v.computer_allow_system_input !== false, (on) => save("computer_allow_system_input", on),
+            "Allow system mouse and keyboard")));
+        pane.append(el("p", "lede", "Used by FreeHand's native Computer Use backend (freehand cua serve). "
+          + "The preview shows only the window the model is operating and never takes focus."));
       },
       mcp() {
         pane.append(el("h3", "", "Servers"));
@@ -7211,3 +7232,109 @@ window.addEventListener("hashchange", () => {
     loadOverview().catch(() => {});
   }, 3000);
 })();
+
+// ---- Computer Use live preview ------------------------------------------------------------------------------------
+const cuaPreviewState = { box: null, img: null, pointer: null, title: null, status: null, frame: null, seq: 0,
+  session: null, dismissed: null, busy: false };
+const CUA_GESTURES = { click: "Clicking", invoke: "Invoking control", action: "Action", setValue: "Setting value",
+  move: "Moving pointer", drag: "Dragging", scroll: "Scrolling", type: "Typing", paste: "Pasting", key: "Pressing key",
+  keyDown: "Key down", keyUp: "Key up", mouseDown: "Mouse down", mouseUp: "Mouse up", select: "Selecting",
+  observe: "Reading window", screenshot: "Capturing window" };
+
+function buildCuaPreview() {
+  if (cuaPreviewState.box) return;
+  const box = el("aside", "cua-preview");
+  box.id = "cua-preview";
+  box.hidden = true;
+  box.setAttribute("aria-label", "Computer Use preview");
+  const header = el("header");
+  const dot = el("span", "cua-preview-dot");
+  const title = el("span", "cua-preview-title");
+  const close = el("button", "cua-preview-close");
+  close.type = "button";
+  close.setAttribute("aria-label", "Hide preview");
+  close.textContent = "×";
+  close.addEventListener("click", () => {
+    cuaPreviewState.dismissed = view.session;
+    box.hidden = true;
+  });
+  header.append(dot, title, close);
+  const stage = el("div", "cua-preview-stage");
+  const img = el("img");
+  img.alt = "";
+  img.decoding = "async";
+  const pointer = el("div", "cua-preview-pointer");
+  pointer.hidden = true;
+  pointer.append(el("span", "cua-preview-ring"), el("span", "cua-preview-arrow"));
+  stage.append(img, pointer);
+  const status = el("div", "cua-preview-status");
+  box.append(header, stage, status);
+  document.body.append(box);
+  Object.assign(cuaPreviewState, { box, img, pointer, title, status });
+}
+
+function updateCuaPreview(data, sid) {
+  buildCuaPreview();
+  const s = cuaPreviewState;
+  if (s.dismissed === sid) { s.box.hidden = true; return; }
+  if (s.session !== sid) { s.session = sid; s.frame = null; s.seq = 0; }
+  s.box.hidden = false;
+  s.box.classList.toggle("animations", Boolean(data.animations));
+  s.title.textContent = data.app ? `${data.app} — ${data.title || ""}` : (data.title || "Computer Use");
+  s.title.title = data.title || "";
+  if (data.has_frame && data.frame !== s.frame) {
+    s.frame = data.frame;
+    s.img.src = authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview/frame?v=`
+      + encodeURIComponent(data.frame));
+  } else if (!data.has_frame) s.img.removeAttribute("src");
+  const p = data.pointer;
+  if (p && data.width && data.height) {
+    s.pointer.hidden = false;
+    s.pointer.style.left = `${(Number(p.x) / data.width) * 100}%`;
+    s.pointer.style.top = `${(Number(p.y) / data.height) * 100}%`;
+    const gesture = String(p.gesture || "move");
+    let label = CUA_GESTURES[gesture] || "Operating";
+    if (p.key) label += ` ${p.key}`;
+    if (p.button && gesture === "click") label += ` · ${p.button}${p.count > 1 ? " ×2" : ""}`;
+    s.status.textContent = label;
+    if (p.seq !== s.seq) {
+      s.seq = p.seq;
+      s.pointer.classList.remove("pulse-click", "pulse-action");
+      void s.pointer.offsetWidth;
+      if (/^(click|invoke|action|scroll|drag|mouseDown)$/.test(gesture)) {
+        s.pointer.classList.add(gesture === "click" || gesture === "mouseDown" ? "pulse-click" : "pulse-action");
+      }
+    }
+  } else {
+    s.pointer.hidden = true;
+    s.status.textContent = "Watching window";
+  }
+}
+
+function hideCuaPreview() {
+  if (cuaPreviewState.box) cuaPreviewState.box.hidden = true;
+}
+
+async function pollCuaPreview() {
+  const sid = view.session;
+  if (!sid || document.hidden) {
+    if (!sid) hideCuaPreview();
+    return;
+  }
+  if (cuaPreviewState.busy) return;
+  cuaPreviewState.busy = true;
+  try {
+    const response = await fetch(authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview`),
+      { cache: "no-store" });
+    if (!response.ok) { hideCuaPreview(); return; }
+    const data = await response.json();
+    if (view.session !== sid) { hideCuaPreview(); return; }
+    if (!data || !data.active || !data.enabled) { hideCuaPreview(); return; }
+    updateCuaPreview(data, sid);
+  } catch (_error) {
+    hideCuaPreview();
+  } finally {
+    cuaPreviewState.busy = false;
+  }
+}
+setInterval(() => { void pollCuaPreview(); }, 550);

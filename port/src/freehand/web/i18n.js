@@ -275,6 +275,30 @@
     "Core reference": "核心参考", "Documentation": "文档检索", "Browser automation": "浏览器自动化",
     "Computer Use": "自动电脑操作", "Web search": "网页搜索", "Developer platforms": "开发平台",
   });
+  Object.assign(zh, {
+    "Computer Use": "自动电脑操作", "Computer Use preview": "自动电脑操作预览", "Hide preview": "隐藏预览",
+    "Desktop automation": "桌面自动化", "Live preview": "显示实时预览",
+    ["While the model operates an application, show a small live preview window with a virtual pointer."]:
+      "智能体自动化操作应用时，在 Freehand 中显示窗口实时预览。",
+    "Operation animations": "显示操作动画",
+    ["Animate the virtual pointer for pointer actions. This adds a small delay and uses extra CPU; "
+      + "turn it off for faster execution."]:
+      "为虚拟指针显示动画效果。这会给指针操作增加一定延迟并占用额外性能开销，关闭可获得更快的执行速度。",
+    "Allow system mouse and keyboard": "允许请求使用系统鼠标和键盘",
+    ["Allow the model to bring a window to the foreground and use the real system mouse and keyboard when "
+      + "background window messages are not enough. Background operations remain the default."]:
+      "允许智能体在需要时将窗口切到前台并使用系统鼠标和键盘；后台操作仍使用窗口消息。",
+    ["Used by FreeHand's native Computer Use backend (freehand cua serve). The preview shows only the window "
+      + "the model is operating and never takes focus."]:
+      "用于 FreeHand 原生自动电脑操作后端（freehand cua serve）。预览只显示模型正在操作的窗口，不会抢占焦点。",
+    ["How Freehand's native Windows desktop automation behaves while the model works."]:
+      "FreeHand 原生 Windows 自动电脑操作在模型工作时的行为。",
+    "Clicking": "点击中", "Invoking control": "触发控件", "Action": "执行操作", "Setting value": "设置数值",
+    "Moving pointer": "移动指针", "Dragging": "拖拽中", "Scrolling": "滚动中", "Typing": "输入中",
+    "Pasting": "粘贴中", "Pressing key": "按键中", "Key down": "按下按键", "Key up": "松开按键",
+    "Mouse down": "按下鼠标", "Mouse up": "松开鼠标", "Selecting": "选择文本", "Reading window": "读取窗口",
+    "Capturing window": "截取窗口", "Watching window": "监视窗口", "Operating": "操作中",
+  });
   Object.assign(zh, { "No conversations yet": "还没有会话", "No sessions yet": "还没有会话", "High": "高",
     "Medium": "中", "Low": "低", "Minimal": "最低", "Max": "最高", "Extra high": "极高" });
   // What a walk through every page in Chinese still found in English: page bodies, tooltips, the pickers.
@@ -563,9 +587,9 @@
   // Once a turn folds, its file count and footer live inside the answer. Leave the rest of the answer alone.
   const skip = node => node.closest(excluded)
     || (node.closest("#log .say") && !node.closest(".say > .note.changed, .say > .foot"));
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
-    + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
-    + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
+  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#cua-preview,"
+    + "#log .welcome,#log details.work > summary,#log .turn > summary,#log .retry-status,"
+    + "#log .transport-warning,#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   const attributes = ["placeholder", "aria-label", "title"];
   const labeled = "[placeholder],[aria-label],[title]";
   function update(regions) {

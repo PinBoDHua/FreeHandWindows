@@ -711,3 +711,55 @@ def test_builtin_mcp_and_skill_catalogs_install_from_settings(client, chrome_pag
     assert "pdf" in [s["name"] for s in session.skills(client.hub.cwd, project=False)]
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
     assert not chrome_page.exceptions
+
+
+def test_computer_use_settings_and_live_preview_panel(client, chrome_page):
+    import base64
+    import time as _time
+    sid = create(client)
+    start(chrome_page, client, sid)
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6"
+                           "kgAAAABJRU5ErkJggg==")
+    cdir = client.hub.controller(sid).dir / "cua"
+    cdir.mkdir(exist_ok=True)
+    (cdir / "preview.png").write_bytes(png)
+    meta = {"active": True, "enabled": True, "app": "notepad", "title": "Demo Doc", "windowId": "42",
+            "width": 1000, "height": 500, "frame": 1, "updated": _time.time(), "animations": True,
+            "pointer": {"x": 250, "y": 100, "gesture": "click", "seq": 1, "count": 1, "button": "left"}}
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for("Boolean(document.querySelector('#cua-preview'))"
+                         " && !document.querySelector('#cua-preview').hidden")
+    title = chrome_page.eval("document.querySelector('#cua-preview .cua-preview-title').textContent")
+    assert title.startswith("notepad")
+    assert chrome_page.eval("document.querySelector('#cua-preview').classList.contains('animations')")
+    assert chrome_page.eval("document.querySelector('#cua-preview .cua-preview-pointer').style.left") == "25%"
+    assert chrome_page.eval("document.querySelector('#cua-preview img').complete")
+    assert "Clicking" in chrome_page.eval("document.querySelector('#cua-preview .cua-preview-status').textContent")
+
+    # Operation animations off: the panel loses its animation class on the next poll.
+    meta.update({"frame": 2, "updated": _time.time(), "animations": False})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for("!document.querySelector('#cua-preview').classList.contains('animations')")
+
+    # Settings → Computer Use exposes the three switches and saves the global preference.
+    chrome_page.eval("void openSettings('computer')")
+    pane = "document.querySelector('dialog.settings .pane')"
+    chrome_page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Operation animations')")
+    text = chrome_page.eval(f"{pane}.textContent")
+    assert "Live preview" in text and "Allow system mouse and keyboard" in text
+    chrome_page.eval("[...document.querySelectorAll('dialog.settings .pane .card')]"
+                     ".find(c => c.querySelector('b')?.textContent === 'Operation animations')"
+                     ".querySelector('.switch').click()")
+    wait_until(lambda: session.load_settings().get("computer_animations") is False,
+               what="the Computer Use animation switch to be saved")
+    chrome_page.eval("[...document.querySelectorAll('dialog.settings .pane .card')]"
+                     ".find(c => c.querySelector('b')?.textContent === 'Allow system mouse and keyboard')"
+                     ".querySelector('.switch').click()")
+    wait_until(lambda: session.load_settings().get("computer_allow_system_input") is False,
+               what="the system input switch to be saved")
+
+    # Turning live preview off hides the panel and the endpoint reports it disabled.
+    session.save_setting("computer_preview", False)
+    chrome_page.wait_for("document.querySelector('#cua-preview').hidden")
+    assert client.request(f"/api/sessions/{sid}/cua-preview")[1]["active"] is False
+    assert not chrome_page.exceptions

@@ -271,3 +271,93 @@ def test_native_cua_mcp_protocol_and_persistent_runner():
         assert failed["result"]["isError"] is True and "boom" in failed["result"]["content"][0]["text"]
     finally:
         runner.close()
+
+
+def test_native_cua_preview_publisher_follows_settings(tmp_path, monkeypatch):
+    from freehand.cua import preview, winapi
+    session_dir = tmp_path / "sess"
+    session_dir.mkdir()
+    (session_dir / "transcript.json").write_text('{"items": []}', encoding="utf-8")
+    monkeypatch.setenv("FREEHAND_SESSION", str(session_dir))
+    session.save_setting("computer_animations", False)
+    session.save_setting("computer_allow_system_input", False)
+    info = lambda _data: {"rect": (100, 200, 800, 600), "title": "Demo Window", "hwnd": 77}
+    publisher = preview.PreviewPublisher(info)
+    monkeypatch.setattr(winapi, "capture_window", lambda hwnd: {"png": PNG, "width": 800, "height": 600})
+    data = {"hwnd": 77, "exe": "C:/apps/demo.exe"}
+    try:
+        publisher.update(data, (300, 400), "click", extra={"count": 2}, capture=True)
+        meta = json.loads((session_dir / "cua" / "preview.json").read_text(encoding="utf-8"))
+        assert meta["active"] is True and meta["title"] == "Demo Window" and meta["app"] == "demo"
+        assert meta["width"] == 800 and meta["height"] == 600 and meta["animations"] is False
+        assert meta["pointer"]["x"] == 200 and meta["pointer"]["y"] == 200
+        assert meta["pointer"]["gesture"] == "click" and meta["pointer"]["count"] == 2 and meta["frame"] == 1
+        assert (session_dir / "cua" / "preview.png").read_bytes() == PNG
+
+        session.save_setting("computer_animations", True)
+        publisher._settings_at = 0.0
+        publisher.update(data, (350, 450), "move", capture=False)
+        meta2 = json.loads((session_dir / "cua" / "preview.json").read_text(encoding="utf-8"))
+        assert meta2["animations"] is True and meta2["pointer"]["gesture"] == "move"
+        assert meta2["pointer"]["x"] == 250 and meta2["pointer"]["y"] == 250
+
+        session.save_setting("computer_preview", False)
+        publisher._settings_at = 0.0
+        publisher.update(data, (10, 10), "click", capture=True)
+        meta3 = json.loads((session_dir / "cua" / "preview.json").read_text(encoding="utf-8"))
+        assert meta3["pointer"]["x"] == 250 and meta3["pointer"]["gesture"] == "move"
+    finally:
+        publisher.close()
+    meta4 = json.loads((session_dir / "cua" / "preview.json").read_text(encoding="utf-8"))
+    assert meta4["active"] is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Computer Use backend is Windows only")
+def test_native_cua_capabilities_reflect_system_input_setting():
+    from freehand.cua.backend import Backend
+    session.save_setting("computer_allow_system_input", False)
+    backend = Backend()
+    try:
+        assert backend.capabilities()["systemInput"] is False
+        session.save_setting("computer_allow_system_input", True)
+        backend.preview._settings_at = 0.0
+        assert backend.capabilities()["systemInput"] is True
+    finally:
+        backend.close()
+
+
+def test_cua_preview_endpoint_and_settings_round_trip(tmp_path):
+    import time as _time
+    from test_server import Client
+    client = Client(tmp_path / "project")
+    try:
+        status, data = client.request("/api/settings")
+        assert status == 200
+        assert {"computer_preview", "computer_animations", "computer_allow_system_input"} <= set(data["values"])
+        assert client.request("/api/settings", {"key": "computer_preview", "value": False})[0] == 200
+        assert session.load_settings()["computer_preview"] is False
+        assert client.request("/api/settings", {"key": "computer_preview", "value": "yes"})[0] == 400
+
+        root = session.sessions_dir() / "s1" / "cua"
+        root.mkdir(parents=True)
+        (root / "preview.png").write_bytes(PNG)
+        meta = {"active": True, "updated": _time.time(), "app": "notepad", "title": "Doc", "windowId": "1",
+                "width": 100, "height": 50, "frame": 1, "animations": True,
+                "pointer": {"x": 10, "y": 20, "gesture": "click", "seq": 1}}
+        (root / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+        status, data = client.request("/api/sessions/s1/cua-preview")
+        assert status == 200 and data["active"] is False and data["enabled"] is False
+
+        assert client.request("/api/settings", {"key": "computer_preview", "value": True})[0] == 200
+        status, data = client.request("/api/sessions/s1/cua-preview")
+        assert status == 200 and data["active"] is True and data["enabled"] is True
+        assert data["title"] == "Doc" and data["has_frame"] is True and data["pointer"]["x"] == 10
+        headers, raw = client.raw("/api/sessions/s1/cua-preview/frame")
+        assert raw == PNG and headers.get("Content-Type") == "image/png"
+
+        meta["updated"] = 1.0
+        (root / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+        assert client.request("/api/sessions/s1/cua-preview")[1]["active"] is False
+        assert client.request("/api/sessions/../escape/cua-preview")[0] in (400, 404)
+    finally:
+        client.close()

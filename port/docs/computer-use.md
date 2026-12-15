@@ -122,6 +122,25 @@ let the model edit `transcript.json` as its system prompt describes. `freehand i
 session's current provider format and accepts several paths in one message. Remove old screenshots from
 `transcript.json` when they are no longer useful: each stays in the model's context until removed.
 
+## Settings and live preview
+
+**Settings → Computer Use** has three switches (stored at the top level of `~/.freehand/config.json`; unset means
+on, matching DeepSeek Harness):
+
+| UI switch | `config.json` | Effect |
+|---|---|---|
+| Live preview | `computer_preview` | While the model operates a window, FreeHand shows a small live preview panel over the conversation: the target window's latest frame, a virtual pointer and the current action. |
+| Operation animations | `computer_animations` | Animate the virtual pointer for clicks, drags, scrolling and UI Automation actions. Turning it off makes pointer updates jump instead of animating and removes the click ripple. |
+| Allow system mouse and keyboard | `computer_allow_system_input` | When on (default), once a window is foreground the backend may use real `SendInput` mouse/keyboard events. When off, `cua.getCapabilities().systemInput` is false and all input stays on the background window-message route; foreground `toggleMouse` or system-input operations fail with `SYSTEM_INPUT_DISABLED`. |
+
+The preview panel is written by the native backend under the active session's `cua/` directory (`preview.json` and
+`preview.png`) and served by `freehand web`/the desktop app at `/api/sessions/<id>/cua-preview`; the page polls it
+while a conversation is open and hides the panel when the preview setting is off, the preview is outdated or the
+session is idle. The preview refreshes continuously during active operations (every ~0.7 s), reads only the selected
+window's pixels, takes no focus and does not affect automation if capture fails. The close button hides it for that
+conversation; turn **Live preview** off to disable it everywhere. In the terminal interface the preview panel is not
+drawn, but settings and pointer metadata still apply.
+
 ## How the session behaves
 
 - **Persistent connection.** The preset sets `persistent: true`. One `freehand cua serve` process stays alive
@@ -133,8 +152,9 @@ session's current provider format and accepts several paths in one message. Remo
 - **Long calls.** The preset sets `timeout: 600`; `freehand mcp call` and `tools` use it when `--timeout` is not
   given. `cua_run_code`'s own `timeoutMs` defaults to 120000 ms and is capped at 600000 ms. A program that exceeds
   its budget is stopped and the program environment is reset (retained variables are lost).
-- **Background and foreground input.** When the target window is not foreground, mouse and keyboard events are
-  posted to the window and its child controls without taking focus. Some controls ignore posted input (background
+- **Background and foreground input.** When the target window is not foreground (or system mouse and keyboard input
+  is disabled in Settings), mouse and keyboard events are posted to the window and its child controls without
+  taking focus. Some controls ignore posted input (background
   Ctrl+V and clicks on WinForms buttons are common examples; only listed UIA patterns work reliably in the
   background). If an action changed nothing, call `app.activate()` (or `window.activate()`), observe again and
   retry; a foreground window receives real `SendInput` events and the system pointer.

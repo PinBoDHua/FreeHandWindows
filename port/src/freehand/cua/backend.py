@@ -11,6 +11,7 @@ from typing import Any
 
 from freehand.cua import winapi
 from freehand.cua.errors import CuaError, coded
+from freehand.cua.preview import PreviewPublisher
 from freehand.cua.uia import UiaClient
 
 TREE_LINE = re.compile(r"^\s*(\S+)\s+\[([^\]]+)\]")
@@ -70,6 +71,7 @@ class Backend:
         self.held_keys: list[tuple[int, int]] = []
         self.held_buttons: list[tuple[str, int]] = []
         self.next_id = 0
+        self.preview = PreviewPublisher(self._window_info)
 
     # ---- plumbing ------------------------------------------------------------------------------------------------- #
     def _new_handle(self, data: dict[str, Any]) -> str:
@@ -139,7 +141,8 @@ class Backend:
         return {
             "platform": "windows",
             "permissions": {"accessibility": True, "screenRecording": True},
-            "appLevelAccessibility": False, "systemInput": True, "keyboard": ["window"],
+            "appLevelAccessibility": False, "systemInput": self.preview.settings()["allow_system_input"],
+            "keyboard": ["window"],
             "sessionLocked": winapi.is_session_locked(),
             "methods": ["getCapabilities", "listApps", "findApps", "getState", "getApp", "getWindows", "getWindow",
                         "show", "activate", "getAccessibilityTree", "getScreenshot", "getActionSchema",
@@ -282,6 +285,7 @@ class Backend:
         self._app_state(data)["snapshot"] = {"window": int(data["hwnd"]), "elements": ids}
         info = self._window_info(data)
         self.observations[int(data["hwnd"])] = {"kind": "tree", "rect": info["rect"]}
+        self.preview.update(data, capture=True)
         if reply.get("truncated"):
             text += f"\n…[tree truncated after {reply.get('count', len(ids))} elements; use maxElements/maxDepth]"
         return text
@@ -290,6 +294,14 @@ class Backend:
         info = self._uia_reply("info", data, elementId=element_id)
         bounds = info.get("bounds") or [0, 0, 0, 0]
         return tuple(int(v) for v in (list(bounds) + [0, 0, 0, 0])[:4])  # type: ignore[return-value]
+
+    def _preview_element(self, data: dict[str, Any], element_id: str, gesture: str) -> None:
+        try:
+            ex, ey, ew, eh = self._element_rect(data, element_id)
+            if ew > 0 and eh > 0:
+                self.preview.update(data, (ex + ew // 2, ey + eh // 2), gesture)
+        except Exception:  # noqa: BLE001 -- preview must never interrupt automation
+            pass
 
     def _point_from_target(self, data: dict[str, Any], target: Any, options: dict[str, Any]) -> tuple[int, int]:
         hwnd = int(data["hwnd"])
@@ -353,6 +365,7 @@ class Backend:
         if method == "invoke":
             element_id = self._validate_element(data, args[0] if args else None)
             self._check_session()
+            self._preview_element(data, element_id, "invoke")
             reply = self._uia_reply("invoke", data, elementId=element_id)
             return {"dispatched": bool(reply.get("dispatched"))}
         if method == "performAction":
@@ -361,6 +374,7 @@ class Backend:
             element_id = self._validate_element(data, args[0])
             argument = args[2] if len(args) > 2 else None
             self._check_session()
+            self._preview_element(data, element_id, "action")
             reply = self._uia_reply("perform_action", data, elementId=element_id, action=args[1],
                                     argument=argument)
             return {"dispatched": bool(reply.get("dispatched", True))}
@@ -369,6 +383,7 @@ class Backend:
                 raise coded("INVALID_ARGUMENT", "setValue(elementId, value) needs a value")
             element_id = self._validate_element(data, args[0])
             self._check_session()
+            self._preview_element(data, element_id, "setValue")
             self._uia_reply("set_value", data, elementId=element_id, value=args[1])
             return {"dispatched": True}
         if method == "selectText":
@@ -377,6 +392,7 @@ class Backend:
             element_id = self._validate_element(data, args[0])
             options = args[2] if len(args) > 2 and isinstance(args[2], dict) else {}
             self._check_session()
+            self._preview_element(data, element_id, "select")
             self._uia_reply("select_text", data, elementId=element_id, text=args[1], options=options)
             return {"dispatched": True}
         if method == "click":
@@ -408,6 +424,7 @@ class Backend:
         image_id = f"img{self.next_id}"
         self.images[image_id] = {"png": capture["png"], "width": capture["width"], "height": capture["height"]}
         self.observations[hwnd] = {"kind": "screenshot", "rect": win["rect"]}
+        self.preview.update(data, existing={"png": capture["png"]})
         return _handle_ref(image_id, "image", attachmentId=image_id, width=capture["width"],
                            height=capture["height"], path="")
 
@@ -441,6 +458,10 @@ class Backend:
     def _is_foreground(hwnd: int) -> bool:
         return winapi.foreground_window() == int(hwnd) and winapi.window_visible(hwnd)
 
+    def _use_foreground(self, hwnd: int) -> bool:
+        """Foreground SendInput is used only when the person allows system input and the window is foreground."""
+        return self.preview.settings()["allow_system_input"] and self._is_foreground(hwnd)
+
     def _click(self, data: dict[str, Any], args: list[Any]) -> dict[str, Any]:
         if not args:
             raise coded("INVALID_ARGUMENT", "click(target, options?) needs a target")
@@ -453,8 +474,9 @@ class Backend:
         hwnd = int(data["hwnd"])
         cx, cy = self._point_from_target(data, args[0], options)
         self._check_session()
-        if self._is_foreground(hwnd):
-            sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        self.preview.update(data, (sx, sy), "click", extra={"count": int(count), "button": button})
+        if self._use_foreground(hwnd):
             winapi.foreground_mouse_click(sx, sy, button, int(count), modifiers)
         else:
             point = winapi.child_at_client_point(hwnd, cx, cy)
@@ -469,8 +491,9 @@ class Backend:
         hwnd = int(data["hwnd"])
         cx, cy = self._point_from_target(data, args[0], options)
         self._check_session()
-        if self._is_foreground(hwnd):
-            sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        self.preview.update(data, (sx, sy), "move")
+        if self._use_foreground(hwnd):
             winapi.foreground_mouse_move(sx, sy)
             return {"dispatched": True, "foregroundChanged": None, "hoverRoute": "system-pointer",
                     "systemPointerMoved": True}
@@ -485,6 +508,8 @@ class Backend:
         if direction not in ("down", "up"):
             raise coded("INVALID_ARGUMENT", "direction must be down or up")
         hwnd = int(data["hwnd"])
+        if not self.preview.settings()["allow_system_input"]:
+            raise coded("SYSTEM_INPUT_DISABLED", "System mouse input is disabled in Settings → Computer Use")
         if not self._is_foreground(hwnd):
             raise coded("FOREGROUND_REQUIRED", "toggleMouse needs the window in the foreground; call app.activate()")
         point = winapi.POINT()
@@ -493,6 +518,7 @@ class Backend:
         root = int(winapi.user32.GetAncestor(found, winapi.GA_ROOT) or 0) if found else 0
         if root != hwnd:
             raise coded("WINDOW_OBSCURED", "The pointer is not over the selected window")
+        self.preview.update(data, (point.x, point.y), "mouseDown" if direction == "down" else "mouseUp")
         winapi.foreground_mouse_button(button, direction == "down")
         if direction == "down":
             self.held_buttons.append((button, hwnd))
@@ -514,8 +540,9 @@ class Backend:
         hwnd = int(data["hwnd"])
         cx, cy = self._point_from_target(data, point, options)
         self._check_session()
-        if self._is_foreground(hwnd):
-            sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        sx, sy = winapi.client_to_screen(hwnd, cx, cy)
+        self.preview.update(data, (sx, sy), "scroll", extra={"dx": dx, "dy": dy})
+        if self._use_foreground(hwnd):
             winapi.foreground_wheel(sx, sy, dx, dy)
         else:
             target = winapi.child_at_client_point(hwnd, cx, cy)[0]
@@ -531,9 +558,10 @@ class Backend:
         x1, y1 = self._point_from_target(data, args[0], options)
         x2, y2 = self._point_from_target(data, args[1], options)
         self._check_session()
-        if self._is_foreground(hwnd):
-            sx1, sy1 = winapi.client_to_screen(hwnd, x1, y1)
-            sx2, sy2 = winapi.client_to_screen(hwnd, x2, y2)
+        sx1, sy1 = winapi.client_to_screen(hwnd, x1, y1)
+        sx2, sy2 = winapi.client_to_screen(hwnd, x2, y2)
+        self.preview.update(data, (sx1, sy1), "drag", extra={"dx": sx2 - sx1, "dy": sy2 - sy1})
+        if self._use_foreground(hwnd):
             winapi.foreground_mouse_move(sx1, sy1)
             winapi.foreground_mouse_button(button, True)
             for step in range(1, 9):
@@ -560,7 +588,8 @@ class Backend:
             raise coded("INVALID_ARGUMENT", "typeText text is too long; use paste() for large blocks")
         hwnd = int(data["hwnd"])
         self._check_session()
-        if self._is_foreground(hwnd):
+        self.preview.update(data, gesture="type")
+        if self._use_foreground(hwnd):
             winapi.foreground_text(text)
         else:
             winapi.post_text(hwnd, text, target=self.focus_targets.get(hwnd))
@@ -572,11 +601,12 @@ class Backend:
         text = args[0]
         hwnd = int(data["hwnd"])
         self._check_session()
+        self.preview.update(data, gesture="paste")
         try:
             winapi.set_clipboard_text(text)
         except RuntimeError as exc:
             raise CuaError(str(exc)) from None
-        if self._is_foreground(hwnd):
+        if self._use_foreground(hwnd):
             winapi.foreground_key(0x56, ["ctrl"])
         else:
             try:
@@ -601,7 +631,8 @@ class Backend:
         except winapi.InputError as exc:
             raise CuaError(str(exc)) from None
         self._check_session()
-        if self._is_foreground(hwnd):
+        self.preview.update(data, gesture="key", extra={"key": args[0]})
+        if self._use_foreground(hwnd):
             winapi.foreground_key(vk, mods)
         else:
             target = self.focus_targets.get(hwnd)
@@ -619,7 +650,9 @@ class Backend:
         except winapi.InputError as exc:
             raise CuaError(str(exc)) from None
         self._check_session()
-        if self._is_foreground(hwnd):
+        self.preview.update(data, gesture="key" + ("Down" if direction == "down" else "Up"),
+                            extra={"key": key})
+        if self._use_foreground(hwnd):
             winapi.foreground_key_event(vk, direction)
             mode = "foreground"
         else:
@@ -636,6 +669,8 @@ class Backend:
 
     # ---- teardown ------------------------------------------------------------------------------------------------ #
     def reset_state(self) -> None:
+        if self.preview is not None:
+            self.preview.close()
         for hwnd, vk in list(self.held_keys):
             try:
                 mode = getattr(self, "_held_modes", {}).get((hwnd, vk), "background")

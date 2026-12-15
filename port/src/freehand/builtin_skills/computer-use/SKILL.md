@@ -72,6 +72,9 @@ the screen. FreeHand's native backend runs inside the Windows session; it does n
 
 ## Notes
 
+- `capabilities.systemInput: false` means the person turned off **Allow system mouse and keyboard** in Settings →
+  Computer Use. Keep using background window messages; `toggleMouse` and foreground-only operations fail with
+  `SYSTEM_INPUT_DISABLED`.
 - `sessionLocked: true` or `SESSION_LOCKED` means the Windows desktop is locked; stop UI actions and ask the person
   to unlock it.
 - `STALE_SNAPSHOT` or `SCREENSHOT_REQUIRED` means read the accessibility tree or take a fresh screenshot before
