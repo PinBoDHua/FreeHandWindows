@@ -1081,6 +1081,25 @@ def cmd_image(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cua(args: argparse.Namespace) -> int:
+    """Native Windows Computer Use: `serve` runs the MCP stdio server; `probe` lists capabilities and apps."""
+    from freehand.cua.server import probe, serve
+    if args.action == "probe":
+        info = probe()
+        if args.json:
+            print(json.dumps(info, ensure_ascii=False, indent=1))
+            return 0
+        caps = info["capabilities"]
+        print(f"platform: {caps.get('platform')}  session locked: {caps.get('sessionLocked')}")
+        print(f"js runtime: {info.get('runtime') or 'not found'}")
+        apps = info.get("apps") or []
+        print(f"applications: {len(apps)}")
+        for app in apps:
+            print(f"  {app['displayName']}  {app['id']}")
+        return 0
+    return serve()
+
+
 def cmd_acp(args: argparse.Namespace) -> int:
     from freehand import acp
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
@@ -1300,26 +1319,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         clip = ("osascript" if sys.platform == "darwin"
                 else shutil.which("wl-paste") or shutil.which("xclip") or "none")
     row(True, "tools", f"editor={editor}, clipboard={clip}, node={'yes' if host.path_executable('node') else 'no'}")
-    # Computer Use is optional: DeepSeek Harness's dsh serves `dsh --profile cua-mcp` for the dsh_cua preset.
-    dsh = host.find_program("dsh")
-    if dsh:
-        try:
-            said = subprocess.run([dsh, "--version"], capture_output=True, text=True, encoding="utf-8",
-                                  errors="replace", timeout=5).stdout.strip().splitlines()
-            version = said[0].strip() if said else ""
-        except (OSError, subprocess.SubprocessError):
-            version = ""
-        if version:
-            from freehand import builtins as builtin_catalog, mcp as mcp_client
-            installed = builtin_catalog.mcp_installed_name(mcp_client.servers(session.load_settings()),
-                                                           "computer-use")
-            state = (f"configured as {installed}" if installed
-                     else "available — `freehand mcp add --builtin computer-use`")
-            row(True, "computer use", f"dsh {version} ({state})")
+    # Computer Use is optional: FreeHand's native Windows backend needs a JavaScript runtime for cua_run_code.
+    if sys.platform == "win32":
+        from freehand import builtins as builtin_catalog, mcp as mcp_client
+        from freehand.cua.server import find_node
+        runtime = find_node()
+        installed = builtin_catalog.mcp_installed_name(mcp_client.servers(session.load_settings()),
+                                                       "computer-use")
+        state = (f"configured as {installed}" if installed
+                 else "add with `freehand mcp add --builtin computer-use`")
+        if runtime:
+            row(True, "computer use", f"native Windows backend, JS runtime {Path(runtime[0]).name} ({state})")
         else:
-            row(None, "computer use", "dsh found but --version gave no answer")
+            row(None, "computer use", f"native backend; Node.js 22+ not found ({state})")
     else:
-        row(None, "computer use", "not available (optional; install DeepSeek Harness for dsh)")
+        row(None, "computer use", "native Windows backend only; see `freehand cua` on Windows")
     if sys.platform == "win32":
         working = False
         if host.conpty_supported():
@@ -1677,6 +1691,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("paths", nargs="+", metavar="PATH")
     p.add_argument("--session", help="session directory (default: $FREEHAND_SESSION)")
     p.set_defaults(func=cmd_image)
+    p = sub.add_parser("cua", help="native Windows Computer Use: `serve` (MCP stdio, used by the preset) or `probe`")
+    p.add_argument("action", nargs="?", choices=["serve", "probe"], default="serve")
+    p.add_argument("--json", action="store_true", help="with probe: print capabilities and applications as JSON")
+    p.set_defaults(func=cmd_cua)
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")

@@ -172,18 +172,21 @@ server intentionally, configure its full path. Freehand omits command arguments 
 
 ## Computer Use
 
-The built-in `computer-use` MCP preset runs DeepSeek Harness's `dsh --profile cua-mcp` server, which on Windows is
-the `dsh.cmd` shim installed by the DeepSeek Harness desktop app (or a specific executable you configure). FreeHand
-resolves that shim through `PATH` and `PATHEXT`; the preset keeps one persistent connection so `cua_run_code`
-programs retain their variables and App/Window objects, and sets `DSH_CUA_CONSENT=allow` because FreeHand cannot
-answer MCP elicitation requests. `freehand doctor` shows the `dsh` version it finds and whether the preset is added;
-`freehand mcp stop dsh_cua` ends the connection.
+FreeHand ships a native Windows Computer Use backend (`freehand cua serve`, used by the built-in `computer-use`
+MCP preset as `freehand_cua`); DeepSeek Harness is not required. Window discovery uses the Win32 window manager,
+accessibility trees come from a persistent Windows PowerShell UI Automation helper, screenshots use `PrintWindow`
+with a screen `BitBlt` fallback, and input uses posted window messages in the background or `SendInput` once the
+window is foreground. `freehand cua probe` shows the detected capabilities, JavaScript runtime and applications;
+`freehand doctor` reports whether the Node/Electron runtime and preset are ready.
 
-DeepSeek's Windows computer-use provider supports native Windows 11 x64 (not WSL) and needs the desktop app to
-provide its helper, an unlocked interactive desktop, and Windows Graphics Capture for screenshots. A locked screen
-or UAC prompt blocks it. Screenshots returned through MCP are saved to temporary files; `freehand image PATH` adds
-them to the current session's transcript for the model to view. See [computer-use.md](computer-use.md) for setup,
-limits and troubleshooting.
+`cua_run_code` runs TypeScript/JavaScript in a persistent Node.js worker. The desktop app automatically uses its
+bundled Electron runtime (`D:\FreeHand\Freehand.exe` run as Node); a standalone CLI needs Node.js 22+ on `PATH`
+or `FREEHAND_NODE`. The persistent MCP daemon keeps one connection so `cua_run_code` variables and App/Window
+objects survive between calls; `freehand mcp stop freehand_cua` ends it. Screenshots returned through MCP are saved
+to temporary files; `freehand image PATH` adds them to the current session's transcript for the model to view.
+A locked screen, UAC prompt or WSL blocks native computer use; UI Automation coverage depends on the application
+and Windows build (some controls expose only names and bounds, so the model clicks them by element id). See
+[computer-use.md](computer-use.md) for setup, limits and troubleshooting.
 
 ## Desktop app
 

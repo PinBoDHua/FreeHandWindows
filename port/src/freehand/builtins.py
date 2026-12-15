@@ -109,18 +109,17 @@ MCP_CATALOG: list[dict[str, Any]] = [
         "spec": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest"]},
     },
     {
-        "id": "computer-use", "name": "dsh_cua", "title": "Computer Use", "category": "computer",
-        "description": "Observe and operate desktop applications through DeepSeek Harness Computer Use: read the "
-                       "screen, click, type, scroll and drag with DeepSeek-V4.1-Flash-1214 or later.",
-        "zh": "通过 DeepSeek Harness 自动电脑操作桌面应用：读取屏幕、点击、输入、滚动和拖拽，支持 "
-              "DeepSeek-V4.1-Flash-1214 及更新模型。",
-        "repo": "https://github.com/deepseek-ai/deepseek-harness",
-        "requires": ["DeepSeek Harness (dsh 0.3.0-rc2+)", "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"], "env": [],
-        # A persistent connection keeps the CUA program environment and its App/Window objects alive between calls.
-        # FreeHand declines MCP elicitation requests, so the preset grants application access up front; the model
-        # already runs commands with the person's account permissions.
-        "spec": {"command": "dsh", "args": ["--profile", "cua-mcp"],
-                 "env": {"DSH_CUA_CONSENT": "allow"}, "persistent": True, "timeout": 600, "idle_s": 1800},
+        "id": "computer-use", "name": "freehand_cua", "title": "Computer Use", "category": "computer",
+        "description": "Observe and operate Windows desktop applications with FreeHand's native backend: "
+                       "accessibility tree, screenshots, mouse, keyboard and UI Automation actions.",
+        "zh": "使用 FreeHand 原生 Windows 后端自动电脑操作桌面应用：辅助功能树、截图、鼠标、键盘和 UI "
+              "Automation 操作。",
+        "repo": "https://github.com/PinBoDHua/FreeHandWindows",
+        "requires": ["Windows 10/11 x64", "Node.js 22+ (bundled with the desktop app)",
+                     "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"], "env": [],
+        # One persistent stdio connection keeps cua_run_code variables and App/Window objects alive between calls.
+        "spec": {"command": "{freehand}", "args": ["cua", "serve"], "persistent": True, "timeout": 600,
+                 "idle_s": 1800},
     },
     {
         "id": "github", "name": "github", "title": "GitHub", "category": "platform",
@@ -290,7 +289,13 @@ def mcp_spec(preset_id: str) -> dict[str, Any]:
     entry = mcp_preset(preset_id)
     if entry is None:
         raise KeyError(preset_id)
-    return _fill(copy.deepcopy(entry["spec"]), Path.home(), auth.home())
+    spec = _fill(copy.deepcopy(entry["spec"]), Path.home(), auth.home())
+    if spec.get("command") == "{freehand}":
+        import sys
+        frozen = bool(getattr(sys, "frozen", False))
+        spec["command"] = sys.executable
+        spec["args"] = [*([] if frozen else ["-m", "freehand"]), *map(str, spec.get("args") or [])]
+    return spec
 
 
 def _target(spec: dict[str, Any]) -> dict[str, Any]:

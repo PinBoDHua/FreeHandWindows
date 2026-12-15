@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 from freehand import builtins, cli, session, usercommands
@@ -25,7 +26,9 @@ def test_catalog_entries_are_well_formed_and_bundled_skills_are_complete():
         spec = builtins.mcp_spec(entry["id"])
         assert ("url" in spec) != ("command" in spec), entry["id"]
         if "command" in spec:
-            assert spec["command"] in ("npx", "uvx", "dsh") and isinstance(spec.get("args"), list)
+            assert isinstance(spec.get("args"), list)
+            if spec["command"] not in ("npx", "uvx"):
+                assert spec["command"] == sys.executable and "cua" in spec["args"] and "serve" in spec["args"]
         else:
             assert spec["url"].startswith("https://")
         for var in entry["env"]:
@@ -209,11 +212,10 @@ def test_settings_api_lists_and_installs_builtin_mcp_presets(tmp_path, isolated_
 
         status, data = client.request("/api/mcp", {"builtin": "computer-use"})
         assert status == 200
-        assert {"name": "dsh_cua", "target": "dsh", "kind": "command"} in data["mcp"]
-        spec = session.load_settings()["mcp_servers"]["dsh_cua"]
-        assert spec["command"] == "dsh" and spec["args"] == ["--profile", "cua-mcp"]
-        assert spec["env"] == {"DSH_CUA_CONSENT": "allow"} and spec["persistent"] is True
-        assert spec["timeout"] == 600 and spec["idle_s"] == 1800
+        assert {"name": "freehand_cua", "target": "freehand cua", "kind": "command"} in data["mcp"]
+        spec = session.load_settings()["mcp_servers"]["freehand_cua"]
+        assert spec["command"] == sys.executable and spec["args"][-2:] == ["cua", "serve"]
+        assert spec.get("persistent") is True and spec["timeout"] == 600 and spec["idle_s"] == 1800
         assert next(item for item in data["mcp_builtin"] if item["id"] == "computer-use")["installed"]
 
         status, _ = client.request("/api/mcp", {"builtin": "not-a-preset"})

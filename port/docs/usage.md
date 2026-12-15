@@ -21,6 +21,7 @@ freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
 freehand mcp              # MCP servers: list, catalog, add (--builtin/--persistent), remove, stop (see below)
+freehand cua probe        # native Windows Computer Use: capabilities, JS runtime and running apps (`cua serve` = MCP)
 freehand image PATH...    # add local images (e.g. MCP screenshots) to this session's transcript to view
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
@@ -176,7 +177,7 @@ name. Presets are only written to `config.json` when added.
 its own `idle_s`); `freehand mcp stop NAME` ends it now (for example after changing the environment it was started
 with). A stdio server can also set a default `timeout` in seconds for `tools` and `call`; `--timeout` on the
 command line overrides it. For example the built-in `computer-use` preset keeps a 30-minute, 600-second-timeout
-connection to DeepSeek Harness's `dsh --profile cua-mcp`.
+connection to FreeHand's own `freehand cua serve` backend.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
@@ -187,21 +188,24 @@ this client asks a server for; a server's own requests (sampling, roots, elicita
 
 ### Computer Use
 
-DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) can operate native desktop applications through DeepSeek Harness's
-Computer Use MCP server. FreeHand ships a one-click preset for it:
+DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) can operate native Windows desktop applications through FreeHand's
+built-in native backend. No DeepSeek Harness installation is required:
 
 ```bash
-freehand login deepseek             # the DeepSeek preset now defaults to deepseek-flash
+freehand login deepseek             # the DeepSeek preset defaults to deepseek-flash
 freehand mcp add --builtin computer-use    # or Settings → MCP servers → Computer Use → Add
 freehand skills add computer-use    # optional: the FreeHand workflow notes as a skill
+freehand cua probe                  # capabilities, JavaScript runtime and running applications
 ```
 
-Install the DeepSeek Harness desktop app and its `dsh` command first (`dsh --version` must show 0.3.0-rc2 or
-later). The preset runs `dsh --profile cua-mcp` as a persistent `dsh_cua` server, allows application access
-without an elicitation prompt, and gives `cua_run_code` programs 600 seconds per call. Screenshots returned by MCP
-are saved to files; `freehand image PATH` adds one to the session's transcript in the provider's own format so the
-model sees it on its next call. `freehand doctor` reports whether `dsh` is installed. Full setup, Windows limits,
-security notes and troubleshooting are in [computer-use.md](computer-use.md).
+The preset adds `freehand_cua`, a persistent `freehand cua serve` MCP server exposing `cua_get_api_reference`,
+`cua_run_code` and `cua_reset`. The backend reads windows through Windows UI Automation, captures windows as PNG and
+sends background window messages or foreground `SendInput` mouse/keyboard events. `cua_run_code` programs run in a
+persistent Node.js worker — the desktop app uses its bundled Electron runtime automatically; a standalone CLI needs
+Node.js 22+ on `PATH` (or `FREEHAND_NODE`). Screenshots returned by MCP are saved to files; `freehand image PATH`
+adds one to the session's transcript in the provider's own format so the model sees it on its next call.
+`freehand doctor` reports whether the JavaScript runtime and preset are ready. Full setup, Windows limits, security
+notes and troubleshooting are in [computer-use.md](computer-use.md).
 
 ## In a browser, and the desktop app
 

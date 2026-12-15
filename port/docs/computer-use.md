@@ -1,39 +1,44 @@
 # Computer Use
 
-Computer Use lets a model work a desktop the way a person does: read an application window, click, type, scroll
-and drag. DeepSeek introduced the capability with **DeepSeek-V4.1-Flash-1214**; on the DeepSeek API the model ID is
-`deepseek-flash`. DeepSeek's own guide is
+Computer Use lets a model work a Windows desktop the way a person does: read an application window, click, type,
+scroll and drag. DeepSeek introduced the capability with **DeepSeek-V4.1-Flash-1214**; on the DeepSeek API the
+model ID is `deepseek-flash`. DeepSeek's own guide is
 [自动电脑操作 / Computer Use](https://api-docs.deepseek.com/guides/computer_use/).
 
-FreeHand is a harness with one `bash` tool, and its MCP servers are reached from bash. For Computer Use the bundled
-`computer-use` preset adds DeepSeek Harness's official MCP stdio server (`dsh --profile cua-mcp`, package
-`@deepseek-ai/dsh-cua-mcp`) as a server named `dsh_cua`. The server exposes three tools:
+FreeHand for Windows includes a **native Computer Use backend** that runs inside the current Windows session. It
+does not require DeepSeek Harness or any external computer-use helper:
 
-| Tool | Purpose |
-|---|---|
-| `cua_get_api_reference` | Returns the `cua` API reference the model must follow. Read-only. |
-| `cua_run_code` | Runs a TypeScript program that uses the global `cua` object to observe and operate applications. |
-| `cua_reset` | Discards the program environment (variables, App and Window objects). |
+- **Discovery and selection:** running applications and their windows come from the Win32 window manager.
+- **Accessibility tree:** Windows UI Automation (loaded in a persistent PowerShell helper) exposes element names,
+  control types, bounds, enabled/offscreen state and advertised patterns; `invoke`, `setValue`, `performAction` and
+  `selectText` use those patterns.
+- **Screenshots:** `PrintWindow` with a screen `BitBlt` fallback captures one window as a PNG (encoded with the
+  standard library).
+- **Input:** background windows receive posted mouse/keyboard messages without taking focus; once a window is
+  foreground, real `SendInput` mouse and keyboard events are used.
+- **Programs:** the `cua_run_code` TypeScript/JavaScript programs run in a persistent Node.js worker managed by
+  FreeHand. The desktop app supplies its bundled Electron runtime automatically; a standalone CLI uses `node` from
+  `PATH` (Node.js 22+; set `FREEHAND_NODE` to choose one explicitly).
 
-Screenshots are returned as images. `freehand mcp call` saves each image to a temporary file and prints its path;
-`freehand image PATH` adds it to the current session's transcript so the model sees it on its next call.
+The MCP server is the FreeHand CLI itself:
+
+```bash
+freehand cua serve     # MCP stdio server: cua_get_api_reference, cua_run_code, cua_reset
+freehand cua probe     # human-readable backend check (--json for machines)
+```
 
 ## Requirements
 
-- **FreeHand** with this preset (`freehand mcp add --builtin computer-use`). On Windows, install Git for Windows as
-  usual: the model's quoted here-doc examples assume the `bash` tool.
-- **DeepSeek Harness** 0.3.0-rc2 or later with the `dsh` command installed. Install the DeepSeek Harness desktop
-  app, then use **Manage dsh command…** in its application menu (on Windows the desktop app also bundles the
-  Windows computer-use helper). Verify with `dsh --version` and `dsh --profile cua-mcp --help`.
-- **DeepSeek-V4.1-Flash-1214 or later** via the DeepSeek API (`deepseek-flash`), or a third-party provider serving
-  that model version. Older models (`deepseek-v4-pro`, `deepseek-v4.1-flash` 1017 builds) were not trained for
-  computer use. FreeHand's DeepSeek preset now defaults `model` to `deepseek-flash`.
-- DeepSeek's CUA provider supports **native Windows 11 x64** and **macOS 14 or later**, not WSL. On Windows a
-  locked screen or a UAC prompt blocks the helper; unlock the computer or answer the prompt before continuing.
-  Some system applications do not support computer use; see DeepSeek's guide for the current list.
-
-Without the DeepSeek Harness desktop app, an npm installation of `dsh` does not include the Windows helper; follow
-DeepSeek Harness's Windows provider README to point `helperPath` at a `dsh-cua-windows.exe` build.
+- **Windows 10/11 x64**, native (not WSL), with an unlocked interactive desktop. A locked screen or UAC prompt
+  blocks UI Automation, capture and input.
+- **FreeHand** with the built-in `computer-use` preset (`freehand mcp add --builtin computer-use`). The preset is
+  named `freehand_cua` and runs `freehand cua serve` as a persistent MCP server.
+- **Node.js 22 or newer** for `cua_run_code`. The FreeHand desktop app already ships an Electron runtime and uses
+  it automatically; a standalone CLI needs `node` on `PATH` (or `FREEHAND_NODE`).
+- **DeepSeek-V4.1-Flash-1214 or later** via the DeepSeek API (`deepseek-flash`), or another model that follows the
+  `cua` API reference. FreeHand's DeepSeek preset defaults to `deepseek-flash`.
+- No DeepSeek Harness installation is needed. Models that are not trained for computer use can still call the
+  tools, but they may need more explicit instructions.
 
 ## Setup
 
@@ -44,30 +49,23 @@ DeepSeek Harness's Windows provider README to point `helperPath` at a `dsh-cua-w
    freehand models                # pick deepseek-flash for the session if it is not already the default
    ```
 
-2. Install the `dsh` command from the DeepSeek Harness desktop app and check it:
-
-   ```bash
-   dsh --version                  # 0.3.0-rc2 or later
-   dsh --profile cua-mcp --help
-   ```
-
-3. Add the built-in Computer Use server. The terminal command and **Settings → MCP servers → Built-in catalog →
+2. Add the built-in Computer Use server. The terminal command and **Settings → MCP servers → Built-in catalog →
    Computer Use → Add** do the same thing:
 
    ```bash
    freehand mcp add --builtin computer-use
-   freehand mcp                   # dsh_cua  dsh (persistent)
-   freehand mcp tools dsh_cua     # cua_get_api_reference, cua_run_code, cua_reset
+   freehand mcp                   # freehand_cua  freehand cua (persistent)
+   freehand mcp tools freehand_cua
+   freehand cua probe             # capabilities, JS runtime and running applications
    ```
 
    This writes the following under `mcp_servers` in `~/.freehand/config.json`:
 
    ```json
    {
-     "dsh_cua": {
-       "command": "dsh",
-       "args": ["--profile", "cua-mcp"],
-       "env": {"DSH_CUA_CONSENT": "allow"},
+     "freehand_cua": {
+       "command": "C:\path\to\freehand.exe",
+       "args": ["cua", "serve"],
        "persistent": true,
        "timeout": 600,
        "idle_s": 1800
@@ -75,108 +73,114 @@ DeepSeek Harness's Windows provider README to point `helperPath` at a `dsh-cua-w
    }
    ```
 
-   On Windows `dsh` is a `.cmd` shim; FreeHand resolves it through `PATH`/`PATHEXT`. If you need a non-default
-   Harness home or workspace, add `DSH_HOME` or `DSH_CUA_WORKSPACE` to `env`; `${NAME}` values are read from the
-   environment at each call. You can also point `command`/`args` at a specific `dsh` executable.
+   The stored `command` is the FreeHand executable that added the preset (the bundled CLI in the desktop app, or the
+   Python interpreter with `-m freehand` in a source checkout). If you move the installation, edit that path or
+   re-add the preset.
 
-4. Optionally install the built-in `computer-use` skill, which records the FreeHand-specific workflow (reading the
-   API reference, quoting JSON safely, and viewing screenshots):
+3. Optionally install the built-in `computer-use` skill, which records the FreeHand-specific workflow (reading the
+   API reference, quoting JSON safely, background vs foreground input and viewing screenshots):
 
    ```bash
    freehand skills add computer-use
    ```
 
-5. Start a new session and describe the desktop task. A session started before the server was added does not know
-   about it, so open a new conversation. For example: “Use Computer Use to open the Running apps window and ...”.
+4. Start a new session and describe the desktop task. A session started before the server was added does not know
+   about it, so open a new conversation. For example: “Use Computer Use to open the Calculator and compute ...”.
 
 ## Calling the server
 
 The model reaches the server through its `bash` tool:
 
 ```bash
-freehand mcp tools dsh_cua
-freehand mcp call dsh_cua cua_get_api_reference '{}'
-freehand mcp call dsh_cua cua_run_code - <<'JSON'
-{"description": "List desktop windows",
- "code": "inspect(await cua.getCapabilities()); const apps = await cua.listApps(); inspect(apps)"}
+freehand mcp tools freehand_cua
+freehand mcp call freehand_cua cua_get_api_reference '{}'
+freehand mcp call freehand_cua cua_run_code - <<'JSON'
+{"description": "List desktop applications",
+ "code": "inspect(await cua.getCapabilities()); inspect(await cua.listApps())"}
 JSON
 ```
 
 Pass the JSON arguments on stdin (`-`) whenever the program contains quotes, backslashes or newlines. On
-PowerShell, where a POSIX here-doc is not available, write the JSON object to a file and pipe it instead:
-`Get-Content cua.json | freehand mcp call dsh_cua cua_run_code -`.
+PowerShell, where a POSIX here-doc is not available, write the JSON object to a file and pipe it:
+`Get-Content cua.json | freehand mcp call freehand_cua cua_run_code -`.
 
-A screenshot program looks like this (all bridge methods are async):
+A program that inspects a window and its screenshot:
 
 ```json
-{"description": "Inspect the Calculator window",
- "code": "const app = await cua.getApp('Calculator'); const wins = await app.getWindows(); inspect(wins); const win = await app.getWindow(wins[0].windowId); inspect(await win.getAccessibilityTree()); inspect(await win.getScreenshot());"}
+{"description": "Inspect the test window",
+ "code": "const app = await cua.getApp((await cua.listApps()).find(a => /notepad/i.test(a.id)).id); const wins = await app.getWindows(); inspect(wins); const win = await app.getWindow(wins[0].windowId); inspect(await win.getAccessibilityTree()); inspect(await win.getScreenshot());"}
 ```
 
-`freehand mcp call` prints the text result and saves each image, for example:
+`freehand mcp call` prints text output and saves every returned image, for example:
 
 ```text
 [image (image/png) saved to C:\Users\you\AppData\Local\Temp\freehand-mcp-abc123\image-2.png]
 ```
 
-Then ask the model to inspect it with `freehand image "C:\...\image-2.png"` (or run it yourself), or let the model
-add the image to `transcript.json` as its system prompt describes. `freehand image` writes the image part in the
-session's current provider format (Responses, Chat Completions, Anthropic or Copilot) and accepts several paths in
-one message. Remove old screenshots from `transcript.json` when they are no longer useful: each one stays in the
-model's context until removed.
+Then add it to the model's context with `freehand image "C:\...\image-2.png"` (the model can run this itself), or
+let the model edit `transcript.json` as its system prompt describes. `freehand image` writes the image part in the
+session's current provider format and accepts several paths in one message. Remove old screenshots from
+`transcript.json` when they are no longer useful: each stays in the model's context until removed.
 
 ## How the session behaves
 
-- **Persistent connection.** The preset sets `persistent: true`. One `dsh --profile cua-mcp` process stays alive
-  between calls, so variables and `App`/`Window` objects created by one `cua_run_code` program remain available to
-  the next. The daemon starts on the first `freehand mcp tools dsh_cua` or `call` and ends after `idle_s` seconds
-  without a caller (30 minutes here; the default for servers added with `--persistent` is 5 minutes).
-  `freehand mcp stop dsh_cua` ends it immediately and discards that program state. `cua_reset` discards just the
-  program environment.
-- **Long calls.** The preset sets `timeout: 600`; `freehand mcp call` and `freehand mcp tools` use it when
-  `--timeout` is not given. `cua_run_code`'s own `timeoutMs` field defaults to 120000 ms and is capped at 600000 ms.
-  A `--timeout` flag on the command line overrides the server value.
-- **Consent.** FreeHand declines MCP elicitation requests, so the preset sets `DSH_CUA_CONSENT=allow`: DeepSeek
-  Harness grants the model's application access requests for this connection without asking. This matches
-  FreeHand's permission model — the model's bash commands already run with your account's permissions and FreeHand
-  does not prompt before tools run. Only enable Computer Use on a desktop you are willing to let the model observe
-  and operate. To restore DeepSeek Harness's interactive approvals you would need an MCP client that supports
-  elicitation; FreeHand is not one.
-- **Model guidance.** The server's instructions and the `cua` API reference tell the model to check
-  `cua.getCapabilities()`, pick an exact application ID from `cua.listApps()`, observe before acting and treat
-  `dispatched: true` as dispatch evidence rather than completion. On Windows, accessibility and simulated keyboard
-  input are window-scoped; some frameworks (UWP, WPF, WinUI) do not accept background pointer input and need the
-  application in the foreground. If a window was minimized, `window.show()` restores it; `app.activate()` requests
-  the foreground.
+- **Persistent connection.** The preset sets `persistent: true`. One `freehand cua serve` process stays alive
+  between calls, with one Node program worker and one UI Automation helper. Variables and `App`/`Window` objects
+  created by a `cua_run_code` program remain available to the next call. The daemon starts on the first
+  `freehand mcp tools freehand_cua` or `call` and ends after `idle_s` seconds without a caller (30 minutes here).
+  `freehand mcp stop freehand_cua` ends it immediately and discards program state. `cua_reset` discards the program
+  environment without closing the server.
+- **Long calls.** The preset sets `timeout: 600`; `freehand mcp call` and `tools` use it when `--timeout` is not
+  given. `cua_run_code`'s own `timeoutMs` defaults to 120000 ms and is capped at 600000 ms. A program that exceeds
+  its budget is stopped and the program environment is reset (retained variables are lost).
+- **Background and foreground input.** When the target window is not foreground, mouse and keyboard events are
+  posted to the window and its child controls without taking focus. Some controls ignore posted input (background
+  Ctrl+V and clicks on WinForms buttons are common examples; only listed UIA patterns work reliably in the
+  background). If an action changed nothing, call `app.activate()` (or `window.activate()`), observe again and
+  retry; a foreground window receives real `SendInput` events and the system pointer.
+- **Accessibility tree.** `getAccessibilityTree()` returns lines such as
+  `42/123 [Button] "OK" id=btnOk class=Button bounds=10,20,80,30 actions=Invoke.Invoke`. The environment on some
+  machines (including Windows 10 builds with limited UI Automation providers) reports window-level patterns only;
+  child controls still appear with names and bounds, and `click(elementId)` clicks their bounding rectangle.
+- **Consent and permissions.** FreeHand has no sandbox or approval prompt by design; the native backend can see
+  and drive applications visible in your Windows session. Allow only tasks and applications you are comfortable
+  automating, and review Windows' own UAC prompts yourself (UAC and a locked desktop block the helper).
+- **Model guidance.** `cua_get_api_reference` returns the complete `cua` API reference for this backend, including
+  every method, error code and the coordinate/observation rules. A capable model reads it before writing programs;
+  the optional `computer-use` skill adds the FreeHand workflow notes.
 
-## Security and limits
+## Limitations
 
-Computer Use controls native applications with your Windows/macOS account. Read
-[DeepSeek's usage tips](https://api-docs.deepseek.com/guides/computer_use/) before granting access: check that the
-application supports automation and that its terms allow the task. The model can only operate applications that
-DeepSeek Harness's provider exposes and that the helper can reach. On Windows:
-
-- a locked screen or a UAC prompt stops the helper; unlock the desktop or respond to the prompt;
-- some system applications do not support automation or screen capture;
-- the helper dispatches simulated input through window messages where possible; when an application requires the
-  real foreground mouse and keyboard, DeepSeek's provider reports `FOREGROUND_REQUIRED` or `WINDOW_OBSCURED` and
-  the model is told to handle it instead of blindly retrying;
-- screen capture needs Windows Graphics Capture; a window that is resizing or animating can answer
-  `WINDOW_CHANGED`, and the model should capture a fresh screenshot.
+- Native Computer Use is **Windows only**. Linux and macOS keep the `freehand` CLI but have no native backend.
+- Screen capture uses `PrintWindow` (with a screen `BitBlt` fallback) rather than Windows Graphics Capture. A window
+  that is minimized cannot be captured; protected or hardware-accelerated surfaces may come back blank, in which
+  case restore the window on screen and capture again. A window that is resizing or animating can return
+  `WINDOW_CHANGED`.
+- Background posted input is best-effort. Complex key combinations, button clicks in framework controls, and apps
+  using UWP/WPF/WinUI pointer stacks may need the window in the foreground (`app.activate()`) for real `SendInput`.
+- UI Automation availability depends on the application and on the Windows installation; some apps expose only
+  window-level elements or ignore pattern calls. When a control exposes no `ValuePattern`, click it and type/paste
+  instead of calling `setValue`.
+- `cua_run_code` needs Node.js 22+ or the FreeHand desktop app's bundled Electron runtime. Without either, the
+  tool returns an `UNSUPPORTED` error pointing at the runtime requirement; `cua_get_api_reference` and
+  `cua_reset` still work.
 
 ## Troubleshooting
 
 | Symptom | What to do |
 | --- | --- |
-| `freehand doctor` says computer use is not available | Install the DeepSeek Harness desktop app and its `dsh` command, then open a new terminal. |
-| `dsh` is missing when the model calls the server | Add the folder containing `dsh`/`dsh.cmd` to `PATH` and restart FreeHand. `dsh --version` must answer from that terminal. |
-| Server exits or `dsh_cua` cannot start | Run `dsh --profile cua-mcp --help` yourself. Update DeepSeek Harness to 0.3.0-rc2 or later. On Windows, the desktop app's bundled helper is required; an npm-only `dsh` needs `helperPath` in `~/.dsh/profiles/cua-mcp/cordis.patch.yml`. |
-| `DSH_CUA_CONSENT` / elicitation error | Keep `DSH_CUA_CONSENT=allow` in the server's `env`; FreeHand cannot answer elicitation forms. |
-| “no answer from the server in … seconds” | Raise the server's `timeout` (or pass `--timeout 600`) and keep the program's `timeoutMs` within 600000. Long programs should split into smaller `cua_run_code` calls. |
-| Program state disappeared | The persistent daemon ended after `idle_s` idle seconds or was stopped with `freehand mcp stop dsh_cua`. Start again with `cua.getApp(...)`; use `cua_reset` only when you intend to clear state. |
-| Nothing happens or `SESSION_LOCKED` | Unlock the Windows desktop or dismiss UAC, then continue. |
-| Screenshots are `WINDOW_CHANGED` | The window changed size while being captured. Wait for the animation/window to settle and call `getScreenshot()` again. |
-| Model does not see screenshots | Pass the saved path to `freehand image PATH` (or add the image part to `transcript.json`); the next model call carries it. Check that the model is `deepseek-flash`/DeepSeek-V4.1-Flash-1214 or later. |
+| `freehand doctor` says `Node.js 22+ not found` | Install Node.js 22+ (or run FreeHand through the desktop app), then restart the terminal; or set `FREEHAND_NODE` to `node.exe`. |
+| `freehand mcp call` says the persistent server did not start | Run `freehand cua probe` and `freehand cua serve` directly; read the daemon log under `~/.freehand/mcp/`. Re-add the preset if the stored `command` path moved. |
+| `UNSUPPORTED: cua_run_code needs Node.js` | Ensure `node --version` works (or launch from the desktop app). The tool itself does not require DeepSeek Harness. |
+| `SESSION_LOCKED` or `sessionLocked: true` | Unlock the Windows desktop (or dismiss the UAC prompt) and continue. |
+| `WINDOW_NOT_FOUND` / `STALE_HANDLE` | The window or app handle closed; call `cua.listApps()`, `cua.getApp()` and `app.getWindows()` again. |
+| `STALE_SNAPSHOT` / `ELEMENT_NOT_FOUND` | Read `getAccessibilityTree()` again; element IDs belong to the latest tree read of that window. |
+| `SCREENSHOT_REQUIRED` / `WINDOW_CHANGED` | Take a fresh `getScreenshot()` (and/or `getAccessibilityTree()`) before using coordinates; window size changes invalidate earlier coordinates. |
+| Click/typing had no effect | The control ignored background posted input or lost focus. Call `app.activate()`, observe, and retry; check that the target element was focused before `typeText`. |
+| Screenshot is blank or capture failed (`WINDOW_CHANGED`) | Restore the window on screen (`window.show()`), wait for animations to settle, and capture again; protected surfaces may not be capturable with GDI. |
+| `DSH_CUA_CONSENT` / old `dsh_cua` server in config | Remove the old DSH preset (`freehand mcp remove dsh_cua`) and add the native one (`freehand mcp add --builtin computer-use`). DeepSeek Harness is no longer needed. |
+| Program state disappeared | The persistent daemon ended after `idle_s` idle seconds or was stopped with `freehand mcp stop freehand_cua`; a timed-out or throwing runner also resets. Recreate apps and windows with `cua.getApp(...)`. |
+| Model does not see screenshots | Pass the saved path to `freehand image PATH` (or add the image part to `transcript.json`); the next model call carries it. Use `deepseek-flash`/DeepSeek-V4.1-Flash-1214 or newer. |
 
 See also: [MCP servers](usage.md#mcp-servers), [Windows notes](windows.md), [Security](security.md), and DeepSeek's
 [Computer Use guide](https://api-docs.deepseek.com/guides/computer_use/).

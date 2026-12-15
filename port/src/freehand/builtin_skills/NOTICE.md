@@ -22,4 +22,4 @@ Each skill folder keeps its own `LICENSE.txt`; installs copy the whole folder, i
 ## FreeHand Windows
 
 - Skill: `computer-use`, written for this Windows port and bundled under the project's MIT License
-  (see its `LICENSE.txt`). It documents the FreeHand side of the DeepSeek Harness Computer Use MCP server.
+  (see its `LICENSE.txt`). It documents FreeHand's native Windows Computer Use MCP server.

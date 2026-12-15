@@ -1,4 +1,4 @@
-"""Computer Use: the bundled DSH CUA MCP preset, persistent CUA state and screenshots the model can view."""
+"""Computer Use: the native Windows MCP preset, persistent server state and screenshots the model can view."""
 from __future__ import annotations
 
 import base64
@@ -16,14 +16,14 @@ PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAC
 PNG = base64.b64decode(PNG_B64)
 
 CUA_SERVER = r'''
-import base64, json, os, sys, time
+import base64, json, sys, time
 count = 0
 for line in sys.stdin:
     m = json.loads(line)
     method = m.get("method")
     if method == "initialize":
         res = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
-               "serverInfo": {"name": "dsh_cua", "version": "fake"}}
+               "serverInfo": {"name": "freehand_cua", "version": "fake"}}
     elif method == "tools/list":
         res = {"tools": [{"name": "cua_get_api_reference", "description": "Return the cua API reference"},
                          {"name": "cua_run_code", "description": "Run a TypeScript program with the global cua"}]}
@@ -36,42 +36,45 @@ for line in sys.stdin:
             res = {"content": [{"type": "text", "text": "slow done"}]}
         else:
             count += 1
-            text = f"run {count}: {args.get('code')} consent={os.environ.get('DSH_CUA_CONSENT')}"
+            text = f"run {count}: {args.get('code')}"
             res = {"content": [{"type": "text", "text": text},
                                {"type": "image", "data": "__PNG__", "mimeType": "image/png"}]}
     else:
         continue
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + "\n")
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": res}) + chr(10))
     sys.stdout.flush()
 '''.replace("__PNG__", PNG_B64)
 
 
-def test_the_builtin_computer_use_preset_uses_dsh_cua_persistently():
+def test_the_builtin_computer_use_preset_uses_native_freehand_cua_persistently():
     spec = builtins.mcp_spec("computer-use")
-    assert spec == {"command": "dsh", "args": ["--profile", "cua-mcp"],
-                    "env": {"DSH_CUA_CONSENT": "allow"}, "persistent": True, "timeout": 600, "idle_s": 1800}
+    assert spec["command"] == sys.executable
+    assert spec["args"][-2:] == ["cua", "serve"]
+    assert spec["args"][:-2] == ([] if getattr(sys, "frozen", False) else ["-m", "freehand"])
+    assert spec["persistent"] is True and spec["timeout"] == 600 and spec["idle_s"] == 1800
+    assert "env" not in spec
     entry = builtins.mcp_preset("computer-use")
-    assert entry["name"] == "dsh_cua" and entry["category"] == "computer"
-    assert any("DeepSeek Harness" in need for need in entry["requires"])
+    assert entry["name"] == "freehand_cua" and entry["category"] == "computer"
+    assert any("Windows" in need for need in entry["requires"])
     assert any("DeepSeek-V4.1-Flash-1214" in need for need in entry["requires"])
     row = next(item for item in builtins.mcp_catalog_view({}) if item["id"] == "computer-use")
-    assert row["name"] == "dsh_cua" and row["installed"] is False and "spec" not in row
-    assert row["target"] == "dsh"
+    assert row["name"] == "freehand_cua" and row["installed"] is False and "spec" not in row
+    assert row["target"] == "freehand cua"
 
 
 def test_computer_use_adds_through_the_catalog_cli_and_joins_new_sessions(tmp_path, capsys):
     assert cli.main(["mcp", "catalog"]) == 0
     out = capsys.readouterr().out
-    assert "computer-use  Computer Use:" in out and "deepseek-harness" in out
-    assert "DeepSeek Harness (dsh 0.3.0-rc2+)" in out
+    assert "computer-use  Computer Use:" in out and "PinBoDHua/FreeHandWindows" in out
+    assert "Windows 10/11 x64" in out
     assert cli.main(["mcp", "add", "--builtin", "computer-use"]) == 0
     out = capsys.readouterr().out
-    assert "Added dsh_cua from built-in preset computer-use: dsh --profile cua-mcp" in out
-    assert session.load_settings()["mcp_servers"]["dsh_cua"] == builtins.mcp_spec("computer-use")
+    assert "Added freehand_cua from built-in preset computer-use:" in out and "cua serve" in out
+    assert session.load_settings()["mcp_servers"]["freehand_cua"] == builtins.mcp_spec("computer-use")
     assert cli.main(["mcp", "catalog"]) == 0
-    assert "[added as dsh_cua]" in capsys.readouterr().out
+    assert "[added as freehand_cua]" in capsys.readouterr().out
     block = session.context_block(tmp_path)
-    assert "<mcp_servers>" in block and "\n- dsh_cua\n" in block
+    assert "<mcp_servers>" in block and "- freehand_cua" in block
 
 
 def test_the_persistent_cua_server_keeps_state_and_uses_its_configured_timeout(tmp_path, capsys):
@@ -79,28 +82,28 @@ def test_the_persistent_cua_server_keeps_state_and_uses_its_configured_timeout(t
     script.write_text(CUA_SERVER, encoding="utf-8")
     spec = {**builtins.mcp_spec("computer-use"), "command": sys.executable, "args": [str(script)],
             "timeout": 5, "idle_s": 60}
-    session.save_setting("mcp_servers", {"dsh_cua": spec})
+    session.save_setting("mcp_servers", {"freehand_cua": spec})
     try:
         args = '{"description": "Inspect a counter", "code": "inspect(counter)"}'
-        assert cli.main(["mcp", "call", "dsh_cua", "cua_run_code", args]) == 0
+        assert cli.main(["mcp", "call", "freehand_cua", "cua_run_code", args]) == 0
         first = capsys.readouterr().out
-        assert "run 1: inspect(counter) consent=allow" in first
+        assert "run 1: inspect(counter)" in first
         saved = Path(re.search(r"\[image \(image/png\) saved to (.+?)\]", first).group(1))
         assert saved.read_bytes() == PNG
-        assert cli.main(["mcp", "call", "dsh_cua", "cua_run_code", args]) == 0
-        assert "run 2: inspect(counter) consent=allow" in capsys.readouterr().out      # same CUA session held open
+        assert cli.main(["mcp", "call", "freehand_cua", "cua_run_code", args]) == 0
+        assert "run 2: inspect(counter)" in capsys.readouterr().out      # same CUA session held open
 
-        session.save_setting_entry("mcp_servers", "dsh_cua", {**spec, "timeout": 0.5})
+        session.save_setting_entry("mcp_servers", "freehand_cua", {**spec, "timeout": 0.5})
         capsys.readouterr()
         slow = '{"description": "Wait briefly", "code": "slow"}'
-        assert cli.main(["mcp", "call", "dsh_cua", "cua_run_code", slow]) == 1
+        assert cli.main(["mcp", "call", "freehand_cua", "cua_run_code", slow]) == 1
         assert "no answer from the server in 0.5 seconds" in capsys.readouterr().err
-        assert cli.main(["mcp", "call", "dsh_cua", "cua_run_code", slow, "--timeout", "5"]) == 0
+        assert cli.main(["mcp", "call", "freehand_cua", "cua_run_code", slow, "--timeout", "5"]) == 0
         assert capsys.readouterr().out.strip() == "slow done"
-        assert cli.main(["mcp", "stop", "dsh_cua"]) == 0
-        assert "Stopped dsh_cua." in capsys.readouterr().out
+        assert cli.main(["mcp", "stop", "freehand_cua"]) == 0
+        assert "Stopped freehand_cua." in capsys.readouterr().out
     finally:
-        mcp.stop_daemon("dsh_cua", spec)
+        mcp.stop_daemon("freehand_cua", spec)
 
 
 def test_server_timeout_and_idle_helpers_ignore_invalid_values():
@@ -191,18 +194,80 @@ def test_a_model_views_a_cua_screenshot_with_the_image_command(tmp_path):
                for item in transcript(h))
 
 
-def test_doctor_reports_dsh_and_whether_the_computer_use_preset_is_added(capsys, monkeypatch):
-    import types
-    real_find, real_run = cli.host.find_program, cli.subprocess.run
-    monkeypatch.setattr(cli.host, "find_program",
-                        lambda name, *a, **k: "C:/fake/dsh.cmd" if name == "dsh" else real_find(name, *a, **k))
-    monkeypatch.setattr(cli.subprocess, "run", lambda argv, *a, **k: (
-        types.SimpleNamespace(stdout="0.3.0-rc.2" + chr(10), stderr="", returncode=0)
-        if isinstance(argv, list) and argv and str(argv[0]).endswith(("dsh", "dsh.cmd")) else real_run(argv, *a, **k)))
+@pytest.mark.skipif(sys.platform != "win32", reason="native Computer Use backend is Windows only")
+def test_doctor_reports_native_computer_use_and_whether_the_preset_is_added(capsys, monkeypatch):
+    from freehand.cua import server as cua_server
+    monkeypatch.setattr(cua_server, "find_node",
+                        lambda: ("C:/Program Files/nodejs/node.exe", {"NODE_NO_WARNINGS": "1"}))
     cli.main(["doctor"])
     out = capsys.readouterr().out
-    assert "computer use" in out and "dsh 0.3.0-rc.2" in out
+    assert "computer use" in out and "native Windows backend" in out and "node.exe" in out
     assert "freehand mcp add --builtin computer-use" in out
-    session.save_setting("mcp_servers", {"dsh_cua": builtins.mcp_spec("computer-use")})
+    session.save_setting("mcp_servers", {"freehand_cua": builtins.mcp_spec("computer-use")})
     cli.main(["doctor"])
-    assert "dsh 0.3.0-rc.2 (configured as dsh_cua)" in capsys.readouterr().out
+    assert "configured as freehand_cua" in capsys.readouterr().out
+
+
+def test_native_cua_png_encoder_and_geometry_helpers():
+    from freehand.cua import winapi
+    raw = bytes([10, 20, 30, 255]) * 4
+    png = winapi.encode_png_bgra(raw, 2, 2)
+    assert png[:8] == bytes([0x89]) + b"PNG" + bytes([13, 10, 26, 10])
+    assert int.from_bytes(png[16:20], "big") == 2 and int.from_bytes(png[20:24], "big") == 2
+    assert winapi.relative_point(100, 50, 999, 999) == (99, 49)
+    with pytest.raises(winapi.InputError):
+        winapi.relative_point(100, 50, 1000, 0)
+    if sys.platform == "win32":
+        assert winapi.parse_key("Enter")[0] == 0x0D
+        assert winapi.parse_key("f12")[0] == 0x7B
+        assert winapi.parse_key("a")[0] == ord("A")
+
+
+def test_native_cua_mcp_protocol_and_persistent_runner():
+    from freehand.cua import server as cua_server
+    from freehand.cua.backend import Backend
+    backend = Backend()
+    runner = cua_server.ProgramRunner(backend)
+    try:
+        init = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                                  "params": {"protocolVersion": "2025-06-18"}})
+        assert init["result"]["serverInfo"]["name"] == "freehand_cua"
+        assert "cua_get_api_reference" in init["result"]["instructions"]
+        tools = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                                                   "params": {}})
+        assert [t["name"] for t in tools["result"]["tools"]] == [
+            "cua_get_api_reference", "cua_run_code", "cua_reset"]
+        ref = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "cua_get_api_reference", "arguments": {}}})
+        text = ref["result"]["content"][0]["text"]
+        assert "cua.getCapabilities" in text and "getAccessibilityTree" in text and "inspect(...values)" in text
+        bad = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "cua_run_code", "arguments": {}}})
+        assert bad["result"]["isError"] is True
+        unknown = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+            "name": "nope", "arguments": {}}})
+        assert unknown["result"]["isError"] is True
+        if not cua_server.find_node():
+            pytest.skip("Node.js is not installed for the cua_run_code runner")
+        first = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+            "name": "cua_run_code", "arguments": {
+                "description": "Declare retained state",
+                "code": "const answer: number = 40; function twice(n: number) { return n * 2; }"}}})
+        assert first["result"]["isError"] is False
+        second = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "cua_run_code", "arguments": {"description": "Use retained state",
+                                                  "code": "inspect(twice(answer) + 2)"}}})
+        assert second["result"]["isError"] is False
+        assert second["result"]["content"][0]["text"].strip() == "82"
+        reset = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {
+            "name": "cua_reset", "arguments": {}}})
+        assert reset["result"]["isError"] is False
+        third = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+            "name": "cua_run_code", "arguments": {"description": "Check reset state",
+                                                  "code": "inspect(typeof answer)"}}})
+        assert third["result"]["content"][0]["text"].strip() == "undefined"
+        failed = cua_server.handle_message(runner, {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+            "name": "cua_run_code", "arguments": {"description": "Throw an error", "code": "throw new Error('boom')"}}})
+        assert failed["result"]["isError"] is True and "boom" in failed["result"]["content"][0]["text"]
+    finally:
+        runner.close()

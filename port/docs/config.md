@@ -412,8 +412,8 @@ environment at each call. HTTP MCP needs the service's final address when the se
 
 Optional stdio-server fields: `persistent: true` keeps one process alive between calls (with a caller-driven
 `timeout` in seconds for `tools`/`call`, default 120, and `idle_s` idle seconds before the daemon exits, default
-300). The built-in `computer-use` preset, for example, writes `dsh_cua` with `persistent: true`, `timeout: 600`,
-`idle_s: 1800` and `DSH_CUA_CONSENT=allow`; see [Computer Use](computer-use.md).
+300). The built-in `computer-use` preset, for example, writes `freehand_cua` with the FreeHand executable, `cua
+serve`, `persistent: true`, `timeout: 600` and `idle_s: 1800`; see [Computer Use](computer-use.md).
 
 ## There is no project configuration
 

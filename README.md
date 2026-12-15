@@ -23,13 +23,15 @@ API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会�
 
 ## Windows 本地更新 · 2026-12-15
 
-- **Computer Use（自动电脑操作）**：新增内置 `computer-use` MCP 预设，一键接入 DeepSeek Harness 官方的
-  `dsh --profile cua-mcp`（`dsh_cua`），供 DeepSeek-V4.1-Flash-1214（`deepseek-flash`）读取屏幕并操作 Windows
-  桌面应用；持久连接保留 `cua_run_code` 的程序状态，单次调用默认等待 600 秒，空闲 30 分钟后退出。终端
-  `freehand mcp add --builtin computer-use` 或 Web **设置 → MCP 服务 → 内置推荐 → 自动电脑操作** 均可添加。
+- **Computer Use（自动电脑操作，原生后端）**：FreeHand 自带 Windows 原生 Computer Use 后端（`freehand cua serve`），
+  不再依赖 DeepSeek Harness。内置 `computer-use` MCP 预设（`freehand_cua`）提供 `cua_get_api_reference`、
+  `cua_run_code` 和 `cua_reset`：窗口枚举、UI Automation 辅助功能树与元素操作、窗口 PNG 截图、后台窗口消息输入以及
+  前台 `SendInput` 键鼠输入；`cua_run_code` 运行 TypeScript/JavaScript 并跨调用保留变量与窗口对象。桌面端自动复用
+  内置 Electron 运行时，独立 CLI 需要 Node.js 22+（或 `FREEHAND_NODE`）。
   [自动电脑操作说明](port/docs/computer-use.md)
-- **模型与检查**：DeepSeek 服务预设的默认模型更新为 `deepseek-flash`；`freehand doctor` 显示 `dsh` 版本以及
-  Computer Use 预设是否已添加；`freehand mcp catalog` 与设置页内置目录会列出该预设。
+- **命令行与检查**：`freehand mcp add --builtin computer-use` 或 Web **设置 → MCP 服务 → 内置推荐 → 自动电脑操作**
+  一键添加；`freehand cua probe` 查看能力、JS 运行时和当前应用；`freehand doctor` 显示原生后端、JS 运行时及预设状态。
+- **模型**：DeepSeek 服务预设默认模型更新为 `deepseek-flash`（DeepSeek-V4.1-Flash-1214）。
 - **查看截图**：新增 `freehand image PATH...`，把 MCP 返回的截图按当前提供方的原生格式写入会话
   `transcript.json`，模型在下一轮即可看到；另附内置 `computer-use` 技能记录 FreeHand 侧调用流程。
 - **MCP 配置**：stdio 服务器可设置默认 `timeout`（秒）与持久守护进程的 `idle_s`，`freehand mcp tools` / `call`
@@ -216,9 +218,9 @@ commit `a5e3ebe` plus the official fix commits pushed on 2026-12-15. The CLI, TU
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
-and TCP MCP transport (including `--persistent` daemons), Computer Use through DeepSeek Harness's `dsh --profile
-cua-mcp` server (a built-in `computer-use` MCP preset and `freehand image` for MCP screenshots), and Windows desktop
-packaging (NSIS/portable + `icon.ico`).
+and TCP MCP transport (including `--persistent` daemons), a native Windows Computer Use backend (a built-in
+`computer-use` MCP preset, TypeScript `cua_run_code` programs and `freehand image` for MCP screenshots), and Windows
+desktop packaging (NSIS/portable + `icon.ico`).
 
 Previous v0.1.4 verification on Windows 10: **2130 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped**
 in the real-browser suite (Chrome for Testing 159), plus 50 Windows-specific tests. The Windows desktop build produces

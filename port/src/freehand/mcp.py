@@ -85,6 +85,9 @@ def idle_timeout(spec: dict[str, Any], default: float = DAEMON_IDLE_S) -> float:
 
 
 def describe(spec: dict[str, Any]) -> str:
+    args = [str(item) for item in spec.get("args") or []]
+    if "cua" in args and "serve" in args and "url" not in spec:
+        return "freehand cua"
     if spec.get("url"):
         try:
             parsed = urllib.parse.urlsplit(str(spec["url"]))
