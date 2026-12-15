@@ -302,3 +302,48 @@ def test_usage_page_offers_codex_signin_for_chatgpt_limits(client, chrome_page):
     assert chrome_page.eval("[...document.querySelectorAll('.usage-limit-group .fine-print button')]"
                             ".some(b => b.textContent === 'Sign out')")
     assert not chrome_page.exceptions
+
+
+def test_usage_counts_each_conversation_once_per_model_even_with_many_calls(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000, items = [];
+      for (let s = 0; s < 4; s++) for (let i = 0; i < 3; i++)
+        items.push({ id: `s${s}`, updated: now - 60, model: 'deepseek-flash', input: 1000, output: 10,
+                     cost: 0.25, cost_known: true });
+      const real = window.fetch;
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
+        ? Promise.resolve(Response.json({ items, note: '' })) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-model'))")
+    assert chrome_page.eval("document.querySelector('.usage-total b').textContent") == "$3.00"
+    stats = "[...document.querySelectorAll('.usage-stat b')].map(n => n.textContent)"
+    assert chrome_page.eval(stats) == ["4", "$0.75", "12K", "120"]
+    legend = "document.querySelector('.usage-model .what span').textContent"
+    assert chrome_page.eval(legend) == "4 conversations"
+    assert not chrome_page.exceptions
+
+
+def test_usage_does_not_show_zero_when_only_unpriced_models_were_used(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const now = Date.now() / 1000;
+      const items = [0, 1].map(i => ({ id: `s${i}`, updated: now - 60, model: 'local-model',
+        input: 1000, output: 10, cost: 0, cost_known: false }));
+      const real = window.fetch;
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
+        ? Promise.resolve(Response.json({ items, note: '' })) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .usage-model'))")
+    assert chrome_page.eval("document.querySelector('.usage-total b').textContent") == "—"
+    assert chrome_page.eval("document.querySelector('.usage-empty').textContent") == (
+        "No price is known for the models used in this period.")
+    assert chrome_page.eval("document.querySelector('.usage-ring .middle b').textContent") == "—"
+    assert chrome_page.eval("document.querySelector('.usage-model .amount').textContent") == "No price"
+    stats = "[...document.querySelectorAll('.usage-stat b')].map(n => n.textContent)"
+    assert chrome_page.eval(stats) == ["2", "—", "2K", "20"]
+    assert not chrome_page.exceptions

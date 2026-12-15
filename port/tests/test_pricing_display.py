@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 
 import pytest
 from rich.console import Console
@@ -105,3 +106,51 @@ def test_plan_sign_in_cost_is_labelled_as_api_equivalent(tmp_path):
     assert "≈$0.42 at API prices" in ui.status_text(agent)
     agent.meta["auth"] = "api_key"
     assert "· $0.42" in ui.status_text(agent) and "API prices" not in ui.status_text(agent)
+
+def test_deepseek_flash_is_priced_like_the_latest_flash():
+    from freehand import stats
+    assert stats.estimate("deepseek-flash", 1_000_000, 0, 0, 1_000_000) == pytest.approx(0.75)
+    assert stats.estimate("gw-deepseek-flash", 1_000_000, 0, 0, 0) == pytest.approx(0.15)
+
+
+def test_stats_estimates_use_the_long_context_tier_too():
+    from freehand import stats
+    assert stats.estimate("gpt-6-astra", 300_000, 200_000, 0, 1_000) == pytest.approx(
+        100_000 * 20e-6 + 200_000 * 2e-6 + 1_000 * 75e-6)
+
+
+def test_a_historical_call_without_a_price_is_estimated_from_its_tokens(tmp_path):
+    from freehand import stats
+    log = tmp_path / "s" / "log"
+    log.mkdir(parents=True)
+    event = {"kind": "model_call", "ts": 100.0, "request_model": "deepseek-flash",
+             "input_tokens": 1_000_000, "cached_tokens": 500_000, "cache_write_tokens": 0,
+             "output_tokens": 100_000, "cost_usd": None}
+    (log / "journal.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    records = stats.session_usage({"path": tmp_path / "s", "id": "s1", "updated": 100.0}, "deepseek-flash")
+    expected = 500_000 * 0.15e-6 + 500_000 * 0.003e-6 + 100_000 * 0.60e-6
+    assert records[0]["cost_known"] is True and records[0]["cost"] == pytest.approx(expected)
+
+
+def test_a_session_pricing_override_estimates_unpriced_calls(tmp_path):
+    from freehand import stats
+    log = tmp_path / "s" / "log"
+    log.mkdir(parents=True)
+    event = {"kind": "model_call", "ts": 100.0, "request_model": "my-model", "input_tokens": 1000,
+             "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 100, "cost_usd": None}
+    (log / "journal.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    custom = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
+    records = stats.session_usage({"path": tmp_path / "s", "id": "s1", "updated": 100.0}, "my-model", custom)
+    assert records[0]["cost_known"] is True and records[0]["cost"] == pytest.approx(0.01 + 0.005)
+
+
+def test_a_historical_session_with_only_totals_is_estimated_once_a_price_is_known(tmp_path):
+    from freehand import stats
+    folder = tmp_path / "s"
+    folder.mkdir()
+    s = {"path": folder, "id": "s1", "updated": 200.0,
+         "meta": {"model_calls": 2, "input_tokens": 1_000_000, "cached_tokens": 0,
+                  "output_tokens": 100_000, "cost_known": False}}
+    records = stats.session_usage(s, "deepseek-flash")
+    assert len(records) == 1 and records[0]["calls"] == 2 and records[0]["cost_known"] is True
+    assert records[0]["cost"] == pytest.approx(0.15 + 0.06)

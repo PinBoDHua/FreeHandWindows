@@ -142,6 +142,7 @@ PRICING: dict[str, dict[str, Any]] = {
     "deepseek-v4-pro": _per_million(0.66, 0.022, 0.66, 1.98),
     "deepseek-v4.1-flash": _per_million(0.15, 0.003, 0.15, 0.60),
     "deepseek-v4-flash": _per_million(0.15, 0.003, 0.15, 0.60),
+    "deepseek-flash": _per_million(0.15, 0.003, 0.15, 0.60),    # DeepSeek API alias of the latest Flash
     "deepseek-chat": _per_million(0.28, 0.028, 0.28, 0.42),
     "deepseek-reasoner": _per_million(0.28, 0.028, 0.28, 0.42),
     "kimi-k3.1-pro": _per_million(2.00, 0.20, 2.00, 10.00),
@@ -162,6 +163,23 @@ PRICING: dict[str, dict[str, Any]] = {
                  "long_above": 200_000},
     "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
 }
+
+
+def pricing_for(model: Any, custom: Any = None) -> dict[str, Any] | None:
+    """Per-token rates for a model: the session's own pricing_per_token, the built-in table, then models.json."""
+    if isinstance(custom, dict) and custom:
+        return custom
+    name = str(model or "")
+    return PRICING.get(name) or PRICING.get(base_model(name)) or cached_pricing(name)
+
+
+def cost_of(pr: dict[str, Any], inp: int, cached: int, written: int, out: int) -> float:
+    """USD for one call at *pr* rates; a long request is billed entirely at its "long" rates."""
+    rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+    plain = max(inp - cached - written, 0)              # input tokens neither read from nor written to the cache
+    return (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
+            + written * float(rate.get("cache_write", rate.get("input", 0)))
+            + out * float(rate.get("output", 0)))
 
 
 def cached_pricing(model: str) -> dict[str, Any] | None:
@@ -1526,15 +1544,11 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
+        pr = pricing_for(priced, self.cfg.get("pricing_per_token"))
         m = self.meta
         reported_cost = u.get("cost_usd")
         if pr:
-            rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
-            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
-            cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0)))
-                    + out * float(rate.get("output", 0)))
+            cost = cost_of(pr, inp, cached, written, out)
             has_cost = True
         elif isinstance(reported_cost, (int, float)):
             cost = float(reported_cost)

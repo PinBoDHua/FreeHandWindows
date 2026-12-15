@@ -890,6 +890,24 @@ def test_a_branch_adds_only_its_own_calls_and_usage_follows_call_dates(client):
     assert sum(item["input"] for row in rows for item in row["usage"] if item["updated"] == now) == 50
 
 
+def test_usage_estimates_calls_recorded_before_their_model_had_a_price(client):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    cfg = json.loads((c.dir / "config.json").read_text(encoding="utf-8"))
+    cfg["model"] = "deepseek-flash"
+    (c.dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    c.agent.meta.update(turn=1, model_calls=1, input_tokens=1_000_000, output_tokens=1_000_000,
+                        cost_usd=0, cost_known=False)
+    c.agent.journal("model_call", request_model="deepseek-flash", input_tokens=1_000_000, cached_tokens=0,
+                    cache_write_tokens=0, output_tokens=1_000_000, cost_usd=None)
+    c.agent.save_meta()
+    status, data = get(client, "usage")
+    assert status == 200
+    row = next(r for r in data["items"] if r["id"] == sid)
+    assert row["cost_known"] is True and row["cost"] == pytest.approx(0.75)
+    assert row["usage"][0]["cost"] == pytest.approx(0.75)
+
+
 def test_app_inbox_keeps_outcomes_and_usage_is_local(client):
     from test_no_project import record
     sid = create(client, True)

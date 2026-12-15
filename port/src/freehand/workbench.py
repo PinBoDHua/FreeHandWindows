@@ -624,7 +624,7 @@ class Workbench:
                             "summary": str(ended.get("summary") or "") if outcome == state else ""})
                 c = self.hub.controllers.get(s["id"])
                 if action == "usage":
-                    usage = stats.session_usage(s, row["model"])
+                    usage = stats.session_usage(s, row["model"], config.get("pricing_per_token"))
                     if not usage:
                         continue
                     row.update(usage=usage, cost=sum(u["cost"] for u in usage),

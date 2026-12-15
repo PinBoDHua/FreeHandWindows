@@ -526,8 +526,8 @@ def test_models_catalog_sync_updates_context_window_and_pricing_and_stats(capsys
     assert session.context_window("acme-coder-9") == 512000
     cost = stats.estimate("acme-coder-9", 1_000_000, 0, 0, 1_000_000)
     assert cost == pytest.approx(10.0)
-    # Gateway-prefixed built-in model also resolves via base_model
-    assert stats.estimate("gw-gpt-6-astra", 1_000_000, 0, 0, 0) == pytest.approx(10.0)
+    # Gateway-prefixed built-in model also resolves via base_model, at the long-context rate for 1M tokens
+    assert stats.estimate("gw-gpt-6-astra", 1_000_000, 0, 0, 0) == pytest.approx(20.0)
 
 
 def test_mcp_sanitizes_mime_extension_and_persistent_daemon_keeps_state(tmp_path, capsys):

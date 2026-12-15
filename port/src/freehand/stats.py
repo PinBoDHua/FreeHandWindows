@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from freehand import session
-from freehand.runtime.agent import PRICING, base_model, cached_pricing
+from freehand.runtime.agent import cost_of, pricing_for
 
 
 @dataclass
@@ -44,14 +44,10 @@ class Totals:
             self.cost += cost
 
 
-def estimate(model: str | None, inp: int, cached: int, written: int, out: int) -> float | None:
-    name = str(model or "")
-    pr = PRICING.get(name) or PRICING.get(base_model(name)) or cached_pricing(name)
-    if not pr:
-        return None
-    plain = max(inp - cached - written, 0)
-    return (plain * pr["input"] + cached * pr["cached_input"] + written * pr.get("cache_write", pr["input"])
-            + out * pr["output"])
+def estimate(model: str | None, inp: int, cached: int, written: int, out: int,
+             pricing: dict[str, Any] | None = None) -> float | None:
+    pr = pricing_for(model, pricing)
+    return cost_of(pr, inp, cached, written, out) if pr else None
 
 
 def _lines(path: Path) -> Iterable[dict[str, Any]]:
@@ -66,8 +62,10 @@ def _lines(path: Path) -> Iterable[dict[str, Any]]:
         return
 
 
-def session_usage(s: dict[str, Any], model: str | None) -> list[dict[str, Any]]:
-    """Get the calls made by this session, excluding any journal copied from its parent."""
+def session_usage(s: dict[str, Any], model: str | None,
+                  pricing: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Get the calls made by this session, excluding any journal copied from its parent. Calls recorded before
+    their model had a price are estimated from their tokens at today's rates."""
     meta = s.get("meta") or {}
     inherited = meta.get("inherited_usage") or {}
     records = []
@@ -81,12 +79,20 @@ def session_usage(s: dict[str, Any], model: str | None) -> list[dict[str, Any]]:
                     event = json.loads(line)
                     if event.get("kind") != "model_call":
                         continue
-                    records.append({"model": event.get("request_model") or model, "updated": float(event["ts"]),
-                                    "calls": 1, "input": int(event["input_tokens"]),
-                                    "cached": int(event.get("cached_tokens") or 0),
-                                    "written": int(event.get("cache_write_tokens") or 0),
-                                    "output": int(event["output_tokens"]), "cost": float(event.get("cost_usd") or 0),
-                                    "cost_known": event.get("cost_usd") is not None})
+                    name = event.get("request_model") or model
+                    inp = int(event["input_tokens"])
+                    cached = int(event.get("cached_tokens") or 0)
+                    written = int(event.get("cache_write_tokens") or 0)
+                    out = int(event["output_tokens"])
+                    recorded = event.get("cost_usd")
+                    if isinstance(recorded, (int, float)):
+                        cost, known = float(recorded), True
+                    else:
+                        estimated = estimate(name, inp, cached, written, out, pricing)
+                        cost, known = (estimated, True) if estimated is not None else (0.0, False)
+                    records.append({"model": name, "updated": float(event["ts"]), "calls": 1,
+                                    "input": inp, "cached": cached, "written": written, "output": out,
+                                    "cost": cost, "cost_known": known})
                 except (KeyError, TypeError, ValueError, AttributeError):
                     continue
     except OSError:
@@ -101,23 +107,31 @@ def session_usage(s: dict[str, Any], model: str | None) -> list[dict[str, Any]]:
         def unrecorded(key: str, field: str) -> int:
             return max(0, own(key) - sum(r[field] for r in records))
 
-        cost = float(meta.get("cost_usd") or 0) - float(inherited.get("cost_usd") or 0)
+        inp, cached = unrecorded("input_tokens", "input"), unrecorded("cached_tokens", "cached")
+        written, out = unrecorded("cache_write_tokens", "written"), unrecorded("output_tokens", "output")
+        billed = float(meta.get("cost_usd") or 0) - float(inherited.get("cost_usd") or 0)
+        cost = max(0.0, billed - sum(r["cost"] for r in records))
+        known = bool(meta.get("cost_known", True))
+        if not known:
+            estimated = estimate(model, inp, cached, written, out, pricing)
+            if estimated is not None:
+                cost, known = estimated, True
         records.append({"model": model, "updated": s["updated"], "calls": max(0, missing),
-                        "input": unrecorded("input_tokens", "input"), "cached": unrecorded("cached_tokens", "cached"),
-                        "written": unrecorded("cache_write_tokens", "written"),
-                        "output": unrecorded("output_tokens", "output"),
-                        "cost": max(0, cost - sum(r["cost"] for r in records)),
-                        "cost_known": meta.get("cost_known", True)})
+                        "input": inp, "cached": cached, "written": written, "output": out,
+                        "cost": cost, "cost_known": known})
     return records
 
 
 def freehand(since: float, by: dict[str, Totals]) -> None:
     for s in session.all_sessions():
         try:
-            model = json.loads((s["path"] / "config.json").read_text(encoding="utf-8")).get("model")
+            cfg = json.loads((s["path"] / "config.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            model = None
-        for record in session_usage(s, model):
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        model, pricing = cfg.get("model"), cfg.get("pricing_per_token")
+        for record in session_usage(s, model, pricing):
             if record["updated"] < since:
                 continue
             name = record["model"]

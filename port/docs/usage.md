@@ -359,8 +359,9 @@ is off when the working directory is your home directory.
 The cost shown to you and to the model comes from a built-in table of list prices
 (`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py), with the date each block was read). Providers
 change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
-does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
-at API prices, not what you are charged.
+does not know shows no cost rather than a wrong one; once a price is added or synced, older calls that recorded their
+tokens are estimated at the new rates. With a ChatGPT sign-in the figure is what the tokens would cost at API prices,
+not what you are charged.
 
 ## Steering a running response
 

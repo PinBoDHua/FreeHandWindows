@@ -563,12 +563,12 @@
     const [from, to] = [rgb(SPECTRUM[i]), rgb(SPECTRUM[i + 1])];
     return `rgb(${from.map((v, k) => Math.round(v + (to[k] - v) * (x - i))).join(" ")})`;
   };
-  function modelRing(models, cost) {
+  function modelRing(models, cost, known = true) {
     const box = el("div", "usage-models"), figure = el("div", "usage-ring"), legend = el("div", "usage-legend");
     const paint = el("div", "paint"), ranked = [...models].sort((a, b) => b[1].cost - a[1].cost);
     const middle = el("div", "middle"), centre = (big, small) => middle.replaceChildren(el("b", "", big),
       el("span", "", small));
-    const whole = () => centre(money(cost), tr(`${ranked.length} model${ranked.length === 1 ? "" : "s"}`,
+    const whole = () => centre(known ? money(cost) : "—", tr(`${ranked.length} model${ranked.length === 1 ? "" : "s"}`,
       `${ranked.length} 个模型`));
     // where each priced model's stretch starts and ends, as fractions of the way round
     const spans = [];
@@ -1345,6 +1345,8 @@
         const from = since(period);
         const found = records.filter((s) => s.updated >= from && s.updated <= Date.now() / 1000 && mine(s));
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
+        const unpriced = found.some((s) => s.cost_known === false);
+        const totalKnown = cost > 0 || !unpriced;       // a zero total caused only by missing prices is not "$0"
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
         {
@@ -1355,7 +1357,8 @@
         }
 
         const overview = el("div", "usage-overview"), head = el("div", "usage-head"), total = el("div", "usage-total");
-        const whole = money(cost), cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
+        const whole = totalKnown ? money(cost) : "—";
+        const cents = /^\$[\d,]+\.\d\d$/.test(whole) ? whole.slice(-3) : "";
         const figure = el("b", "", cents ? whole.slice(0, -3) : whole);
         if (cents) figure.append(el("small", "", cents));
         const caption = onPlan() ? { month: tr("Covered by your plan this month, at API prices",
@@ -1377,27 +1380,31 @@
         // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
         overview.append(cost > 0 ? usageChart(found, period)
           : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
-            "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
+            "这段时间没有使用该订阅。") : unpriced ? tr("No price is known for the models used in this period.",
+            "这段时间使用的模型没有已知价格。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
         const conversations = new Set(found.map((s) => s.id)).size;
         figures.append(stat(tr("Conversations", "会话"), conversations.toLocaleString()),
-          stat(tr("Per conversation", "平均每个会话"), conversations ? money(cost / conversations) : "—"),
+          stat(tr("Per conversation", "平均每个会话"),
+            conversations && totalKnown ? money(cost / conversations) : "—"),
           stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
           stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
         overview.append(figures);
         result.replaceChildren(overview);
 
         const models = new Map();
-        for (const s of found) {
-          const m = models.get(s.model) || { cost: 0, priced: false, count: 0 };
-          m.cost += s.cost || 0; m.count += 1; m.priced = m.priced || s.cost_known !== false;
+        for (const s of found) {                       // one item per call, but conversations are counted once each
+          const m = models.get(s.model) || { cost: 0, priced: false, count: 0, ids: new Set() };
+          m.cost += s.cost || 0;
+          if (!m.ids.has(s.id)) { m.ids.add(s.id); m.count += 1; }
+          m.priced = m.priced || s.cost_known !== false;
           models.set(s.model, m);
         }
         if (!models.size) return;
-        result.append(el("h3", "", tr("By model", "按模型")), modelRing(models, cost));
-        if (found.some((s) => s.cost_known === false)) {
+        result.append(el("h3", "", tr("By model", "按模型")), modelRing(models, cost, totalKnown));
+        if (unpriced) {
           result.append(text(tr("Some models have no known price, so the totals leave them out.",
             "部分模型没有已知价格，总计未包含它们。")));
         }
