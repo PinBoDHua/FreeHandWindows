@@ -989,7 +989,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         return 2
     try:
         if action == "call":
-            text = sys.stdin.read() if args.arguments == "-" else args.arguments
+            if args.arguments != "-":
+                text = args.arguments
+            elif getattr(sys.stdin, "buffer", None) is not None:
+                # Windows pipes are UTF-8 in Git Bash and MCP programs; the console code page would corrupt them.
+                text = sys.stdin.buffer.read().decode("utf-8", "replace")
+            else:
+                text = sys.stdin.read()
             try:
                 arguments = json.loads(text or "{}")
             except ValueError as exc:
