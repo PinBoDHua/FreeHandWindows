@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,18 +88,20 @@ def find_node() -> tuple[str, dict[str, str]] | None:
         candidates.append((desktop, True))
     try:
         exe = Path(sys.executable).resolve()
+        own = os.path.normcase(str(exe))
         for parent in list(exe.parents)[:4]:
             for name in ("Freehand.exe", "Freehand"):
                 candidate = parent / name
-                if candidate.is_file():
+                if candidate.is_file() and os.path.normcase(str(candidate.resolve())) != own:
                     candidates.append((str(candidate), True))
     except OSError:
         pass
     seen: set[str] = set()
     for path, electron in candidates:
-        if not path or path.lower() in seen:
+        key = os.path.normcase(str(Path(path).resolve())) if Path(path).exists() else os.path.normcase(path)
+        if not path or key in seen:
             continue
-        seen.add(path.lower())
+        seen.add(key)
         if not Path(path).is_file():
             continue
         env = {**os.environ, "NODE_NO_WARNINGS": "1"}
@@ -112,7 +115,9 @@ def find_node() -> tuple[str, dict[str, str]] | None:
                                     env=env, **kwargs)
         except (OSError, subprocess.SubprocessError):
             continue
-        if result.returncode == 0 and result.stdout.strip():
+        version = result.stdout.strip()
+        match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", version) if result.returncode == 0 else None
+        if match and int(match.group(1)) >= 22:
             return path, ({"ELECTRON_RUN_AS_NODE": "1", "NODE_NO_WARNINGS": "1"} if electron
                           else {"NODE_NO_WARNINGS": "1"})
     return None
