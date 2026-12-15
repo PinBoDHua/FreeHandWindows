@@ -6,6 +6,8 @@
 .workbench p { margin: 0; line-height: 1.55; }
 .workbench select, #drawer-tools select { color: var(--ink); background-color: var(--raised);
   border: 1px solid var(--hair); border-radius: 6px; padding: 6px 26px 6px 8px; max-width: 100%; font-size: 12px; }
+.workbench select.open, #drawer-tools select.open, .appearance-row select.open {
+  background-color: var(--fill-strong); border-color: var(--muted); box-shadow: var(--ring); }
 .wb-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .wb-tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--hair); padding-bottom: 10px; }
 .wb-tabs .btn { border-color: transparent; background: none; color: var(--muted); font-weight: 400;

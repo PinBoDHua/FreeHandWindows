@@ -511,6 +511,9 @@ function popMenu(anchor, rows, cls = "", point = null) {
   pop.setAttribute("role", "menu");
   pop.querySelectorAll("button").forEach((b) => b.setAttribute("role", "menuitem"));
   let prefix = "", typedAt = 0;
+  pop.addEventListener("keyup", (event) => {
+    if (event.key === " " || event.key === "Enter") event.preventDefault();
+  });
   pop.addEventListener("keydown", (event) => {
     if (composing(event) || event.ctrlKey || event.metaKey || event.altKey) return;
     // Let the browser move from the trigger to its next/previous control after dismissing the menu.
@@ -552,6 +555,178 @@ function popMenu(anchor, rows, cls = "", point = null) {
   growFrom(pop, box, left, below);
   return pop;
 }
+
+// ---- select lists -------------------------------------------------------------------------------------------------
+// A native <select> keeps its value, label, focus and place in the page; only the list it opens is drawn here, on
+// the app's own surface, instead of the operating system's grey menu.
+let selectMenuSeq = 0;
+
+function selectTrigger(event) {
+  const direct = event.target.closest?.("select");
+  if (direct) return direct;
+  const label = event.target.closest?.("label");
+  return label?.control?.tagName === "SELECT" ? label.control : null;
+}
+
+function selectLabel(select) {
+  const name = select.getAttribute("aria-label") || select.title;
+  if (name) return name;
+  const label = select.labels?.[0];
+  if (!label) return "";
+  const words = [...label.childNodes].filter((node) => node !== select
+    && !(node.nodeType === Node.ELEMENT_NODE && node.contains(select)))
+    .map((node) => node.textContent).join(" ").replace(/\s+/g, " ").trim();
+  return words;
+}
+
+function openSelectMenu(select) {
+  if (!select || select.disabled || select.multiple || !select.options.length) return;
+  closeMenus();
+  view.menuFrom = select;
+  select.setAttribute("aria-expanded", "true");
+  select.classList.add("open");
+  const pop = el("div", "pop select-menu");
+  const id = `select-menu-${++selectMenuSeq}`;
+  pop.id = id;
+  pop.setAttribute("role", "listbox");
+  const name = selectLabel(select);
+  if (name) pop.setAttribute("aria-label", name);
+  select.setAttribute("aria-controls", id);
+  const buttons = [];
+  let current = null;
+  const pick = (index) => {
+    if (!select.isConnected) return;
+    closeMenus();
+    select.selectedIndex = index;
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    if (select.isConnected) select.focus({ preventScroll: true });
+  };
+  [...select.options].forEach((option, index) => {
+    const button = el("button", "select-option");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.id = `${id}-option-${index}`;
+    button.dataset.value = option.value;
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", String(index === select.selectedIndex));
+    if (option.disabled) button.disabled = true;
+    if (option.title) button.title = option.title;
+    button.append(el("span", "select-option-label", option.textContent));
+    if (index === select.selectedIndex) button.append(icon("check"));
+    button.addEventListener("click", () => pick(index));
+    buttons.push(button);
+    if (index === select.selectedIndex) current = button;
+    pop.append(button);
+  });
+  if (!pop.childElementCount) return;
+  let prefix = "", typedAt = 0;
+  pop.addEventListener("keydown", (event) => {
+    if (composing(event) || event.ctrlKey || event.metaKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      leaveMenu();
+    } else if (event.key === "Tab") {
+      leaveMenu();
+    } else if ((event.key === "Enter" || event.key === " ") && event.target.closest("button")) {
+      event.preventDefault();
+      event.target.click();
+    } else if (event.key.length === 1 && event.key.trim() && !event.altKey) {
+      event.preventDefault();
+      const available = buttons.filter((b) => !b.disabled);
+      if (!available.length) return;
+      const letter = event.key.toLocaleLowerCase(), now = Date.now();
+      prefix = now - typedAt < 700 ? prefix + letter : letter;
+      typedAt = now;
+      if ([...prefix].every((c) => c === letter)) prefix = letter;
+      const at = available.indexOf(document.activeElement);
+      const next = [...available.slice(at + 1), ...available.slice(0, at + 1)].find((b) =>
+        b.textContent.trim().toLocaleLowerCase().startsWith(prefix));
+      next?.focus();
+    } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const available = buttons.filter((b) => !b.disabled);
+      if (!available.length) return;
+      const at = available.indexOf(document.activeElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? available.length - 1
+        : (at + (event.key === "ArrowDown" ? 1 : available.length - 1)
+           + (at < 0 && event.key === "ArrowUp" ? 1 : 0)) % available.length;
+      const target = available[next];
+      target?.focus();
+      if (target) select.setAttribute("aria-activedescendant", target.id);
+    }
+  });
+  const host = select.closest("dialog");
+  (host || document.body).append(pop);
+  const box = select.getBoundingClientRect();
+  pop.style.minWidth = `${Math.min(Math.max(box.width, 200), innerWidth - 16)}px`;
+  const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), Math.max(innerWidth - pop.offsetWidth - 8, 8));
+  const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
+  pop.style.left = `${left}px`;
+  pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
+  growFrom(pop, box, left, below);
+  watchMenu(pop, select);
+  const cleanup = pop._cleanup;
+  const onScroll = (event) => {
+    if (!pop.isConnected || pop.contains(event.target)) return;
+    closeMenus();
+  };
+  const onClose = () => { if (pop.isConnected) closeMenus(); };
+  addEventListener("scroll", onScroll, true);
+  host?.addEventListener("close", onClose, { once: true });
+  pop._cleanup = () => {
+    cleanup();
+    removeEventListener("scroll", onScroll, true);
+    host?.removeEventListener("close", onClose);
+    select.classList.remove("open");
+    select.removeAttribute("aria-controls");
+    select.removeAttribute("aria-activedescendant");
+  };
+  const focusAt = current && !current.disabled ? current : buttons.find((b) => !b.disabled);
+  if (focusAt) {
+    focusAt.focus({ preventScroll: true });
+    focusAt.scrollIntoView({ block: "nearest" });
+    select.setAttribute("aria-activedescendant", focusAt.id);
+  }
+}
+
+document.addEventListener("mousedown", (event) => {
+  if (event.button !== 0) return;
+  const select = selectTrigger(event);
+  if (!select || select.disabled) return;
+  event.preventDefault();                             // the browser's own list never opens
+  if (toggleMenuClosed(select)) {
+    select.focus({ preventScroll: true });
+    return;
+  }
+  openSelectMenu(select);
+}, true);
+document.addEventListener("click", (event) => {
+  if (selectTrigger(event)) event.preventDefault();
+}, true);
+document.addEventListener("touchstart", (event) => {
+  const select = selectTrigger(event);
+  if (!select || select.disabled) return;
+  event.preventDefault();
+  if (toggleMenuClosed(select)) {
+    select.focus({ preventScroll: true });
+    return;
+  }
+  openSelectMenu(select);
+}, { capture: true, passive: false });
+document.addEventListener("keydown", (event) => {
+  const select = event.target.closest?.("select");
+  if (!select || select.disabled || composing(event) || event.ctrlKey || event.metaKey) return;
+  if (event.altKey && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+  if (!["Enter", " ", "F4", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+  event.preventDefault();
+  if (toggleMenuClosed(select)) {
+    select.focus({ preventScroll: true });
+    return;
+  }
+  openSelectMenu(select);
+}, true);
 
 // ---- dialogs ------------------------------------------------------------------------------------------------------
 const dialog = $("dialog");
