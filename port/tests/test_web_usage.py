@@ -222,6 +222,43 @@ def test_models_connections_and_the_sidebar_show_the_deepseek_balance(client, ch
     assert not chrome_page.exceptions
 
 
+def test_service_balance_card_reaches_the_top_up_link_with_the_pointer(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const limits = [{ id: 'deepseek', name: 'DeepSeek', service: 'DeepSeek API', state: 'ok',
+        source: 'DeepSeek API', manage: 'https://platform.deepseek.com/top_up', available: true,
+        balances: [{ currency: 'CNY', total: '12.17', granted: '0.00', topped_up: '12.17' }] }];
+      const real = window.fetch, answer = (data) => Promise.resolve(new Response(JSON.stringify(data)));
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/limits')
+        ? answer({ items: limits }) : real(path, options);
+    })()""")
+    chrome_page.eval("drawService('DeepSeek API')")
+    chrome_page.wait_for("document.querySelector('#service .quota-amount')?.textContent === '¥12.17'")
+    chrome_page.eval("document.addEventListener('click', e => { if (e.target.closest('#service-card a')) {"
+                     " e.preventDefault(); window.__topped = true; } }, true)")
+    pill = chrome_page.eval("""(() => {
+      const r = document.querySelector('#service').getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()""")
+    chrome_page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": pill[0], "y": pill[1]})
+    chrome_page.wait_for("getComputedStyle(document.querySelector('#service-card')).display === 'grid'")
+    geometry = chrome_page.eval("""(() => {
+      const card = document.querySelector('#service-card').getBoundingClientRect();
+      const button = document.querySelector('#service').getBoundingClientRect();
+      const link = document.querySelector('#service-card a').getBoundingClientRect();
+      return [[link.x + link.width / 2, (card.bottom + button.top) / 2],
+              [link.x + link.width / 2, link.y + link.height / 2]];
+    })()""")
+    chrome_page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": geometry[0][0], "y": geometry[0][1]})
+    assert chrome_page.eval("getComputedStyle(document.querySelector('#service-card')).display") == "grid"
+    chrome_page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": geometry[1][0], "y": geometry[1][1]})
+    assert chrome_page.eval("getComputedStyle(document.querySelector('#service-card')).display") == "grid"
+    click(chrome_page, "#service-card a")
+    assert chrome_page.eval("window.__topped") is True
+    assert not chrome_page.exceptions
+
+
 def test_usage_page_offers_codex_signin_for_chatgpt_limits(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)

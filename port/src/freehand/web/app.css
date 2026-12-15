@@ -262,8 +262,10 @@ section.folded > :not(.side-head, .side-mark) { display: none; }
   display: none; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 3px 9px; align-items: center;
   padding: 12px 14px; background: var(--raised); border: 1px solid var(--hair); border-radius: 10px;
   box-shadow: var(--shadow); font-size: 12.5px; color: var(--ink); }
-#service-wrap:hover #service-card:not([hidden]), #service:focus-visible + #service-card:not([hidden]) {
-  display: grid; }
+#service-wrap:hover #service-card:not([hidden]), #service:focus-visible + #service-card:not([hidden]),
+#service-card:focus-within:not([hidden]) { display: grid; }
+/* The card sits above the button with a visual gap; this invisible strip keeps the pointer inside the hover area. */
+#service-card::after { content: ""; position: absolute; left: 0; right: 0; bottom: -9px; height: 9px; }
 #service-card b { grid-column: 1 / -1; font-weight: 600; margin-bottom: 5px; text-transform: capitalize; }
 #service-card .row { display: contents; }
 #service-card .left { font-variant-numeric: tabular-nums; font-weight: 500; }
