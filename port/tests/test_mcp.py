@@ -155,10 +155,11 @@ def test_mcp_http_rpc_and_subprocess_errors_share_redaction(tmp_path, monkeypatc
     url = f"https://example.test/{marker}"
     spec = {"url": url}
 
-    def fail(req, **kwargs):
-        raise urllib.error.HTTPError(req.full_url, 403, "Denied", {}, io.BytesIO(marker.encode()))
+    class FailOpener:
+        def open(self, req, **kwargs):
+            raise urllib.error.HTTPError(req.full_url, 403, "Denied", {}, io.BytesIO(marker.encode()))
 
-    monkeypatch.setattr(mcp.auth, "open_same_origin", fail)
+    monkeypatch.setattr(mcp, "_OPENER", FailOpener())
     with pytest.raises(mcp.McpError, match="HTTP 403") as exc:
         mcp.Http(spec).send({})
     assert marker not in str(exc.value)
@@ -383,31 +384,29 @@ def test_sock_call_wraps_socket_and_decode_errors_as_mcp_error():
                     t.join(2)
 
 
-def test_http_mcp_uses_the_same_origin_policy_for_session_and_credential_headers(monkeypatch):
-    from freehand.runtime import auth
-
+def test_http_mcp_sends_session_and_credential_headers_only_to_the_configured_address(monkeypatch):
     url = "https://mcp.example.test/stream"
     transport = mcp.Http({"url": url, "headers": {"Authorization": "test-auth", "X-Service-Key": "test-header"}})
     transport.session = "test-session"
+    seen: dict[str, object] = {}
 
-    def open_same_origin(request, *, timeout):
-        assert request.full_url == url and timeout == transport.timeout
-        assert {key.lower(): value for key, value in request.header_items()} == {
+    class Response(io.BytesIO):
+        headers = {"Content-Type": "application/json"}
+
+    class Opener:
+        def open(self, request, *, timeout):
+            seen["url"], seen["timeout"] = request.full_url, timeout
+            seen["headers"] = {key.lower(): value for key, value in request.header_items()}
+            return Response(b'{"jsonrpc": "2.0", "id": 1, "result": {}}')
+
+    monkeypatch.setattr(mcp, "_OPENER", Opener())
+    transport.send({"method": "tools/list", "id": 1})
+    assert seen == {
+        "url": url,
+        "timeout": transport.timeout,
+        "headers": {
             "authorization": "test-auth", "x-service-key": "test-header", "mcp-session-id": "test-session",
             "content-type": "application/json", "accept": "application/json, text/event-stream",
             "user-agent": f"freehand/{mcp.__version__}",
-        }
-        response = io.BytesIO()
-        try:
-            return auth.SameOriginRedirectHandler().redirect_request(request, response, 302, "Found", {},
-                                                                      "https://another.example.test/stream")
-        finally:
-            assert response.closed
-
-    def unexpected_dispatch(*args, **kwargs):
-        pytest.fail("MCP must use the origin-checked transport")
-
-    monkeypatch.setattr(auth, "open_same_origin", open_same_origin)
-    monkeypatch.setattr(mcp.urllib.request, "urlopen", unexpected_dispatch)
-    with pytest.raises(mcp.McpError, match="Configure its final address"):
-        transport.send({"method": "tools/list"})
+        },
+    }

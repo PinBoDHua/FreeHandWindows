@@ -49,6 +49,16 @@ DAEMON_IDLE_S = 300.0
 _SAFE_EXT = re.compile(r"^[a-z0-9]{1,10}$")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would re-send the configured headers to whatever address a redirect names; a redirect is an error."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 class McpError(Exception):
     """What went wrong with a server, in words for whoever ran the command."""
 
@@ -83,7 +93,7 @@ def describe(spec: dict[str, Any]) -> str:
 
 # ---- transports --------------------------------------------------------------------------------------------------- #
 _REDACTIONS = [
-    (re.compile(r"https?://[^\s\"'<>]+", re.I), "[URL]"),
+    (re.compile(r"https?://[^\s\"'<>;]+", re.I), "[URL]"),
     (re.compile(r"""(?i)(["']?[\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)["']?\s*[:=]\s*)"""
                 r"""(?:"(?:\\.|[^"\\])*"|'[^']*')"""), r"\1…"),
     (re.compile(r"(?i)\b([\w-]+[_-](?:token|secret|password|passwd|key))(\s*[=:]\s*)[^\s'\";,]+"), r"\1\2…"),
@@ -229,7 +239,7 @@ class Http:
             headers["MCP-Protocol-Version"] = self.version
         try:
             req = urllib.request.Request(self.url, data=json.dumps(message).encode(), headers=headers, method="POST")
-            with auth.open_same_origin(req, timeout=self.timeout) as resp:
+            with _OPENER.open(req, timeout=self.timeout) as resp:
                 self.session = resp.headers.get("Mcp-Session-Id") or self.session
                 kind = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
                 if kind == "text/event-stream":
@@ -251,10 +261,13 @@ class Http:
                     body = resp.read()
                     if body.strip():
                         self._take(body.decode("utf-8", "replace"))
-        except auth.RedirectBlocked:
-            raise McpError("the MCP server redirected to another origin. Configure its final address.") from None
         except urllib.error.HTTPError as exc:
             exc.close()
+            if exc.code in (301, 302, 303, 307, 308):
+                where = (exc.headers.get("Location") if exc.headers else "") or "another address"
+                raise McpError(f"the server redirected (HTTP {exc.code}) to {where}; redirects are not followed, "
+                               "because the configured headers are for this address only. Check the complete "
+                               "endpoint with the service provider before changing the server's url") from None
             raise McpError(f"the server answered HTTP {exc.code}") from None
         except (OSError, ValueError):
             raise McpError("could not reach the MCP server") from None
