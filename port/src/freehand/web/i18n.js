@@ -580,6 +580,23 @@
     "the skills a session here is told about": "查看此处会话可用的技能", "sign in, or add an API key": "登录或添加 API 密钥",
     "theme, notifications and the rest": "主题、通知和其他设置", "keys and commands": "快捷键与命令",
   });
+  Object.assign(zh, {
+    "Session statistics": "会话统计", "Session stats": "会话统计", "Token usage": "Token 用量",
+    "Context usage": "上下文用量",
+    "Model time": "模型用时", "Tool call time": "工具调用用时",
+    "Average first token (TTFT)": "首 token 平均（TTFT）", "Output speed (TPS)": "输出速度（TPS）",
+    "Cache hit": "缓存命中", "Uncached input": "未缓存输入", "Cache read": "缓存读取", "Output": "输出",
+    "System prompt": "系统提示词", "Tool definitions": "工具定义", "Conversation messages": "对话消息",
+  });
+  patterns.push(
+    [/^(\d+) turns? (\d+) steps? · (\d+) tok\/s$/, "$1 轮 $2 步 · $3 tok/s"],
+    [/^(\d+) turns? (\d+) steps?$/, "$1 轮 $2 步"],
+    [/^(.+ tok) · cache hit ((?:\d+(?:\.\d+)?%)|—)$/, "$1 · 缓存命中 $2"],
+    [/^(\d+)h (\d+)m$/, "$1小时$2分"],
+    [/^(\d+)m (\d+)s$/, "$1分$2秒"],
+    [/^(\d+)s$/, "$1秒"],
+    [/^Context used (\d+)%$/, "上下文已用 $1%"],
+  );
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's

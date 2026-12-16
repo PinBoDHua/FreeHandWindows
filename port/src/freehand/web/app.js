@@ -52,6 +52,9 @@ const ICONS = {
   prompt: "M5 7.5l4.5 4.5L5 16.5M12 17h7", columns: "M4 5h16v14H4zM12 5v14",
   wrap: "M4 6h16M4 12h12.5a3 3 0 0 1 0 6H13M15 16l-2 2 2 2M4 18h5",
   checkCircle: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5",
+  gauge: "M4.5 17.5a8 8 0 1 1 15 0M12 15l3.5-4.5",
+  database: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"
+    + "M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6",
 };
 const icon = (name) => {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -95,7 +98,7 @@ const view = {
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
-  assetTimer: null,
+  assetTimer: null, metricPop: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -1961,6 +1964,7 @@ function showEvent(ev) {
   const before = view.clock;                        // when the turn before a message from the person ended
   // when this happened: now, or, for a session read back from its journal, when the journal says
   if (ev.at) view.clock = ev.at * 1000; else if (!view.replaying) view.clock = Date.now();
+  if (!view.replaying && ev.stats) applyStats(ev.stats);
   switch (ev.type) {
     case "deleted":                                   // in another tab or window
       if (view.deleting === view.session) break;
@@ -2988,6 +2992,7 @@ function setState(state) {
   $("crumb").classList.toggle("raw", Boolean(state && state.project !== null));
   $("crumb").title = state?.cwd || "";
   drawModel();
+  drawMetrics();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) { setChanges(null); hint(); return; }
@@ -3223,6 +3228,236 @@ function drawModel() {
   place.replaceChildren(project ? el("span", "raw", baseName(project)) : el("span", "", "No project"));
   place.title = view.state?.cwd || project || "No project";
   place.hidden = !view.state && !view.overview?.ready;
+}
+
+// ---- session usage: rounds, steps, tokens and context ------------------------------------------------------------
+const STAT_COLOURS = { system: "#9aa0a8", tools: "#7a4dff", messages: "#3a78ff" };
+
+function statView() {
+  const st = view.state || {}, s = st.stats || {};
+  const input = Number(s.input_tokens ?? 0), cached = Number(s.cached_tokens ?? 0);
+  const output = Number(s.output_tokens ?? 0);
+  const total = Number(s.total_tokens ?? input + output);
+  const hit = s.cache_hit !== undefined ? s.cache_hit : (input ? cached / input : null);
+  return {
+    rounds: Number(s.rounds ?? 0), steps: Number(s.steps ?? st.model_calls ?? 0),
+    modelTime: Number(s.model_time_s ?? 0), toolTime: Number(s.tool_time_s ?? 0),
+    ttftCalls: Number(s.ttft_calls ?? 0), ttft: Number(s.ttft_avg_s ?? 0), tps: Number(s.tps ?? 0),
+    input, cached, output, total, hit,
+    contextTokens: Number(s.context_tokens ?? st.context_tokens ?? 0),
+    contextWindow: s.context_window ?? st.context_window ?? null,
+    share: s.context_share !== undefined ? s.context_share : (st.context_share ?? null),
+  };
+}
+
+const statNumber = (n) => Math.max(0, Math.round(Number(n) || 0)).toLocaleString("en-US");
+const statTokens = (n) => tokens(n).replace(/\.0M$/, "M");
+const cachePct = (hit) => hit == null ? "—" : `${(Number(hit) * 100).toFixed(1)}%`;
+
+function metricShare(v) {
+  if (v.share != null) return Math.max(0, Math.min(1, Number(v.share) || 0));
+  return v.contextWindow && v.contextTokens ? Math.min(1, v.contextTokens / v.contextWindow) : 0;
+}
+
+function metricRing(pct) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ring");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("aria-hidden", "true");
+  const track = document.createElementNS(ns, "circle");
+  track.setAttribute("class", "ring-track");
+  const arc = document.createElementNS(ns, "circle");
+  arc.setAttribute("class", "ring-arc");
+  arc.setAttribute("stroke-dasharray", "100");
+  arc.setAttribute("stroke-dashoffset", String(100 - pct));
+  for (const circle of [track, arc]) {
+    circle.setAttribute("cx", "10");
+    circle.setAttribute("cy", "10");
+    circle.setAttribute("r", "7.5");
+    circle.setAttribute("pathLength", "100");
+  }
+  svg.append(track, arc);
+  return svg;
+}
+
+function statRow(label, value, colour) {
+  const row = el("div", "stat-row");
+  const left = el("span", "stat-label");
+  if (colour) {
+    const dot = el("i", "dot");
+    dot.style.background = colour;
+    left.append(dot);
+  }
+  left.append(label);
+  row.append(left, el("span", "stat-value", value));
+  return row;
+}
+
+function placeMetricPop(pop, anchor) {
+  const box = anchor.getBoundingClientRect(), width = pop.offsetWidth, height = pop.offsetHeight;
+  const left = Math.min(Math.max(box.left + box.width / 2 - width / 2, 8),
+    Math.max(8, innerWidth - width - 8));
+  let top = box.top - height - 8, below = false;
+  if (top < 8) {
+    top = Math.min(box.bottom + 8, Math.max(8, innerHeight - height - 8));
+    below = true;
+  }
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+  growFrom(pop, box, left, below);
+}
+function renderMetricPop() {
+  const mp = view.metricPop;
+  if (!mp || !mp.pop || !mp.pop.isConnected) return;
+  const pop = mp.pop, v = statView();
+  const header = (glyph, title, value) => {
+    const head = el("header", "stat-head");
+    const left = el("span", "stat-title");
+    if (glyph) left.append(icon(glyph));
+    left.append(el("span", "", title));
+    head.append(left, el("span", "stat-value", value));
+    return head;
+  };
+  if (mp.kind === "session") {
+    const rows = el("div", "stat-rows");
+    rows.append(
+      statRow("Model time", duration(v.modelTime)),
+      statRow("Tool call time", duration(v.toolTime)),
+      statRow("Average first token (TTFT)", v.ttftCalls ? duration(v.ttft) : "—"),
+      statRow("Output speed (TPS)", `${Math.round(v.tps)} tok/s`),
+    );
+    pop.replaceChildren(
+      header("gauge", "Session stats", `${plural(v.rounds, "turn")} ${plural(v.steps, "step")}`),
+      el("hr"), rows,
+    );
+  } else if (mp.kind === "tokens") {
+    const rows = el("div", "stat-rows");
+    rows.append(
+      statRow("Cache hit", cachePct(v.hit)),
+      statRow("Uncached input", `${statNumber(v.input - v.cached)} tok`),
+      statRow("Cache read", `${statNumber(v.cached)} tok`),
+      statRow("Output", `${statNumber(v.output)} tok`),
+    );
+    pop.replaceChildren(header("database", "Token usage", `${statNumber(v.total)} tok`), el("hr"), rows);
+  } else {
+    const parts = mp.parts || null;
+    const used = v.contextTokens || (mp.context && mp.context.tokens)
+      || (parts ? parts.system + parts.tools + parts.messages : 0);
+    const limit = v.contextWindow || (mp.context && mp.context.window) || null;
+    const share = limit && used ? Math.min(1, used / limit) : metricShare(v);
+    const pct = Math.round(share * 100);
+    const bar = el("div", "ctx-bar");
+    const fill = el("div", "ctx-fill");
+    fill.style.width = `${Math.max(0, Math.min(100, share * 100))}%`;
+    if (parts) {
+      for (const key of ["system", "tools", "messages"]) {
+        const seg = el("i", key);
+        seg.style.flexGrow = String(Math.max(0, Number(parts[key]) || 0));
+        fill.append(seg);
+      }
+    } else fill.classList.add("unknown");
+    bar.append(fill);
+    const rows = el("div", "stat-rows");
+    for (const [key, label] of [["system", "System prompt"], ["tools", "Tool definitions"],
+                                ["messages", "Conversation messages"]]) {
+      rows.append(statRow(label, parts ? `~${statTokens(parts[key] || 0)}` : "—", STAT_COLOURS[key]));
+    }
+    pop.replaceChildren(
+      header("", `Context used ${pct}%`, `~${statTokens(used)}${limit ? ` / ${statTokens(limit)}` : ""}`),
+      bar, rows,
+    );
+  }
+  if (mp.anchor && mp.anchor.isConnected) placeMetricPop(pop, mp.anchor);
+}
+
+async function loadContextParts(mp) {
+  if (mp.loading || !mp.sid) return;
+  mp.loading = true;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(mp.sid)}/context`);
+    if (view.metricPop !== mp || !mp.pop.isConnected || view.session !== mp.sid) return;
+    mp.parts = data.parts || null;
+    mp.context = { tokens: Number(data.tokens) || 0, window: data.window || null };
+    renderMetricPop();
+  } catch { /* the header stays; the breakdown waits for the next opening */ } finally {
+    mp.loading = false;
+  }
+}
+function openMetricPop(kind, anchor) {
+  if (toggleMenuClosed(anchor)) return;
+  closeMenus();
+  view.menuFrom = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  const pop = el("div", `pop stats-pop ${kind}-pop`);
+  pop.tabIndex = -1;
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", kind === "session" ? "Session stats"
+    : kind === "tokens" ? "Token usage" : "Context usage");
+  const mp = { kind, anchor, pop, sid: view.session, parts: null, context: null, loading: false };
+  view.metricPop = mp;
+  document.body.append(pop);
+  renderMetricPop();
+  watchMenu(pop, anchor);
+  const cleanup = pop._cleanup;
+  const onKey = (event) => {
+    if (event.key === "Escape" && pop.isConnected) {
+      event.preventDefault();
+      event.stopPropagation();
+      leaveMenu();
+    }
+  };
+  document.addEventListener("keydown", onKey, true);
+  pop._cleanup = () => {
+    document.removeEventListener("keydown", onKey, true);
+    if (view.metricPop === mp) view.metricPop = null;
+    cleanup();
+  };
+  setTimeout(() => { if (pop.isConnected && view.metricPop === mp) pop.focus({ preventScroll: true }); });
+  if (kind === "context") void loadContextParts(mp);
+}
+
+function applyStats(stats) {
+  if (!view.state || !stats) return;
+  view.state = {
+    ...view.state, stats,
+    context_tokens: stats.context_tokens, context_window: stats.context_window,
+    context_share: stats.context_share,
+  };
+  drawMetrics();
+}
+
+function drawMetrics() {
+  const root = $("metrics");
+  if (!root) return;
+  const show = Boolean(view.state);
+  root.hidden = !show;
+  if (!show) {
+    if (view.metricPop) closeMenus();
+    return;
+  }
+  if (view.metricPop && view.metricPop.sid !== view.session) closeMenus();
+  const v = statView();
+  const pct = Math.round(metricShare(v) * 100);
+  const expanded = (id) => (view.menuFrom === $(id) ? "true" : "false");
+  const session = $("stat-session");
+  session.replaceChildren(icon("gauge"),
+    el("span", "stat-text", `${plural(v.rounds, "turn")} ${plural(v.steps, "step")} · ${Math.round(v.tps)} tok/s`));
+  session.title = "Session stats";
+  session.setAttribute("aria-label", "Session stats");
+  session.setAttribute("aria-expanded", expanded("stat-session"));
+  const tokensButton = $("stat-tokens");
+  tokensButton.replaceChildren(icon("database"),
+    el("span", "stat-text", `${tokens(v.total)} tok · cache hit ${cachePct(v.hit)}`));
+  tokensButton.title = "Token usage";
+  tokensButton.setAttribute("aria-label", "Token usage");
+  tokensButton.setAttribute("aria-expanded", expanded("stat-tokens"));
+  const context = $("stat-context");
+  context.replaceChildren(metricRing(pct), el("span", "stat-text", `${pct}%`));
+  context.title = "Context usage";
+  context.setAttribute("aria-label", "Context usage");
+  context.setAttribute("aria-expanded", expanded("stat-context"));
+  renderMetricPop();
 }
 
 function hint() {
@@ -6716,6 +6951,9 @@ const composing = (event) => Boolean(event.isComposing || event.keyCode === 229)
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
 $("key-guide").prepend(icon("keyboard"));
 $("key-guide").addEventListener("click", help);
+$("stat-session").addEventListener("click", () => openMetricPop("session", $("stat-session")));
+$("stat-tokens").addEventListener("click", () => openMetricPop("tokens", $("stat-tokens")));
+$("stat-context").addEventListener("click", () => openMetricPop("context", $("stat-context")));
 input.addEventListener("input", (event) => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();

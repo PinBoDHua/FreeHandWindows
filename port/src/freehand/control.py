@@ -24,6 +24,7 @@ from typing import Any, Callable
 from freehand import attachments, export, hooks, inputs, session, turns, ui
 from freehand.runtime import host
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.compaction import estimate as estimate_tokens
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -248,6 +249,7 @@ class Controller:
         self.elsewhere = self.locked_elsewhere()
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
+        self._rounds_fallback: tuple[int, int] | None = None
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
@@ -333,12 +335,61 @@ class Controller:
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
-                "model_calls": m.get("model_calls", 0),
+                "model_calls": m.get("model_calls", 0), "stats": self.stats(),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def rounds(self) -> int:
+        """How many messages the person sent in the conversation, as the turn records keep them."""
+        try:
+            records = json.loads(host.read_text_retry(self.dir / "messages.json"))
+            if isinstance(records, list):
+                return len(records)
+        except (OSError, ValueError):
+            pass
+        size = self._journal_size()
+        if self._rounds_fallback and self._rounds_fallback[0] == size:
+            return self._rounds_fallback[1]
+        count = sum(1 for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued"))
+        self._rounds_fallback = (size, count)
+        return count
+
+    def stats(self) -> dict[str, Any]:
+        """The footer's counters: rounds and steps, timings, token use and context fill."""
+        cfg, m = self.agent.cfg, self.agent.meta
+        input_tokens = int(m.get("input_tokens") or 0)
+        cached_tokens = int(m.get("cached_tokens") or 0)
+        output_tokens = int(m.get("output_tokens") or 0)
+        model_time = float(m.get("model_latency_s") or 0.0)
+        tool_time = float(m.get("tool_latency_s") or 0.0)
+        ttft_total = float(m.get("first_token_s") or 0.0)
+        ttft_calls = int(m.get("ttft_calls") or 0)
+        ttft_avg = ttft_total / ttft_calls if ttft_calls else 0.0
+        generating = model_time - ttft_total if ttft_calls else model_time
+        if generating <= 0:                      # non-streaming replies: the whole reply is generation time
+            generating = model_time
+        tps = output_tokens / generating if generating > 0 else 0.0
+        return {
+            "rounds": self.rounds(),
+            "steps": int(m.get("model_calls") or 0),
+            "model_time_s": round(model_time, 3),
+            "tool_time_s": round(tool_time, 3),
+            "ttft_avg_s": round(ttft_avg, 3),
+            "ttft_calls": ttft_calls,
+            "tps": round(tps, 1),
+            "input_tokens": input_tokens,
+            "cached_tokens": cached_tokens,
+            "cache_write_tokens": int(m.get("cache_write_tokens") or 0),
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "cache_hit": cached_tokens / input_tokens if input_tokens else None,
+            "context_tokens": int(m.get("last_context_tokens") or 0),
+            "context_window": cfg.get("context_window"),
+            "context_share": ui.context_share(self.agent),
+        }
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -433,7 +484,7 @@ class Controller:
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
-            self.emit({"type": "model_call", "turn": data.get("turn")})
+            self.emit({"type": "model_call", "turn": data.get("turn"), "stats": self.stats()})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -446,7 +497,7 @@ class Controller:
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"], "stats": self.stats()})
             if data["name"] == "bash":
                 self.follow_output(data.get("encoding"))
         elif kind == "tool_end":
@@ -455,7 +506,8 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
+                       "status": status, "stats": self.stats()})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -1062,7 +1114,18 @@ class Controller:
         tokens = self.agent.meta.get("last_context_tokens") or 0
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
+        weights = {"system": estimate_tokens(self.agent.prompt), "tools": estimate_tokens(self.agent.tools),
+                   "messages": estimate_tokens(self.agent.items)}
+        known = sum(weights.values())
+        whole = tokens or known
+        if known:
+            system = round(whole * weights["system"] / known)
+            tools = round(whole * weights["tools"] / known)
+            messages = max(0, whole - system - tools)
+        else:
+            system = tools = messages = 0
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
+                "parts": {"system": system, "tools": tools, "messages": messages},
                 "path": str(self.dir / "transcript.json")}
 
     def configure(self, key: str, value: Any) -> None:

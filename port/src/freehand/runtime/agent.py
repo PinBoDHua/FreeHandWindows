@@ -782,13 +782,16 @@ class Agent:
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
-            "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
+            "last_context_tokens": 0, "model_latency_s": 0.0, "first_token_s": 0.0, "ttft_calls": 0,
+            "tool_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
             "session_id": uuid.uuid4().hex, "auth": None,
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
+        self._call_started: float | None = None          # when the request under way was sent, for TTFT
+        self._first_token_s: float | None = None         # seconds until that request first yielded output
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
@@ -926,8 +929,16 @@ class Agent:
         """The terminal interface's text-only inbox."""
         return [text for text, _ in self.take_pending()]
 
+    def _note_first_token(self) -> None:
+        """Record when the request under way first produced output: the wait part of its latency."""
+        if self._first_token_s is None and self._call_started is not None:
+            self._first_token_s = max(0.0, now() - self._call_started)
+
     def _on_stream(self, kind: str, data: dict[str, Any]) -> None:
         self._check_cancel()
+        if kind.endswith(".delta") or kind in ("response.reasoning_summary_part.added",
+                                               "response.output_item.added"):
+            self._note_first_token()
         if self._compacting:
             return
         if kind == "response.reasoning_summary_text.delta":
@@ -1318,6 +1329,7 @@ class Agent:
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
+        self._call_started, self._first_token_s = t1, None
         self._req, self._summary = None, ""
         self._pending_summaries = []
         self._response_started = False
@@ -1330,6 +1342,8 @@ class Agent:
                           error=str(getattr(exc, "body", None) or exc))
             raise
         out["_latency_s"] = now() - t1
+        out["_first_token_s"] = self._first_token_s if self._first_token_s is not None else out["_latency_s"]
+        self._call_started = None
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1567,7 +1581,12 @@ class Agent:
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
         self.context_est = None
-        m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        latency = float(resp.get("_latency_s") or 0)
+        m["model_latency_s"] = round(m["model_latency_s"] + latency, 3)
+        first_token = resp.get("_first_token_s")
+        if isinstance(first_token, (int, float)):
+            m["first_token_s"] = round(m.get("first_token_s", 0.0) + max(0.0, float(first_token)), 3)
+            m["ttft_calls"] = m.get("ttft_calls", 0) + 1
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
@@ -2100,17 +2119,22 @@ class Agent:
                 encoding = (("utf-8" if _host.sandbox_image() else _host.shell_output_encoding())
                             if output else None)
                 self.observe("tool_start", name=name, args=args, output=output, encoding=encoding)
-                if result is None:
-                    try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
+                started = now()
+                try:
+                    if result is None:
+                        try:
+                            if name == "bash":
+                                result = self.tool_bash(args, k)
+                            else:
+                                result = f"unknown tool {name}"
+                        except Cancelled:
+                            raise
+                        except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+                            result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                            self.journal("tool_error", tool=name, error=result[:3000])
+                finally:
+                    spent = max(0.0, now() - started)
+                    m["tool_latency_s"] = round(m.get("tool_latency_s", 0.0) + spent, 3)
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 self.observe("tool_end", name=name, args=args, result=result)
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.

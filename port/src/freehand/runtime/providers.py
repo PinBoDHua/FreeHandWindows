@@ -281,6 +281,13 @@ class _CancelableLines:
             yield item
 
 
+def _note_first_token(agent: Any) -> None:
+    """Tell an Agent-shaped object that streamed output arrived; dummy test doubles may not have the hook."""
+    hook = getattr(agent, "_note_first_token", None)
+    if hook is not None:
+        hook()
+
+
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
@@ -1383,6 +1390,8 @@ class Chat:
                 usage = chunk["usage"]
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
+                if delta.get("tool_calls"):
+                    _note_first_token(agent)
                 refused = refused or bool(delta.get("refusal"))
                 if delta.get("reasoning_details"):
                     _merge_stream_list(reasoning_details, delta["reasoning_details"])
@@ -1885,10 +1894,12 @@ class Anthropic:
         """Pass streamed events on in the Responses event names the display understands."""
         t = getattr(event, "type", "")
         if t == "content_block_start":
+            _note_first_token(agent)
             kinds[event.index] = event.content_block.type
             if event.content_block.type == "thinking":
                 agent._on_stream("response.reasoning_summary_part.added", {})
         elif t == "content_block_delta":
+            _note_first_token(agent)
             d = event.delta
             if d.type == "text_delta":
                 agent._on_stream("response.output_text.delta", {"delta": d.text})
