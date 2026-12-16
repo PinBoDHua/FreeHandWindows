@@ -317,5 +317,5 @@ def test_push_rejects_leading_dash_names(client, invalid):
 
     sid = create(client)
     status, data = post(client, "git", sid, action="push", upstream=remote, confirm=True)
-    expected = "Invalid branch name" if invalid == "branch" else "Choose a configured remote"
+    expected = "Invalid branch name" if invalid == "branch" else "Invalid remote name"
     assert status == 400 and expected in data["error"]

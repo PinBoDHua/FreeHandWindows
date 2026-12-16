@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__
-from freehand.runtime import auth, host
+from freehand.runtime import auth, host, pylaunch
 
 PROTOCOL = "2025-06-18"
 TIMEOUT_S = 120.0
@@ -706,9 +706,10 @@ class PersistentClient:
                 os.replace(log_path, log_path.with_suffix(".log.1"))
         except OSError:
             pass
-        prefix = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "freehand"]
+        command = ([sys.executable, "mcp", "_daemon", self.name] if getattr(sys, "frozen", False)
+                   else pylaunch.module_command("freehand", "mcp", "_daemon", self.name))
         with open(log_path, "ab") as log:              # why it failed to start is the next command's first question
-            subprocess.Popen([*prefix, "mcp", "_daemon", self.name], stdin=subprocess.DEVNULL, stdout=log,
+            subprocess.Popen(command, env=pylaunch.child_env(), stdin=subprocess.DEVNULL, stdout=log,
                              stderr=log, **host.group_kwargs())
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:

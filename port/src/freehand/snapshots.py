@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
+from freehand import safepath
 from freehand.runtime import host
 from freehand.runtime.agent import write_json
 from freehand.session import StalePreview
@@ -650,21 +651,22 @@ class Snapshots:
             raise StalePreview()
         current = self._tree(now, [path for path, *_ in steps])
         revision = self._review(entries, steps, current)
+        conflicts = [path for path, how, _, _ in steps if how == "conflict"]
+        changes = [(_status(current.get(path), result), path) for path, _, result, _ in steps]
+        # Checking the disk paths comes before a stale preview: a link on the way would carry a forced restore out
+        # of the working folder, and that is refused regardless of the confirmation token.
+        self._check_restore(changes)
         if (force or review is not None) and review != revision:
             raise StalePreview()
-        conflicts = [path for path, how, _, _ in steps if how == "conflict"]
         if conflicts and not force:
             raise SnapshotConflict(conflicts, revision)
-        changes = [(_status(current.get(path), result), path) for path, _, result, _ in steps]
-        self._check_restore(changes)
         by_source: dict[str, list[str]] = {}
         if conflicts:
             self._keep_tree(now)
         self._prepare_paths(changes)
         for path, _, result, source in steps:
             if isinstance(result, bytes):
-                (self.workdir / path).parent.mkdir(parents=True, exist_ok=True)
-                (self.workdir / path).write_bytes(result)
+                safepath.write_bytes(self.workdir, self.workdir / path, result)
             elif result is not None:
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
@@ -733,6 +735,15 @@ class Snapshots:
             raise error
 
         checked: set[Path] = set()
+        for _, path in changes:
+            target = self.workdir / path
+            # Every path is checked before anything changes: a link on the way would carry the restore out of
+            # the working folder, so the whole restore is refused rather than done in part.
+            try:
+                safepath.check_within(self.workdir, target)
+            except safepath.OutsideRoot:
+                raise SnapshotError(f"Cannot restore files: {path} is reached through a link or lies outside "
+                                    f"{self.workdir}. No files were changed; checkpoints were kept.") from None
         try:
             for status, path in changes:
                 target = self.workdir / path
@@ -774,18 +785,19 @@ class Snapshots:
         target = self.workdir / path
         try:
             try:
-                target.unlink()
+                safepath.remove(self.workdir, target)
             except PermissionError:
-                if os.name != "nt" or target.is_symlink() or target.is_dir():
+                if os.name != "nt" or safepath.is_link(target) or target.is_dir():
                     raise
                 target.chmod(stat.S_IWRITE)
-                target.unlink()
+                safepath.remove(self.workdir, target)
         except FileNotFoundError:
             pass
         except OSError as exc:
             raise SnapshotError(f"Cannot remove {path} while undoing: {exc}") from None
         parent = target.parent
-        while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
+        while (parent != self.workdir and not safepath.is_link(parent) and parent.is_dir()
+               and not any(parent.iterdir())):
             parent.rmdir()
             parent = parent.parent
 

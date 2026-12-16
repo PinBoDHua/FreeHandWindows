@@ -17,7 +17,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 
-from freehand import __version__
+from freehand import __version__, safepath
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, host, providers
 
@@ -1407,22 +1407,29 @@ def cmd_gc(args: argparse.Namespace) -> int:
     actions: list[str] = []
 
     def remove(path: Path, label: str) -> None:
+        """Remove *path*, which must be inside Freehand's home through real folders only: a link on the way (a
+        session's log/ pointing elsewhere, say) is never followed, and a link itself is removed, not its target."""
         nonlocal freed
-        before = _dir_bytes(path)
+        try:
+            safepath.check_within(home, path)
+        except (safepath.OutsideRoot, OSError):
+            actions.append(f"  skipped {label}: it is reached through a link or is not under {home}")
+            return
+        before = 0 if safepath.is_link(path) else _dir_bytes(path)
         if dry:
             freed += before
             actions.append(f"  would remove {label} ({_fmt_bytes(before)})")
             return
         error: OSError | None = None
         try:
-            if path.is_dir() and not path.is_symlink():
+            if not safepath.is_link(path) and path.is_dir():
                 _remove_tree(path)
             else:
-                path.unlink(missing_ok=True)
+                safepath.remove(home, path)
         except OSError as exc:
             error = exc
-        left = path.exists() or path.is_symlink()
-        remaining = _dir_bytes(path) if left else 0
+        left = os.path.lexists(path)
+        remaining = 0 if not left or safepath.is_link(path) else _dir_bytes(path)
         removed = max(0, before - remaining)
         freed += removed
         if not left:
@@ -1478,13 +1485,13 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 remove(out_dir, f"sessions/{entry.name}/log/outputs")
     # 4. Stale snapshot repos (workdir gone) + git gc --auto on active ones
     snaps = home / "snapshots"
-    if snaps.is_dir():
+    if snaps.is_dir() and not safepath.is_link(snaps):
         git_bin = host.path_executable("git") if not dry else None
         for repo in sorted(snaps.iterdir()):
-            if not repo.is_dir():
-                continue
+            if safepath.is_link(repo) or not repo.is_dir():
+                continue                             # a snapshot repository is a real folder Freehand made
             wf = repo / "workdir"
-            if wf.is_file():
+            if wf.is_file() and not safepath.is_link(wf):
                 target = Path(wf.read_text(encoding="utf-8", errors="replace").strip())
                 # An unmounted drive looks like a deleted project, so the repo also has to be old.
                 if not target.exists() and repo.stat().st_mtime < cutoff:

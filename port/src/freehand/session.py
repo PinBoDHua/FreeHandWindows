@@ -19,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
-from freehand import modelmetadata
+from freehand import modelmetadata, safepath
 from freehand.runtime import auth, host, imagefiles, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, plan_signs
 
@@ -963,8 +963,6 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
 
 def trash(d: Path, *, permanent: bool = False) -> Path:
     """Move a session as a unit before removing anything. Keep all ownership locks outside the directory."""
-    import shutil
-
     from freehand.runtime import calltrace
 
     with contextlib.ExitStack() as stack:
@@ -975,7 +973,7 @@ def trash(d: Path, *, permanent: bool = False) -> Path:
             if not lock.acquire():
                 raise RuntimeError(f"{reason}. Stop it first.")
             stack.callback(lock.release)
-        if not d.is_dir() or d.is_symlink():
+        if not d.is_dir() or safepath.is_link(d):
             raise RuntimeError("The session folder is unavailable.")
         target = auth.home() / "trash" / d.name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,8 +1001,10 @@ def trash(d: Path, *, permanent: bool = False) -> Path:
                 marker.unlink(missing_ok=True)
             raise
         if permanent:
-            shutil.rmtree(target)
-            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+            safepath.remove(auth.home() / "trash", target)
+            trace = calltrace.trace_dir(d)
+            with contextlib.suppress(OSError):
+                safepath.remove(trace.parent, trace)
         return target
 
 

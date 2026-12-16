@@ -13,10 +13,11 @@ import time
 from typing import Any, Callable
 
 try:
-    from . import auth, host
+    from . import auth, host, pylaunch
 except ImportError:
     import auth
     import host
+    import pylaunch
 
 IDLE_SECONDS = 60
 INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
@@ -109,7 +110,8 @@ class Bridge:
         python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
         job = host.ProcessJob()
         try:
-            proc = subprocess.Popen([python, "-u", "-m", "freehand.copilot_bridge"],
+            env = {**pylaunch.child_env(env), "PYTHONUNBUFFERED": "1"}
+            proc = subprocess.Popen(pylaunch.module_command("freehand.copilot_bridge", python=python),
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     text=True, encoding="utf-8", env=env, **host.group_kwargs())
         except OSError:
