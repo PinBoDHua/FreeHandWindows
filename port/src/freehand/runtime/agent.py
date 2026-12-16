@@ -231,6 +231,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compaction": dict(_compaction.DEFAULTS),
     "workdir": _host.default_workdir(),
     "bash_timeout_s": 120,
+    "cache_keepalive_s": 240,
+    "cache_keepalive_max": None,
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -268,6 +270,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
                                 "(continuity of reasoning across turns)",
         "workdir": "cwd of the shell and the base for relative paths",
         "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the "
+                             "last request began, so that a wait longer than the cache's five-minute lifetime does "
+                             "not make the next call write the whole context again; null or 0 = never",
+        "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the "
+                               "context again at the model's prices",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -812,6 +819,10 @@ class Agent:
         self._compacting = False
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
+        self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
+        self._cache_t0 = 0.0
+        self._last_cache_tokens = 0
+        self._keepalive_off = False
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
@@ -1008,6 +1019,7 @@ class Agent:
             self.provider.apply_window(self)
         self.load_prompt()
         self.request_ends = []
+        self._last_wire, self._keepalive_off = None, False
         self._ws_off = False
 
     def change_settings(self, changes: dict[str, Any]) -> None:
@@ -1550,7 +1562,12 @@ class Agent:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
-    def account(self, resp: dict[str, Any]) -> None:
+    def _rates(self, inp: int) -> dict[str, Any]:
+        model = str(self.cfg.get("model"))
+        pr = pricing_for(model, self.cfg.get("pricing_per_token")) or {}
+        return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+
+    def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
         u = resp.get("usage") or {}
         inp = int(u.get("input_tokens") or 0)
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
@@ -1558,11 +1575,11 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        pr = pricing_for(priced, self.cfg.get("pricing_per_token"))
+        rate = self._rates(inp)
         m = self.meta
         reported_cost = u.get("cost_usd")
-        if pr:
-            cost = cost_of(pr, inp, cached, written, out)
+        if rate:
+            cost = cost_of(rate, inp, cached, written, out)
             has_cost = True
         elif isinstance(reported_cost, (int, float)):
             cost = float(reported_cost)
@@ -1571,13 +1588,23 @@ class Agent:
             cost = 0.0
             has_cost = False
             m["cost_known"] = False
-        m["model_calls"] += 1
         m["input_tokens"] += inp
         m["cached_tokens"] += cached
         m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
         m["output_tokens"] += out
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
+        if keepalive:
+            # Even a partial rewrite can cost more than many reads. Don't pay for another one.
+            hit = cached >= self._last_cache_tokens and not written and not out
+            if not hit:
+                self._last_wire = None
+            m["cache_keepalives"] = m.get("cache_keepalives", 0) + 1
+            m["cache_keepalive_cost_usd"] = round(m.get("cache_keepalive_cost_usd", 0.0) + cost, 6)
+            self.journal("cache_keepalive", ok=True, hit=hit, input_tokens=inp, cached_tokens=cached,
+                         cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
+            return
+        m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
         self.context_est = None
@@ -1757,7 +1784,7 @@ class Agent:
                 _host.kill_tree(p)
             killed = False
             try:
-                rc = p.wait(timeout=timeout)
+                rc = self._wait_command(p, timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 _host.kill_tree(p)
                 p.wait()
@@ -1796,6 +1823,76 @@ class Agent:
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
+
+    def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
+        deadline = time.monotonic() + timeout
+        interval = self.cfg.get("cache_keepalive_s")
+        if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
+            return p.wait(timeout=timeout)
+        rates = self._rates(self.meta["last_context_tokens"])
+        read = float(rates.get("cached_input") or 0)
+        write = float(rates.get("cache_write", rates.get("input")) or 0)
+        if not 0 < read < write:
+            return p.wait(timeout=timeout)
+        # A refresh is only useful while its cost is less than the write it can save.
+        cap = self.cfg.get("cache_keepalive_max")
+        stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
+        budget = self.cfg.get("max_cost_usd")
+        for _ in range(cap if isinstance(cap, int) else 200):
+            due = max(0.0, self._cache_t0 + interval - time.monotonic())
+            if not self._last_wire or due >= deadline - time.monotonic():
+                break
+            try:
+                return p.wait(timeout=due)
+            except subprocess.TimeoutExpired:
+                pass
+            after = self.meta["cost_usd"] + self._last_cache_tokens * read
+            if after >= stop_at or (budget and after > float(budget)):
+                break
+            if time.monotonic() - self._cache_t0 >= 300:  # already expired: refreshing would buy another write
+                break
+            if self._cancel.is_set() or p.poll() is not None or time.monotonic() >= deadline:
+                break
+            try:
+                self._refresh_cache(p, deadline)
+            except Exception as exc:  # noqa: BLE001 -- even failure to start the worker must not abandon the process
+                self._last_wire = None
+                self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
+        return p.wait(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
+        # Only the command's owner updates the session. A stalled request must never delay killing the process.
+        wire, refresh = self._last_wire, self.provider.keepalive
+        usage, status = None, None
+
+        def send() -> None:
+            nonlocal usage, status
+            try:
+                token, _ = self.credentials()
+                if token:
+                    usage = refresh(self, token, wire, tracker)
+            except Exception as exc:  # noqa: BLE001 -- don't log provider error bodies or fail the command
+                status = getattr(exc, "status_code", None)
+
+        self._cache_t0 = time.monotonic()
+        with _providers._SocketTracker(self) as tracker:
+            worker = threading.Thread(target=send, daemon=True)
+            worker.start()
+            try:
+                while worker.is_alive():
+                    left = deadline - time.monotonic()
+                    if left <= 0 or self._cancel.is_set() or p.poll() is not None:
+                        self._last_wire = None
+                        return
+                    worker.join(min(left, 0.05))
+            finally:
+                tracker.abort()
+        if usage is None:
+            self._last_wire = None
+            self._keepalive_off = status in (400, 404, 422)
+            self.journal("cache_keepalive", ok=False, status=status)
+            return
+        self.account({"usage": usage}, keepalive=True)
 
     @contextlib.contextmanager
     def _session_lock(self, *, restore: Path | None = None) -> Iterator[None]:
