@@ -42,6 +42,9 @@ replaced by defaults and never written over.
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
+| `computer_preview` | boolean or `null` | `null` (on) | native Computer Use: show the small live preview panel and virtual pointer |
+| `computer_animations` | boolean or `null` | `null` (on) | native Computer Use: animate the preview's virtual pointer and click ripple |
+| `computer_allow_system_input` | boolean or `null` | `null` (on) | native Computer Use: allow foreground `SendInput`; off keeps background window messages only |
 
 A stream that sends only keep-alives has four times the `stream_idle_timeout_ms` limit to deliver response data.
 
@@ -410,6 +413,11 @@ An entry of `mcp_servers` is `{"command": "...", "args": [...], "env": {...}}` f
 or `{"url": "...", "headers": {...}}` for one over HTTP. `${NAME}` in `env` and `headers` values is read from the
 environment at each call. HTTP MCP never follows redirects: the configured headers are sent only to the
 configured address, so set the server's url to the service's final address.
+
+Optional stdio-server fields: `persistent: true` keeps one process alive between calls (with a caller-driven
+`timeout` in seconds for `tools`/`call`, default 120, and `idle_s` idle seconds before the daemon exits, default
+300). The built-in `computer-use` preset, for example, writes `freehand_cua` with the FreeHand executable, `cua
+serve`, `persistent: true`, `timeout: 600` and `idle_s: 1800`; see [Computer Use](computer-use.md).
 
 ## There is no project configuration
 

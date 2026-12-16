@@ -109,6 +109,19 @@ MCP_CATALOG: list[dict[str, Any]] = [
         "spec": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@latest"]},
     },
     {
+        "id": "computer-use", "name": "freehand_cua", "title": "Computer Use", "category": "computer",
+        "description": "Observe and operate Windows desktop applications with FreeHand's native backend: "
+                       "accessibility tree, screenshots, mouse, keyboard and UI Automation actions.",
+        "zh": "使用 FreeHand 原生 Windows 后端自动电脑操作桌面应用：辅助功能树、截图、鼠标、键盘和 UI "
+              "Automation 操作。",
+        "repo": "https://github.com/PinBoDHua/FreeHandWindows",
+        "requires": ["Windows 10/11 x64", "Node.js 22+ (bundled with the desktop app)",
+                     "DeepSeek-V4.1-Flash-1214 (deepseek-flash)"], "env": [],
+        # One persistent stdio connection keeps cua_run_code variables and App/Window objects alive between calls.
+        "spec": {"command": "{freehand}", "args": ["cua", "serve"], "persistent": True, "timeout": 600,
+                 "idle_s": 1800},
+    },
+    {
         "id": "github", "name": "github", "title": "GitHub", "category": "platform",
         "description": "GitHub repositories, issues, pull requests and code search.",
         "zh": "操作 GitHub 仓库、议题、拉取请求与代码搜索。",
@@ -211,6 +224,12 @@ SKILL_INFO: dict[str, dict[str, str]] = {
         "source": "anthropics/skills", "license": "Apache-2.0",
         "repo": "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
     },
+    "computer-use": {
+        "summary": "Operate desktop apps with DeepSeek Harness Computer Use: call cua_run_code and view screenshots.",
+        "zh": "通过 DeepSeek Harness 自动电脑操作桌面应用：调用 cua_run_code 并查看截图。",
+        "source": "FreeHand Windows", "license": "MIT",
+        "repo": "https://github.com/PinBoDHua/FreeHandWindows/tree/main/port/src/freehand/builtin_skills/computer-use",
+    },
     "mcp-builder": {
         "summary": "Guide and templates for building high-quality MCP servers in Python or TypeScript.",
         "zh": "用 Python 或 TypeScript 构建高质量 MCP 服务的指南与模板。",
@@ -270,7 +289,13 @@ def mcp_spec(preset_id: str) -> dict[str, Any]:
     entry = mcp_preset(preset_id)
     if entry is None:
         raise KeyError(preset_id)
-    return _fill(copy.deepcopy(entry["spec"]), Path.home(), auth.home())
+    spec = _fill(copy.deepcopy(entry["spec"]), Path.home(), auth.home())
+    if spec.get("command") == "{freehand}":
+        import sys
+        frozen = bool(getattr(sys, "frozen", False))
+        spec["command"] = sys.executable
+        spec["args"] = [*([] if frozen else ["-m", "freehand"]), *map(str, spec.get("args") or [])]
+    return spec
 
 
 def _target(spec: dict[str, Any]) -> dict[str, Any]:

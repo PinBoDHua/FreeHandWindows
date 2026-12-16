@@ -70,7 +70,7 @@ def themed(page: bytes) -> bytes:
 
 PING_S = 15.0                  # a comment line this often keeps an idle event stream open through proxies and sleeps
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
-TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
+TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events", "cua-preview"})
 BODY_MAX = 64_000_000          # a message may carry a few images
 IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
@@ -83,9 +83,26 @@ PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", 
                  "skills", "login", "settings", "help", "pin", "archive")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
-            "next_question": (None, False, True)}
+            "next_question": (None, False, True), "computer_preview": (None, False, True),
+            "computer_animations": (None, False, True), "computer_allow_system_input": (None, False, True)}
+CUA_PREVIEW_MAX_AGE_S = 15.0
 KEYS = {name: (f"{spec['label']} API key", spec["provider"], spec["api_key_env"])
         for name, spec in session.SERVICES.items() if spec.get("api_key_env")}
+
+
+def cua_preview_files(sid: str) -> tuple[Path, Path]:
+    """The session's Computer Use preview metadata and frame paths, refusing traversal and unknown sessions."""
+    if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", sid):
+        raise ApiError(400, "Invalid session id.")
+    root = session.sessions_dir() / sid
+    try:
+        if root.is_symlink() or not root.resolve().is_relative_to(session.sessions_dir().resolve()):
+            raise ApiError(400, "Invalid session id.")
+    except OSError:
+        raise ApiError(404, "No such session.") from None
+    if not root.is_dir():
+        raise ApiError(404, "No such session.")
+    return root / "cua" / "preview.json", root / "cua" / "preview.png"
 
 
 class ApiError(Exception):
@@ -1202,6 +1219,31 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["api", "commands"]:
             sid = str(query.get("session") or "")
             self.json({"commands": hub.commands(hub.location(query), hub.controller(sid) if sid else None)})
+        elif len(parts) >= 4 and parts[:2] == ["api", "sessions"] and parts[3] == "cua-preview":
+            meta_path, png_path = cua_preview_files(parts[2])
+            enabled = session.read_settings().get("computer_preview") is not False
+            if len(parts) == 5 and parts[4] == "frame":
+                if not enabled or not png_path.is_file():
+                    raise ApiError(404, "No preview frame.")
+                try:
+                    if png_path.stat().st_size > 30_000_000:
+                        raise ApiError(413, "The preview frame is too large.")
+                    self.reply(200, png_path.read_bytes(), "image/png")
+                except OSError:
+                    raise ApiError(404, "No preview frame.") from None
+            elif len(parts) == 4:
+                data: Any = None
+                try:
+                    data = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+                age = time.time() - float(data.get("updated") or 0) if isinstance(data, dict) else 0.0
+                active = (enabled and isinstance(data, dict) and data.get("active") is True
+                          and 0 <= age <= CUA_PREVIEW_MAX_AGE_S)
+                self.json({**data, "active": True, "enabled": True, "has_frame": png_path.is_file()}
+                          if active else {"active": False, "enabled": enabled})
+            else:
+                raise ApiError(404, "Not found.")
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
         elif parts == ["api", "search"]:
@@ -1382,9 +1424,10 @@ class Handler(BaseHTTPRequestHandler):
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
+            boolean_keys = ("progress_updates", "next_question", "computer_preview", "computer_animations",
+                            "computer_allow_system_input")
             if (key not in SETTINGS or value not in SETTINGS[key]
-                    or (key in ("progress_updates", "next_question")
-                        and value is not None and type(value) is not bool)):
+                    or (key in boolean_keys and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
             if value is None:
                 session.reset_setting(key)

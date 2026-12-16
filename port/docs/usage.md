@@ -20,7 +20,9 @@ freehand models           # the models you can use (--provider for another provi
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
-freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove, stop (see below)
+freehand mcp              # MCP servers: list, catalog, add (--builtin/--persistent), remove, stop (see below)
+freehand cua probe        # native Windows Computer Use: capabilities, JS runtime and running apps (`cua serve` = MCP)
+freehand image PATH...    # add local images (e.g. MCP screenshots) to this session's transcript to view
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
 freehand doctor           # offline environment and security self-check (no API calls)
@@ -167,8 +169,15 @@ freehand mcp call files read_file '{"path": "todo.md"}'
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call, so a token does not have to be in the file.
 
-`--persistent` keeps a stdio server running between calls until it has been idle for five minutes;
-`freehand mcp stop NAME` ends it now (for example after changing the environment it was started with).
+`freehand mcp catalog` lists built-in presets (fetch, time, memory, Playwright, Computer Use, ...);
+`freehand mcp add --builtin ID` adds one in a single step, or `freehand mcp add NAME --builtin ID` gives it another
+name. Presets are only written to `config.json` when added.
+
+`--persistent` keeps a stdio server running between calls until it has been idle for five minutes (a server can set
+its own `idle_s`); `freehand mcp stop NAME` ends it now (for example after changing the environment it was started
+with). A stdio server can also set a default `timeout` in seconds for `tools` and `call`; `--timeout` on the
+command line overrides it. For example the built-in `computer-use` preset keeps a 30-minute, 600-second-timeout
+connection to FreeHand's own `freehand cua serve` backend.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
@@ -176,6 +185,29 @@ context before that, and a session without servers starts as it always did.
 
 A server is started (or connected to) for each call, with your permissions, like any other command. Tools are all
 this client asks a server for; a server's own requests (sampling, roots, elicitation) are declined. A repository cannot add servers.
+
+### Computer Use
+
+DeepSeek-V4.1-Flash-1214 (`deepseek-flash`) can operate native Windows desktop applications through FreeHand's
+built-in native backend. No DeepSeek Harness installation is required:
+
+```bash
+freehand login deepseek             # the DeepSeek preset defaults to deepseek-flash
+freehand mcp add --builtin computer-use    # or Settings → MCP servers → Computer Use → Add
+freehand skills add computer-use    # optional: the FreeHand workflow notes as a skill
+freehand cua probe                  # capabilities, JavaScript runtime and running applications
+```
+
+The preset adds `freehand_cua`, a persistent `freehand cua serve` MCP server exposing `cua_get_api_reference`,
+`cua_run_code` and `cua_reset`. **Settings → Computer Use** controls the live preview panel and virtual pointer
+with operation animations, and whether the model may use system mouse and keyboard input or stays on background
+window messages. The backend reads windows through Windows UI Automation, captures windows as PNG and
+sends background window messages or foreground `SendInput` mouse/keyboard events. `cua_run_code` programs run in a
+persistent Node.js worker — the desktop app uses its bundled Electron runtime automatically; a standalone CLI needs
+Node.js 22+ on `PATH` (or `FREEHAND_NODE`). Screenshots returned by MCP are saved to files; `freehand image PATH`
+adds one to the session's transcript in the provider's own format so the model sees it on its next call.
+`freehand doctor` reports whether the JavaScript runtime and preset are ready. Full setup, Windows limits, security
+notes and troubleshooting are in [computer-use.md](computer-use.md).
 
 ## In a browser, and the desktop app
 

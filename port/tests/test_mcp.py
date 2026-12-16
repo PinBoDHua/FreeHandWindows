@@ -92,6 +92,19 @@ def test_tools_are_listed_and_called_over_standard_input_and_output(stdio_server
     assert cli.main(["mcp", "call", "files", "echo", "{not json"]) == 2
 
 
+def test_mcp_call_reads_utf8_json_from_stdin_even_on_a_non_utf8_windows_console(stdio_server, capsys, monkeypatch):
+    import io
+
+    class PipeStdin(io.TextIOWrapper):
+        def __init__(self) -> None:
+            super().__init__(io.BytesIO('{"text": "中文 ✓"}'.encode("utf-8")), encoding="cp936",
+                             errors="surrogateescape")
+
+    monkeypatch.setattr(sys, "stdin", PipeStdin())
+    assert cli.main(["mcp", "call", "files", "echo", "-"]) == 0
+    assert "中文 ✓" in capsys.readouterr().out
+
+
 def test_a_server_that_does_not_start_or_dies_says_why(tmp_path, capsys):
     assert cli.main(["mcp", "add", "gone", "--", str(tmp_path / "no-such-command")]) == 0
     assert cli.main(["mcp", "tools", "gone"]) == 1 and "gone: could not start" in capsys.readouterr().err

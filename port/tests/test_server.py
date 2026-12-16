@@ -614,7 +614,7 @@ def test_the_page_is_told_which_service_new_sessions_use_and_making_one_default_
     # the key and the sign-in share one provider: making the key the default must take it from the sign-in
     assert client.request("/api/provider", {"service": "openai"})[1]["current"] == "openai"
     assert client.request("/api/provider", {"service": "deepseek"})[1]["current"] == "deepseek"
-    assert session.read_settings()["model"] == "deepseek-v4-pro"
+    assert session.read_settings()["model"] == "deepseek-flash"
     assert client.request("/api/provider", {"service": "chatgpt"})[1]["current"] == "chatgpt"
     assert "api_base" not in session.read_settings() and "model" not in session.read_settings()
     session.save_setting("api_base", "http://localhost:9999/v1")

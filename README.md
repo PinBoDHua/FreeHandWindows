@@ -22,6 +22,26 @@ API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会�
 服务预设；MCP HTTP 服务器不再跟随重定向；折叠“会话”分组时仍显示运行中或已完成未查看的指示点。
 [上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...5f69ac95d79d240df9461400c0311749f21e3982)
 
+## Windows 本地更新 · 2026-12-15
+
+- **Computer Use（自动电脑操作，原生后端）**：FreeHand 自带 Windows 原生 Computer Use 后端（`freehand cua serve`），
+  不再依赖 DeepSeek Harness。内置 `computer-use` MCP 预设（`freehand_cua`）提供 `cua_get_api_reference`、
+  `cua_run_code` 和 `cua_reset`：窗口枚举、UI Automation 辅助功能树与元素操作、窗口 PNG 截图、后台窗口消息输入以及
+  前台 `SendInput` 键鼠输入；`cua_run_code` 运行 TypeScript/JavaScript 并跨调用保留变量与窗口对象。桌面端自动复用
+  内置 Electron 运行时，独立 CLI 需要 Node.js 22+（或 `FREEHAND_NODE`）。
+  [自动电脑操作说明](port/docs/computer-use.md)
+- **命令行与检查**：`freehand mcp add --builtin computer-use` 或 Web **设置 → MCP 服务 → 内置推荐 → 自动电脑操作**
+  一键添加；`freehand cua probe` 查看能力、JS 运行时和当前应用；`freehand doctor` 显示原生后端、JS 运行时及预设状态。
+- **模型**：DeepSeek 服务预设默认模型更新为 `deepseek-flash`（DeepSeek-V4.1-Flash-1214）。
+- **后台操作、实时预览与虚拟指针**：原生后端默认通过后台窗口消息操作，不抢占焦点；**设置 → 自动电脑操作** 新增
+  「显示实时预览」「显示操作动画」「允许请求使用系统鼠标和键盘」三个开关。模型操作窗口时，会话右下方出现小窗实时
+  预览（约 0.7 秒刷新、仅读取目标窗口、不抢焦点），并显示虚拟指针与点击/滚动/拖拽/输入动画；关闭动画后指针直接
+  定位，关闭系统键鼠后 `systemInput` 为 false、全部输入走后台窗口消息。
+- **查看截图**：新增 `freehand image PATH...`，把 MCP 返回的截图按当前提供方的原生格式写入会话
+  `transcript.json`，模型在下一轮即可看到；另附内置 `computer-use` 技能记录 FreeHand 侧调用流程。
+- **MCP 配置**：stdio 服务器可设置默认 `timeout`（秒）与持久守护进程的 `idle_s`，`freehand mcp tools` / `call`
+  在未指定 `--timeout` 时使用服务器配置。
+
 ## Windows 本地更新 · 2026-12-11
 
 - 在集成终端的 `+` 旁选择 Git Bash、PowerShell 7、Windows PowerShell 或命令提示符。行模式的“打开控制台”使用当前标签
@@ -179,6 +199,7 @@ CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）的 Core 矩阵包
 port/                 Freehand 源码（Windows 移植）
   install.ps1         Windows 安装脚本
   docs/windows.md     Windows 平台说明、限制与排错
+  docs/computer-use.md Computer Use（DSH CUA）配置、权限与排错
   src/freehand/
     runtime/host.py   跨平台 shell / 进程 / 锁 / 路径基础层
     winpty.py         ConPTY 实现
@@ -203,7 +224,9 @@ desktop app run natively (no WSL required). The single
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio
-and TCP MCP transport (including `--persistent` daemons), and Windows desktop packaging (NSIS/portable + `icon.ico`).
+and TCP MCP transport (including `--persistent` daemons), a native Windows Computer Use backend (a built-in
+`computer-use` MCP preset, TypeScript `cua_run_code` programs and `freehand image` for MCP screenshots), and Windows
+desktop packaging (NSIS/portable + `icon.ico`).
 
 Previous v0.1.4 verification on Windows 10: **2130 passed, 72 skipped** in the non-browser suite, **456 passed, 5 skipped**
 in the real-browser suite (Chrome for Testing 159), plus 50 Windows-specific tests. The Windows desktop build produces

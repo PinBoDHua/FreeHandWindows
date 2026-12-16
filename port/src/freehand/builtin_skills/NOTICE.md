@@ -18,3 +18,8 @@ Each skill folder keeps its own `LICENSE.txt`; installs copy the whole folder, i
 - License: MIT License, Copyright (c) 2025 Jesse Vincent (see each skill's `LICENSE.txt`)
 - Skills: `systematic-debugging`, `test-driven-development`, `verification-before-completion`,
   `receiving-code-review`
+
+## FreeHand Windows
+
+- Skill: `computer-use`, written for this Windows port and bundled under the project's MIT License
+  (see its `LICENSE.txt`). It documents FreeHand's native Windows Computer Use MCP server.
