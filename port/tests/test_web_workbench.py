@@ -713,13 +713,91 @@ def test_builtin_mcp_and_skill_catalogs_install_from_settings(client, chrome_pag
     assert not chrome_page.exceptions
 
 
-def test_computer_use_settings_and_live_preview_panel(client, chrome_page):
-    import base64
+
+
+def _rgba_png(width, height, rgb):
+    import struct
+    import zlib
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+CUA_PREVIEW_GEOMETRY = """(() => {
+  const stage = document.querySelector('#cua-preview .cua-preview-stage');
+  const pointer = document.querySelector('#cua-preview .cua-preview-pointer');
+  const arrow = document.querySelector('#cua-preview .cua-preview-arrow');
+  const shown = document.querySelector('#cua-preview .cua-preview-frame.shown');
+  const s = stage.getBoundingClientRect(), p = pointer.getBoundingClientRect();
+  const a = arrow.getBoundingClientRect();
+  return {stageW: s.width, stageH: s.height, x: p.x - s.x, y: p.y - s.y,
+          arrowX: a.x - s.x, arrowY: a.y - s.y, frameW: shown?.naturalWidth || 0,
+          frames: document.querySelectorAll('#cua-preview .cua-preview-frame.shown').length,
+          src: shown?.getAttribute('src') || ''};
+})()"""
+
+
+def test_computer_use_live_preview_moves_the_pointer_without_frame_flashes(client, chrome_page):
     import time as _time
     sid = create(client)
     start(chrome_page, client, sid)
-    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6"
-                           "kgAAAABJRU5ErkJggg==")
+    chrome_page.eval("view.state = Object.assign({}, view.state, {busy: true});")
+    cdir = client.hub.controller(sid).dir / "cua"
+    cdir.mkdir(exist_ok=True)
+    first, second = _rgba_png(2, 1, (255, 0, 0)), _rgba_png(3, 1, (0, 0, 255))
+    (cdir / "preview.png").write_bytes(first)
+    meta = {"active": True, "enabled": True, "app": "notepad", "title": "Demo", "windowId": "42",
+            "width": 800, "height": 400, "frame": 1, "updated": _time.time(), "animations": False,
+            "pointer": {"x": 100, "y": 100, "gesture": "click", "seq": 1, "count": 1, "button": "left"}}
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for("Boolean(document.querySelector('#cua-preview .cua-preview-frame.shown')?.naturalWidth)")
+    g = chrome_page.eval(CUA_PREVIEW_GEOMETRY)
+    assert g["frames"] == 1 and g["frameW"] == 2
+    assert abs(g["x"] - g["stageW"] * 0.125) < 1.5 and abs(g["y"] - g["stageH"] * 0.25) < 1.5
+    assert abs(g["arrowX"] - (g["x"] - 2)) < 0.7 and abs(g["arrowY"] - (g["y"] - 2)) < 0.7
+    height = g["stageH"]
+
+    # Moving the pointer only moves the overlay: the frame is not fetched again.
+    meta.update({"pointer": {"x": 600, "y": 300, "gesture": "move", "seq": 2}, "updated": _time.time()})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for(f"Math.abs(parseFloat(document.querySelector('#cua-preview .cua-preview-pointer')"
+                         f".style.left) - {g['stageW'] * 0.75}) < 1.5")
+    g2 = chrome_page.eval(CUA_PREVIEW_GEOMETRY)
+    assert abs(g2["x"] - g2["stageW"] * 0.75) < 1.5 and abs(g2["y"] - g2["stageH"] * 0.75) < 1.5
+    assert g2["frameW"] == 2 and g2["src"] == g["src"]
+    status = chrome_page.eval("document.querySelector('#cua-preview .cua-preview-status').textContent")
+    assert "Moving pointer" in status
+
+    # A frame that is not written yet leaves the last good picture on screen instead of blanking the stage.
+    (cdir / "preview.png").unlink()
+    meta.update({"frame": 2, "updated": _time.time()})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.eval("new Promise(resolve => setTimeout(resolve, 700))")
+    g3 = chrome_page.eval(CUA_PREVIEW_GEOMETRY)
+    assert g3["frameW"] == 2 and g3["frames"] == 1 and abs(g3["stageH"] - height) < 0.5
+    assert not chrome_page.eval("document.querySelector('#cua-preview').hidden")
+
+    # The next good frame replaces it, still with one shown layer and the same panel height.
+    (cdir / "preview.png").write_bytes(second)
+    meta.update({"frame": 3, "updated": _time.time()})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for("(() => { const f = document.querySelector('#cua-preview .cua-preview-frame.shown');"
+                         " return f?.naturalWidth === 3 && f.src.includes('v=3'); })()")
+    g4 = chrome_page.eval(CUA_PREVIEW_GEOMETRY)
+    assert g4["frames"] == 1 and abs(g4["stageH"] - height) < 0.5
+    assert not chrome_page.exceptions
+
+
+def test_computer_use_settings_and_live_preview_panel(client, chrome_page):
+    import time as _time
+    sid = create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("view.state = Object.assign({}, view.state, {busy: true});")
+    png = _rgba_png(1, 1, (255, 0, 0))
     cdir = client.hub.controller(sid).dir / "cua"
     cdir.mkdir(exist_ok=True)
     (cdir / "preview.png").write_bytes(png)
@@ -728,20 +806,39 @@ def test_computer_use_settings_and_live_preview_panel(client, chrome_page):
             "pointer": {"x": 250, "y": 100, "gesture": "click", "seq": 1, "count": 1, "button": "left"}}
     (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
     chrome_page.wait_for("Boolean(document.querySelector('#cua-preview'))"
-                         " && !document.querySelector('#cua-preview').hidden")
+                         " && !document.querySelector('#cua-preview').hidden"
+                         " && Boolean(document.querySelector('#cua-preview .cua-preview-frame.shown')?.naturalWidth)")
     title = chrome_page.eval("document.querySelector('#cua-preview .cua-preview-title').textContent")
     assert title.startswith("notepad")
     assert chrome_page.eval("document.querySelector('#cua-preview').classList.contains('animations')")
-    assert chrome_page.eval("document.querySelector('#cua-preview .cua-preview-pointer').style.left") == "25%"
-    assert chrome_page.eval("document.querySelector('#cua-preview img').complete")
     assert "Clicking" in chrome_page.eval("document.querySelector('#cua-preview .cua-preview-status').textContent")
+    geom = chrome_page.eval(CUA_PREVIEW_GEOMETRY)
+    assert abs(geom["x"] - geom["stageW"] * 0.25) < 1.5 and abs(geom["y"] - geom["stageH"] * 0.20) < 1.5
 
-    # Operation animations off: the panel loses its animation class on the next poll.
-    meta.update({"frame": 2, "updated": _time.time(), "animations": False})
+    # While the model works, a preview that briefly stops refreshing (it is thinking between steps) keeps the panel
+    # on screen without blinking out; it hides once the turn is over.
+    chrome_page.eval("window.__cuaHidden = [];"
+                     "const box = document.querySelector('#cua-preview');"
+                     "new MutationObserver(() => window.__cuaHidden.push(box.hidden))"
+                     ".observe(box, {attributes: true, attributeFilter: ['hidden']});")
+    meta.update({"active": False, "updated": 1.0})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.eval("new Promise(resolve => setTimeout(resolve, 900))")
+    assert not chrome_page.eval("document.querySelector('#cua-preview').hidden")
+    assert chrome_page.eval("window.__cuaHidden") == []
+    assert chrome_page.eval("document.querySelector('#cua-preview .cua-preview-frame.shown')?.naturalWidth") == 1
+
+    meta.update({"active": True, "updated": _time.time(), "animations": False})
     (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
     chrome_page.wait_for("!document.querySelector('#cua-preview').classList.contains('animations')")
+    chrome_page.eval("view.state = Object.assign({}, view.state, {busy: false});")
+    chrome_page.wait_for("document.querySelector('#cua-preview').hidden", timeout=8)
 
     # Settings → Computer Use exposes the three switches and saves the global preference.
+    chrome_page.eval("view.state = Object.assign({}, view.state, {busy: true});")
+    meta.update({"updated": _time.time(), "frame": 2})
+    (cdir / "preview.json").write_text(json.dumps(meta), encoding="utf-8")
+    chrome_page.wait_for("!document.querySelector('#cua-preview').hidden")
     chrome_page.eval("void openSettings('computer')")
     pane = "document.querySelector('dialog.settings .pane')"
     chrome_page.wait_for(f"Boolean({pane}) && {pane}.textContent.includes('Operation animations')")

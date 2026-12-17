@@ -4262,6 +4262,7 @@ function clearSession(loading = false, folderTarget = null) {
   view.folderTarget = folderTarget;
   keep("freehand.lastSession", "");
   stopListening();
+  hideCuaPreview();
   clearTimeout(view.retryTimer);
   Object.assign(view, { liveSummary: null, retry: null, callNodes: new Set(), session: null, stream: null,
     text: null, tool: null, group: null, waiting: [],
@@ -4303,6 +4304,7 @@ async function openSession(id, carry = false, focus = true) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
+    hideCuaPreview();
     closeDrawer();
     if (carry) {
       const from = draftKey();
@@ -7488,8 +7490,11 @@ window.addEventListener("hashchange", () => {
 })();
 
 // ---- Computer Use live preview ------------------------------------------------------------------------------------
-const cuaPreviewState = { box: null, img: null, pointer: null, title: null, status: null, frame: null, seq: 0,
-  session: null, dismissed: null, busy: false };
+const CUA_PREVIEW_POLL_MS = 250;
+const CUA_PREVIEW_HIDE_MS = 1200;    // outlive the end of a turn by a moment, so the panel does not blink
+const cuaPreviewState = { box: null, stage: null, frames: [], front: null, pointer: null, title: null, status: null,
+  frame: null, frameKey: "", loadingKey: "", seq: 0, session: null, dismissed: null, busy: false, seen: false,
+  data: null, hideTimer: 0, watch: null };
 const CUA_GESTURES = { click: "Clicking", invoke: "Invoking control", action: "Action", setValue: "Setting value",
   move: "Moving pointer", drag: "Dragging", scroll: "Scrolling", type: "Typing", paste: "Pasting", key: "Pressing key",
   keyDown: "Key down", keyUp: "Key up", mouseDown: "Mouse down", mouseUp: "Mouse up", select: "Selecting",
@@ -7510,47 +7515,119 @@ function buildCuaPreview() {
   close.textContent = "×";
   close.addEventListener("click", () => {
     cuaPreviewState.dismissed = view.session;
-    box.hidden = true;
+    hideCuaPreview();
   });
   header.append(dot, title, close);
   const stage = el("div", "cua-preview-stage");
-  const img = el("img");
-  img.alt = "";
-  img.decoding = "async";
+  const frames = [0, 1].map(() => {
+    const img = el("img", "cua-preview-frame");
+    img.alt = "";
+    img.decoding = "async";
+    return img;
+  });
   const pointer = el("div", "cua-preview-pointer");
   pointer.hidden = true;
   pointer.append(el("span", "cua-preview-ring"), el("span", "cua-preview-arrow"));
-  stage.append(img, pointer);
+  stage.append(...frames, pointer);
   const status = el("div", "cua-preview-status");
   box.append(header, stage, status);
   document.body.append(box);
-  Object.assign(cuaPreviewState, { box, img, pointer, title, status });
+  Object.assign(cuaPreviewState, { box, stage, frames, front: frames[0], pointer, title, status });
+  if (typeof ResizeObserver === "function") {
+    cuaPreviewState.watch = new ResizeObserver(() => placeCuaPointer());
+    cuaPreviewState.watch.observe(stage);
+  }
+}
+
+// Frames are double-buffered: the next picture decodes in the hidden layer and is swapped in only when ready, so the
+// panel keeps showing the previous frame instead of blinking to the empty stage on every update.
+function showCuaFrame(key, url) {
+  const s = cuaPreviewState;
+  if (!url || key === s.frameKey || key === s.loadingKey) return;
+  s.loadingKey = key;
+  const front = s.front, back = s.frames[0] === front ? s.frames[1] : s.frames[0];
+  const commit = () => {
+    if (s.loadingKey !== key) return;
+    s.loadingKey = "";
+    s.frameKey = key;
+    back.classList.add("shown");
+    front.classList.remove("shown");
+    s.front = back;
+    placeCuaPointer();
+  };
+  back.onload = () => {
+    if (back.decode) back.decode().then(commit, commit);
+    else commit();
+  };
+  back.onerror = () => {
+    if (s.loadingKey === key) s.loadingKey = "";   // kept so the next poll tries the frame again
+  };
+  back.src = url;
+}
+
+function resetCuaFrames() {
+  const s = cuaPreviewState;
+  s.frame = null;
+  s.frameKey = "";
+  s.loadingKey = "";
+  s.seq = 0;
+  for (const layer of s.frames || []) {
+    layer.classList.remove("shown");
+    layer.onload = layer.onerror = null;
+    layer.removeAttribute("src");
+  }
+  if (s.frames?.length) s.front = s.frames[0];
+}
+
+// The frame is drawn with object-fit: contain, so the pointer is placed against the picture's own rectangle in the
+// stage rather than the stage box, which may letterbox a wide or tall window.
+function placeCuaPointer() {
+  const s = cuaPreviewState, d = s.data, p = d?.pointer;
+  if (!s.stage || !s.pointer || !p || !d.width || !d.height) return;
+  const width = Number(d.width), height = Number(d.height);
+  const boxW = s.stage.clientWidth, boxH = s.stage.clientHeight;
+  if (!(width > 0 && height > 0 && boxW > 0 && boxH > 0)) return;
+  const scale = Math.min(boxW / width, boxH / height);
+  const left = (boxW - width * scale) / 2 + Number(p.x) * scale;
+  const top = (boxH - height * scale) / 2 + Number(p.y) * scale;
+  s.pointer.style.left = `${left.toFixed(1)}px`;
+  s.pointer.style.top = `${top.toFixed(1)}px`;
 }
 
 function updateCuaPreview(data, sid) {
   buildCuaPreview();
   const s = cuaPreviewState;
   if (s.dismissed === sid) { s.box.hidden = true; return; }
-  if (s.session !== sid) { s.session = sid; s.frame = null; s.seq = 0; }
+  if (s.session !== sid) { s.session = sid; resetCuaFrames(); }
+  clearTimeout(s.hideTimer);
+  s.hideTimer = 0;
+  s.seen = true;
+  s.data = data;
   s.box.hidden = false;
   s.box.classList.toggle("animations", Boolean(data.animations));
   s.title.textContent = data.app ? `${data.app} — ${data.title || ""}` : (data.title || "Computer Use");
   s.title.title = data.title || "";
-  if (data.has_frame && data.frame !== s.frame) {
-    s.frame = data.frame;
-    s.img.src = authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview/frame?v=`
-      + encodeURIComponent(data.frame));
-  } else if (!data.has_frame) s.img.removeAttribute("src");
+  if (Number(data.width) > 0 && Number(data.height) > 0) {
+    s.stage.style.aspectRatio = `${Number(data.width)} / ${Number(data.height)}`;
+  }
+  if (data.has_frame) {
+    const key = `${data.epoch || ""}:${data.windowId || ""}:${data.frame}`;
+    if (key !== s.frameKey && key !== s.loadingKey) {
+      s.frame = data.frame;
+      showCuaFrame(key, authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview/frame?v=`
+        + encodeURIComponent(data.frame) + `&w=${encodeURIComponent(data.windowId || "")}`
+        + `&t=${Math.floor(Number(data.updated || 0))}`));
+    }
+  }
   const p = data.pointer;
   if (p && data.width && data.height) {
+    placeCuaPointer();                             // place it while hidden so it appears at rest, not flying in
     s.pointer.hidden = false;
-    s.pointer.style.left = `${(Number(p.x) / data.width) * 100}%`;
-    s.pointer.style.top = `${(Number(p.y) / data.height) * 100}%`;
     const gesture = String(p.gesture || "move");
     let label = CUA_GESTURES[gesture] || "Operating";
     if (p.key) label += ` ${p.key}`;
     if (p.button && gesture === "click") label += ` · ${p.button}${p.count > 1 ? " ×2" : ""}`;
-    s.status.textContent = label;
+    if (s.status.textContent !== label) s.status.textContent = label;
     if (p.seq !== s.seq) {
       s.seq = p.seq;
       s.pointer.classList.remove("pulse-click", "pulse-action");
@@ -7561,12 +7638,25 @@ function updateCuaPreview(data, sid) {
     }
   } else {
     s.pointer.hidden = true;
-    s.status.textContent = "Watching window";
+    if (s.status.textContent !== "Watching window") s.status.textContent = "Watching window";
   }
 }
 
 function hideCuaPreview() {
-  if (cuaPreviewState.box) cuaPreviewState.box.hidden = true;
+  const s = cuaPreviewState;
+  clearTimeout(s.hideTimer);
+  s.hideTimer = 0;
+  s.seen = false;
+  if (s.box) s.box.hidden = true;
+}
+
+function scheduleCuaHide() {
+  const s = cuaPreviewState;
+  if (s.hideTimer) return;
+  s.hideTimer = setTimeout(() => {
+    s.hideTimer = 0;
+    if (!atWork(view.state)) hideCuaPreview();
+  }, CUA_PREVIEW_HIDE_MS);
 }
 
 async function pollCuaPreview() {
@@ -7580,15 +7670,23 @@ async function pollCuaPreview() {
   try {
     const response = await fetch(authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview`),
       { cache: "no-store" });
-    if (!response.ok) { hideCuaPreview(); return; }
+    if (!response.ok) return;
     const data = await response.json();
     if (view.session !== sid) { hideCuaPreview(); return; }
-    if (!data || !data.active || !data.enabled) { hideCuaPreview(); return; }
-    updateCuaPreview(data, sid);
+    if (!data || data.enabled === false) { hideCuaPreview(); return; }
+    if (atWork(view.state)) {
+      // The panel follows the whole working turn: between Computer Use steps the model is thinking, and the last
+      // frame stays on screen instead of the panel blinking out and back in on every tool call.
+      if (data.active) updateCuaPreview(data, sid);
+    } else if (cuaPreviewState.seen) {
+      scheduleCuaHide();
+    } else if (cuaPreviewState.box && !cuaPreviewState.box.hidden) {
+      cuaPreviewState.box.hidden = true;
+    }
   } catch (_error) {
-    hideCuaPreview();
+    // a poll that races a page reload or a server hiccup must not flash the panel off
   } finally {
     cuaPreviewState.busy = false;
   }
 }
-setInterval(() => { void pollCuaPreview(); }, 550);
+setInterval(() => { void pollCuaPreview(); }, CUA_PREVIEW_POLL_MS);

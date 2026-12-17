@@ -135,11 +135,15 @@ on, matching DeepSeek Harness):
 
 The preview panel is written by the native backend under the active session's `cua/` directory (`preview.json` and
 `preview.png`) and served by `freehand web`/the desktop app at `/api/sessions/<id>/cua-preview`; the page polls it
-while a conversation is open and hides the panel when the preview setting is off, the preview is outdated or the
-session is idle. The preview refreshes continuously during active operations (every ~0.7 s), reads only the selected
-window's pixels, takes no focus and does not affect automation if capture fails. The close button hides it for that
-conversation; turn **Live preview** off to disable it everywhere. In the terminal interface the preview panel is not
-drawn, but settings and pointer metadata still apply.
+while a conversation is open. The panel follows the working turn: once Computer Use has shown a window it stays on
+screen while the model thinks between tool calls and hides when the turn ends or **Live preview** is off. The
+preview refreshes for five seconds after each action (every ~0.5 s) and publishes a new frame only when the window's
+pixels actually change; the page double-buffers frames so the last good picture stays visible while the next one
+loads. The virtual pointer starts at the real pointer when it is over the target window, follows clicks, moves,
+drags, scrolling and UI Automation actions, and the status line reports the current action. Capture reads only the
+selected window's pixels, takes no focus and does not affect automation if it fails. The close button hides the
+panel for that conversation; turn **Live preview** off to disable it everywhere. In the terminal interface the
+preview panel is not drawn, but settings and pointer metadata still apply.
 
 ## How the session behaves
 

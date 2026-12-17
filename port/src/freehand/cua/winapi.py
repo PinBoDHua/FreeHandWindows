@@ -333,6 +333,16 @@ def foreground_window() -> int:
     return int(user32.GetForegroundWindow() or 0) if IS_WINDOWS else 0
 
 
+def cursor_pos() -> tuple[int, int] | None:
+    """The system pointer position in screen pixels, or None when it cannot be read."""
+    if not IS_WINDOWS:
+        return None
+    point = POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return None
+    return point.x, point.y
+
+
 def activate_window(hwnd: int) -> dict[str, Any]:
     if not IS_WINDOWS or not user32.IsWindow(hwnd):
         raise RuntimeError("WINDOW_NOT_FOUND: The window is no longer available")

@@ -71,7 +71,7 @@ class Backend:
         self.held_keys: list[tuple[int, int]] = []
         self.held_buttons: list[tuple[str, int]] = []
         self.next_id = 0
-        self.preview = PreviewPublisher(self._window_info)
+        self.preview = PreviewPublisher(self._preview_window_info)
 
     # ---- plumbing ------------------------------------------------------------------------------------------------- #
     def _new_handle(self, data: dict[str, Any]) -> str:
@@ -248,6 +248,14 @@ class Backend:
                 return win
         raise coded("WINDOW_NOT_FOUND", "That window no longer exists for the selected application")
 
+    def _preview_window_info(self, data: dict[str, Any]) -> dict[str, Any]:
+        """A cheap lookup for the preview: the hot path runs on every action and must not enumerate every window."""
+        hwnd = int(data["hwnd"])
+        rect = winapi.window_rect(hwnd)
+        if rect[2] <= 0 or rect[3] <= 0:
+            raise coded("WINDOW_NOT_FOUND", "That window no longer exists for the selected application")
+        return {"hwnd": hwnd, "rect": rect, "title": winapi.window_text(hwnd)}
+
     def _app_state(self, data: dict[str, Any]) -> dict[str, Any]:
         return self.handles[str(data["app"])]
 
@@ -285,7 +293,7 @@ class Backend:
         self._app_state(data)["snapshot"] = {"window": int(data["hwnd"]), "elements": ids}
         info = self._window_info(data)
         self.observations[int(data["hwnd"])] = {"kind": "tree", "rect": info["rect"]}
-        self.preview.update(data, capture=True)
+        self.preview.update(data, gesture="observe", capture=True)
         if reply.get("truncated"):
             text += f"\n…[tree truncated after {reply.get('count', len(ids))} elements; use maxElements/maxDepth]"
         return text
@@ -424,7 +432,7 @@ class Backend:
         image_id = f"img{self.next_id}"
         self.images[image_id] = {"png": capture["png"], "width": capture["width"], "height": capture["height"]}
         self.observations[hwnd] = {"kind": "screenshot", "rect": win["rect"]}
-        self.preview.update(data, existing={"png": capture["png"]})
+        self.preview.update(data, gesture="screenshot", existing={"png": capture["png"]})
         return _handle_ref(image_id, "image", attachmentId=image_id, width=capture["width"],
                            height=capture["height"], path="")
 
@@ -578,6 +586,7 @@ class Backend:
                 winapi.post_mouse_move(hwnd, mx, my, winapi.child_at_client_point(hwnd, mx, my))
                 time.sleep(0.01)
             winapi.post_mouse_button_at(hwnd, x2, y2, button, False, target_point=p2)
+        self.preview.update(data, (sx2, sy2), "drag", extra={"dx": sx2 - sx1, "dy": sy2 - sy1})
         return {"dispatched": True, "foregroundChanged": None}
 
     def _type_text(self, data: dict[str, Any], args: list[Any]) -> dict[str, Any]:

@@ -361,3 +361,173 @@ def test_cua_preview_endpoint_and_settings_round_trip(tmp_path):
         assert client.request("/api/sessions/../escape/cua-preview")[0] in (400, 404)
     finally:
         client.close()
+
+
+def _preview_session(tmp_path, monkeypatch):
+    from freehand.cua import preview
+    session_dir = tmp_path / "preview-sess"
+    session_dir.mkdir()
+    (session_dir / "transcript.json").write_text('{"items": []}', encoding="utf-8")
+    monkeypatch.setenv("FREEHAND_SESSION", str(session_dir))
+    return preview, session_dir / "cua"
+
+
+def _read_preview(directory: Path) -> dict:
+    return json.loads((directory / "preview.json").read_text(encoding="utf-8"))
+
+
+def test_native_cua_preview_publishes_a_new_frame_only_when_pixels_change(tmp_path, monkeypatch):
+    from freehand.cua import winapi
+    preview, cua_dir = _preview_session(tmp_path, monkeypatch)
+    shots = iter([PNG, PNG, PNG + b"\x00"])
+    monkeypatch.setattr(winapi, "capture_window",
+                        lambda hwnd: {"png": next(shots), "width": 800, "height": 600})
+    info = lambda _data: {"rect": (0, 0, 800, 600), "title": "Demo", "hwnd": 77}
+    publisher = preview.PreviewPublisher(info)
+    data = {"hwnd": 77, "exe": "C:/apps/demo.exe"}
+    try:
+        publisher.update(data, (100, 100), "click", capture=True, force=True)
+        assert _read_preview(cua_dir)["frame"] == 1
+        # An unchanged picture keeps its frame number, so the page never reloads the same image.
+        publisher.update(data, (300, 200), "move", capture=True, force=True)
+        meta = _read_preview(cua_dir)
+        assert meta["frame"] == 1 and meta["pointer"]["x"] == 300 and meta["pointer"]["y"] == 200
+        publisher.update(data, (300, 200), "move", capture=True, force=True)
+        meta = _read_preview(cua_dir)
+        assert meta["frame"] == 2 and (cua_dir / "preview.png").read_bytes() == PNG + b"\x00"
+    finally:
+        publisher.close()
+
+
+def test_native_cua_preview_refresh_stops_when_idle_and_resumes_on_activity(tmp_path, monkeypatch):
+    import time
+    from freehand.cua import winapi
+    preview, _cua_dir = _preview_session(tmp_path, monkeypatch)
+    monkeypatch.setattr(preview, "REFRESH_EVERY_S", 0.02)
+    monkeypatch.setattr(preview, "IDLE_AFTER_S", 0.08)
+    calls: list[int] = []
+    monkeypatch.setattr(winapi, "capture_window",
+                        lambda hwnd: (calls.append(hwnd), {"png": PNG, "width": 800, "height": 600})[1])
+    info = lambda _data: {"rect": (0, 0, 800, 600), "title": "Demo", "hwnd": 77}
+    publisher = preview.PreviewPublisher(info)
+    data = {"hwnd": 77, "exe": "C:/apps/demo.exe"}
+    try:
+        publisher.update(data, (100, 100), "click", capture=True)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and (publisher.thread is not None and publisher.thread.is_alive()):
+            time.sleep(0.01)
+        assert publisher.thread is None
+        captured = len(calls)
+        time.sleep(0.1)
+        assert len(calls) == captured                     # no capture loop runs while the model is idle
+        publisher.update(data, (300, 300), "move", refresh_only=True)
+        assert publisher.last_activity < time.time() - 0.05   # a background refresh is not model activity
+        publisher.update(data, (400, 400), "click", capture=True)
+        assert publisher.thread is not None and publisher.thread.is_alive()
+    finally:
+        publisher.close()
+
+
+def test_native_cua_preview_pointer_starts_at_the_real_cursor_and_reports_every_gesture(tmp_path, monkeypatch):
+    from freehand.cua import winapi
+    preview, cua_dir = _preview_session(tmp_path, monkeypatch)
+    monkeypatch.setattr(winapi, "cursor_pos", lambda: (350, 500))
+    info = lambda _data: {"rect": (100, 400, 800, 600), "title": "Demo", "hwnd": 77}
+    publisher = preview.PreviewPublisher(info)
+    data = {"hwnd": 77, "exe": "C:/apps/demo.exe"}
+    try:
+        publisher.update(data, gesture="observe", existing={"png": PNG})
+        meta = _read_preview(cua_dir)
+        assert meta["pointer"]["x"] == 250 and meta["pointer"]["y"] == 100
+        assert meta["pointer"]["gesture"] == "observe" and meta["pointer"]["seq"] == 1
+        publisher.update(data, gesture="type", existing={"png": PNG})
+        meta = _read_preview(cua_dir)
+        assert meta["pointer"]["x"] == 250 and meta["pointer"]["y"] == 100
+        assert meta["pointer"]["gesture"] == "type" and meta["pointer"]["seq"] == 2
+
+        monkeypatch.setattr(winapi, "cursor_pos", lambda: (5000, 5000))
+        other = preview.PreviewPublisher(info)
+        try:
+            other.update(data, gesture="screenshot", existing={"png": PNG})
+            center = _read_preview(cua_dir)["pointer"]
+            assert center["x"] == 400 and center["y"] == 300     # outside the window: the window centre
+        finally:
+            other.close()
+    finally:
+        publisher.close()
+
+
+def test_native_cua_preview_atomic_write_retries_while_a_reader_holds_the_file(tmp_path, monkeypatch):
+    from freehand.cua import preview
+    target = tmp_path / "preview.json"
+    real_replace = preview.os.replace
+    failures = {"left": 2}
+
+    def flaky_replace(src, dst):
+        if Path(dst) == target and failures["left"] > 0:
+            failures["left"] -= 1
+            raise PermissionError("The process cannot access the file because it is being used by another process")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(preview.os, "replace", flaky_replace)
+    preview._atomic_write(target, b"{}")
+    assert target.read_bytes() == b"{}" and failures["left"] == 0
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_native_cua_preview_keeps_publishing_pointer_when_the_frame_write_fails(tmp_path, monkeypatch):
+    from freehand.cua import preview
+    _preview_module, cua_dir = _preview_session(tmp_path, monkeypatch)
+    real_write = preview._atomic_write
+
+    def locked_frame(path, data):
+        if path.name == "preview.png":
+            raise PermissionError("frame is locked")
+        real_write(path, data)
+
+    monkeypatch.setattr(preview, "_atomic_write", locked_frame)
+    info = lambda _data: {"rect": (0, 0, 800, 600), "title": "Demo", "hwnd": 77}
+    publisher = preview.PreviewPublisher(info)
+    data = {"hwnd": 77, "exe": "C:/apps/demo.exe"}
+    try:
+        publisher.update(data, (120, 80), "click", existing={"png": PNG})
+        meta = _read_preview(cua_dir)
+        assert meta["pointer"]["x"] == 120 and meta["pointer"]["y"] == 80
+        assert meta["pointer"]["seq"] == 1
+    finally:
+        publisher.close()
+
+
+def test_native_cua_backend_reports_observe_and_screenshot_gestures(monkeypatch):
+    from freehand.cua import backend as backend_mod, winapi
+    calls: list[tuple] = []
+
+    class Recorder:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def update(self, data, pointer=None, gesture=None, **kwargs) -> None:
+            calls.append((pointer, gesture, kwargs))
+
+        def settings(self) -> dict:
+            return {"preview": True, "animations": True, "allow_system_input": True}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(backend_mod, "PreviewPublisher", Recorder)
+    monkeypatch.setattr(winapi, "window_rect", lambda hwnd: (0, 0, 400, 300))
+    monkeypatch.setattr(winapi, "window_text", lambda hwnd: "Demo")
+    monkeypatch.setattr(winapi, "list_top_windows", lambda: [
+        {"hwnd": 77, "exe": "demo.exe", "title": "Demo", "rect": (0, 0, 400, 300)}])
+    monkeypatch.setattr(winapi, "capture_window",
+                        lambda hwnd: {"png": PNG, "width": 400, "height": 300})
+    backend = backend_mod.Backend()
+    backend.handles["h1"] = {"kind": "app", "exe": "demo.exe", "windows": {}}
+    backend._check_session = lambda: None
+    backend._uia_reply = lambda op, data, **fields: {"ok": True, "text": "", "dispatched": True}
+    data = {"kind": "window", "app": "h1", "exe": "demo.exe", "hwnd": 77, "windowId": "77"}
+    backend._tree(data, None)
+    backend._screenshot(data)
+    assert (None, "observe", {"capture": True}) in calls
+    assert (None, "screenshot", {"existing": {"png": PNG}}) in calls
