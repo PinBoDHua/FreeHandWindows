@@ -593,19 +593,53 @@ def models_stale() -> bool:
     return time.time() - float(models_cache().get("fetched") or 0) > MODELS_TTL_S
 
 
+DATED_MODEL_SUFFIX = re.compile(r"[-_.](?:\d{8}|\d{4}-\d{2}-\d{2}|\d{4})$")
+
+
+def _window_names(model: str) -> list[str]:
+    """Names a model may be listed under: exact, bare, and the family without a trailing date or build number."""
+    names = [model, base_model(model)]
+    names += [name.lower() for name in names]
+    for name in list(names):
+        while DATED_MODEL_SUFFIX.search(name):
+            name = DATED_MODEL_SUFFIX.sub("", name)
+            names += [name, name.lower()]
+    return list(dict.fromkeys(name for name in names if name))
+
+
 def context_window(model: str, *, cache: dict[str, Any] | None = None) -> int | None:
     known = (models_cache().get("models") or {}) if cache is None else cache
-    cached = modelmetadata.clean(known.get(model))
-    bm = base_model(model)
-    return (cached.get("context_window") or CONTEXT_WINDOWS.get(model)
-            or CONTEXT_WINDOWS.get(bm) or CONTEXT_WINDOWS.get(bm.lower())
-            or modelmetadata.lookup(model).get("context_window") or modelmetadata.lookup(bm).get("context_window"))
+    for name in _window_names(model):
+        cached = modelmetadata.clean(known.get(name))
+        window = (cached.get("context_window") or CONTEXT_WINDOWS.get(name)
+                  or modelmetadata.lookup(name).get("context_window"))
+        if window:
+            return window
+    return None
+
+
+def effective_context_window(agent: Any) -> int | None:
+    """The window a session displays and measures against: its config, or its model's known window when unset."""
+    window = agent.cfg.get("context_window")
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        return window
+    model = str(agent.cfg.get("model") or "")
+    return context_window(model) if model else None
 
 
 def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[str, Any]:
     known = (models_cache().get("models") or {}) if cache is None else cache
-    metadata = modelmetadata.lookup(model) or modelmetadata.lookup(base_model(model))
-    metadata.update(modelmetadata.clean(known.get(model)))
+    names = _window_names(model)
+    metadata: dict[str, Any] = {}
+    for name in names:
+        metadata = modelmetadata.lookup(name)
+        if metadata:
+            break
+    for name in names:
+        entry = modelmetadata.clean(known.get(name))
+        if entry:
+            metadata.update(entry)
+            break
     window = context_window(model, cache=known)
     if window:
         metadata["context_window"] = window

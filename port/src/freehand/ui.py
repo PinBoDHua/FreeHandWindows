@@ -195,7 +195,7 @@ def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
     cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
-    window = cfg.get("context_window")
+    window = session.effective_context_window(agent)
     used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
             if window else kfmt(m["last_context_tokens"]))
     return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
@@ -204,7 +204,7 @@ def status_text(agent: Agent) -> str:
 
 def context_share(agent: Agent) -> float | None:
     """The share of the context window the last request used, or None before the first one."""
-    window, used = agent.cfg.get("context_window"), agent.meta.get("last_context_tokens") or 0
+    window, used = session.effective_context_window(agent), agent.meta.get("last_context_tokens") or 0
     return min(1.0, used / window) if window and used else None
 
 

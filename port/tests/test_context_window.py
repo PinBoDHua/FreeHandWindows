@@ -50,6 +50,15 @@ def test_new_sessions_take_the_window_from_the_cache_then_the_table(tmp_path, mo
     assert session.context_window("unknown-model") is None
 
 
+def test_dated_model_variants_inherit_the_family_window(tmp_path):
+    assert session.context_window("deepseek-v4.1-flash-1214") == 1048576
+    assert session.context_window("vendor/deepseek-v4.1-flash-1214") == 1048576
+    assert session.context_window("deepseek-v4.1-flash-1214",
+                                  cache={"deepseek-v4.1-flash": {"context_window": 900000}}) == 900000
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"model": "deepseek-v4.1-flash-1214"})
+    assert cfg["context_window"] == 1048576
+
+
 def test_an_overflow_ends_the_turn_as_context_full(tmp_path):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):

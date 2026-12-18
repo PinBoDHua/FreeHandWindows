@@ -443,7 +443,8 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
+                "context_tokens": m.get("last_context_tokens") or 0,
+                "context_window": session.effective_context_window(self.agent),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0), "stats": self.stats(),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
@@ -469,7 +470,7 @@ class Controller:
 
     def stats(self) -> dict[str, Any]:
         """The footer's counters: rounds and steps, timings, token use and context fill."""
-        cfg, m = self.agent.cfg, self.agent.meta
+        m = self.agent.meta
         input_tokens = int(m.get("input_tokens") or 0)
         cached_tokens = int(m.get("cached_tokens") or 0)
         output_tokens = int(m.get("output_tokens") or 0)
@@ -497,7 +498,7 @@ class Controller:
             "total_tokens": input_tokens + output_tokens,
             "cache_hit": cached_tokens / input_tokens if input_tokens else None,
             "context_tokens": int(m.get("last_context_tokens") or 0),
-            "context_window": cfg.get("context_window"),
+            "context_window": session.effective_context_window(self.agent),
             "context_share": ui.context_share(self.agent),
         }
 
@@ -1236,7 +1237,7 @@ class Controller:
             messages = max(0, whole - system - tools)
         else:
             system = tools = messages = 0
-        return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
+        return {"items": rows, "tokens": tokens, "window": session.effective_context_window(self.agent),
                 "parts": {"system": system, "tools": tools, "messages": messages},
                 "path": str(self.dir / "transcript.json")}
 

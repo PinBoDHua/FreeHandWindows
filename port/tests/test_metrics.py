@@ -85,6 +85,18 @@ def test_speed_uses_generation_time_and_legacy_meta_defaults(project):
     assert stats["ttft_avg_s"] == 0.0 and stats["tps"] == 8.0
 
 
+def test_existing_session_without_a_cached_window_uses_the_model_family(project):
+    sid = create(project)
+    controller = project.hub.controller(sid)
+    controller.agent.cfg.update(model="deepseek-v4.1-flash-1214", context_window=None)
+    controller.agent.meta["last_context_tokens"] = 262_144
+    state, stats = controller.state(), controller.stats()
+    assert state["context_window"] == stats["context_window"] == 1_048_576
+    assert state["context_share"] == stats["context_share"] == 0.25
+    data = controller.context()
+    assert data["window"] == 1_048_576 and sum(data["parts"].values()) == 262_144
+
+
 def test_context_parts_scale_to_the_last_request(project):
     sid = create(project)
     controller = project.hub.controller(sid)
