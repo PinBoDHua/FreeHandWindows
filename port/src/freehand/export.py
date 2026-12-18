@@ -12,7 +12,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from freehand import __version__, session
 from freehand.file_response import open_regular_file
@@ -94,14 +94,16 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0,
+             *, with_pictures: bool = False, image_offset: int = 0) -> Iterator[dict[str, Any]]:
     """Read the visible events. A rewind (Esc Esc) takes back everything from the message it went back before.
 
-    New journal entries name their images. Older entries keep their original offsets across rewinds.
+    A page starts at *first* visible questions and *image_offset* stored pictures. New journal entries name their
+    images. Older entries keep their original offsets across rewinds.
     """
     out: list[dict[str, Any]] = []
-    picture_count = 0
-    for e in _timeline(d):
+    picture_count = image_offset
+    for e in _timeline(d, journal(d) if events is None else events):
         if e["kind"] != "rewind":
             if with_pictures and e["kind"] == "user" and e["images"] > 0:
                 e["picture_start"] = picture_count
@@ -109,9 +111,9 @@ def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]
             out.append(e)
             continue
         starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
-        n = int(e.get("users") or 0)
+        n = max(0, int(e.get("users") or 0) - first)
         del out[starts[n] if n < len(starts) else len(out):]
-    if picture_count:
+    if picture_count != image_offset:
         stored = stored_images(d)
         named = {p.name: p for p in stored}
         for e in out:
@@ -125,10 +127,11 @@ def timeline(d: Path, *, with_pictures: bool = False) -> Iterator[dict[str, Any]
     yield from out
 
 
-def _timeline(d: Path) -> Iterator[dict[str, Any]]:
+def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
+    # Only old, clipped entries need a (potentially large) transcript to recover the missing text.
     known = None
-    for ev in journal(d):
+    for ev in events:
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
             pending["stopped"] = kind == "interrupt"
@@ -148,7 +151,7 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             text = str(ev.get("text", ""))
             if len(text) == OLD_TEXT_CUT and known is None:
                 known = _known_calls(d)
-            whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None
+            whole = known.get("text:" + text) if known and len(text) == OLD_TEXT_CUT else None
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
         elif kind == "tool_call":

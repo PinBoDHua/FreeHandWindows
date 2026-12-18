@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from freehand import (__version__, attachments, builtins as builtin_catalog, connections, export, mcp,
                       modelicons, session, ui, usercommands, workbench)
-from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history, recent_history
+from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history
 from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
 from freehand.html_preview import HTML_FILES, HTMLPreviews
@@ -1267,11 +1267,22 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            limit = query.get("history_turns", "")
-            if limit and not re.fullmatch(r"[1-9][0-9]{0,6}", limit):
-                raise ApiError(400, "Invalid history page size.")
+            history_query = query.get("history") if query.get("history") in ("recent", "sent") else ""
+            before = query.get("before", "")
+            sent_only = history_query == "sent"
+            if history_query and (before or sent_only) and not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
+                raise ApiError(400, "Invalid history cursor.")
             with c.lock:
-                page = recent_history(c.dir, int(limit)) if limit else {"history": history(c.dir)}
+                if history_query:
+                    page = c.history_index.page(c.dir, before, sent_only=sent_only)
+                    if page is None:
+                        raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.",
+                                       "history_changed")
+                    if before:
+                        self.json(page)
+                        return
+                else:
+                    page = {"history": history(c.dir)}
                 page["event_seq"] = c.seq
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),

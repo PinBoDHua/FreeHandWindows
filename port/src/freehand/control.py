@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from itertools import count
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, session, turns, ui
 from freehand.runtime import host
@@ -92,10 +92,127 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+class TurnStart(NamedTuple):
+    offset: int
+    line: int
+    images: int
+    preview: str = ""
+    at: float = 0
+
+
+class HistoryIndex:
+    """Keep turn boundaries and a small parsed tail, never the (much larger) command outputs.
+
+    Journal writes append, even a rewind. Image files from withdrawn messages still occupy their original slots.
+    Older pages end at the next visible question, so a queued message and its work always travel together.
+    """
+    LINES = 420
+    BYTES = 512 * 1024
+    TURNS = 32
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.stamp: os.stat_result | None = None
+        self.turns: list[TurnStart] = []
+        self.tail: deque[tuple[int, dict[str, Any]]] = deque(maxlen=self.LINES)
+        self.lines = self.images = 0
+
+    def _extend(self, stream, stamp: os.stat_result) -> None:
+        prev = self.stamp
+        if prev and os.path.samestat(prev, stamp):
+            if prev.st_size == stamp.st_size and prev.st_mtime_ns == stamp.st_mtime_ns:
+                return
+            if prev.st_size < stamp.st_size:
+                stream.seek(prev.st_size)
+        if not stream.tell():
+            self.turns.clear()
+            self.tail.clear()
+            self.lines = self.images = 0
+        self.stamp = None
+        complete = True
+        while (offset := stream.tell()) < stamp.st_size:
+            raw = stream.readline(stamp.st_size - offset)
+            if not raw:
+                return
+            if not raw.endswith(b"\n"):
+                # A writer can still be finishing a record. Never cache that boundary.
+                complete = False
+            try:
+                ev = json.loads(raw)
+            except ValueError:
+                continue
+            if ev.get("kind") == "user":
+                if not ev.get("queued") and not ev.get("context_only"):
+                    preview = export.user_text(str(ev.get("text", "")))[:240]
+                    self.turns.append(TurnStart(offset, self.lines, self.images, preview, ev.get("ts") or 0))
+                self.images += int(ev.get("images") or 0)
+            elif ev.get("kind") == "rewind":
+                del self.turns[max(0, int(ev.get("users") or 0)):]
+            self.lines += 1
+            self.tail.append((offset, ev))
+            while self.tail and stream.tell() - self.tail[0][0] > self.BYTES:
+                self.tail.popleft()
+        if complete:
+            self.stamp = stamp
+
+    def count(self, d: Path) -> int:
+        """How many visible questions the journal has, extending the cached index only for appended records."""
+        try:
+            stream = (d / "log" / "journal.jsonl").open("rb")
+        except FileNotFoundError:
+            return 0
+        with stream, self.lock:
+            self._extend(stream, os.fstat(stream.fileno()))
+            return len(self.turns)
+
+    def page(self, d: Path, before: str = "", *, sent_only: bool = False) -> dict[str, Any] | None:
+        try:
+            stream = (d / "log" / "journal.jsonl").open("rb")
+        except FileNotFoundError:
+            return None if before else {"history": [], "older": None}
+        with stream, self.lock:
+            stamp = os.fstat(stream.fileno())
+            self._extend(stream, stamp)
+            end = len(self.turns)
+            stop = TurnStart(stamp.st_size, self.lines, self.images)
+            if before:
+                end = int(before.split(":")[0])
+                if not 0 < end < len(self.turns) or before != f"{end}:{self.turns[end].offset}":
+                    return None  # the selected turn was rewound, not merely followed by more turns
+                stop = self.turns[end]
+            first = max(0, end - 1)
+            while first > max(0, end - self.TURNS):
+                prev = self.turns[first - 1]
+                if stop.line - prev.line > self.LINES or stop.offset - prev.offset > self.BYTES:
+                    break
+                first -= 1
+            start = self.turns[first] if first else TurnStart(0, 0, 0)
+            previews = [] if before else [{"text": t.preview, "at": t.at} for t in self.turns[:first]]
+            if self.tail and start.offset >= self.tail[0][0]:
+                records = [ev for pos, ev in self.tail if start.offset <= pos < stop.offset]
+            else:
+                stream.seek(start.offset)
+                records = []
+                for raw in stream.read(stop.offset - start.offset).splitlines():
+                    try:
+                        records.append(json.loads(raw))
+                    except ValueError:
+                        continue
+        older = f"{first}:{start.offset}" if first else None
+        if sent_only:
+            # The composer needs full messages, including queued ones, but not the work between them.
+            inputs = (ev for ev in records if ev.get("kind") in ("user", "rewind"))
+            sent = [e["text"] for e in export.timeline(d, inputs, first) if e["kind"] == "user"]
+            return {"sent": sent, "older": older}
+        return {"history": history(d, records, first, start.images), "previews": previews, "older": older}
+
+
+def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0,
+            image_offset: int = 0) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
-    return _history_events(export.timeline(d, with_pictures=True))
+    entries = export.timeline(d, records, first, with_pictures=True, image_offset=image_offset)
+    return _history_events(entries, asked=first)
 
 
 def _history_events(entries: Iterable[dict[str, Any]], *, asked: int = 0) -> list[dict[str, Any]]:
@@ -151,14 +268,6 @@ def _history_events(entries: Iterable[dict[str, Any]], *, asked: int = 0) -> lis
     return out
 
 
-def recent_history(d: Path, turns: int) -> dict[str, Any]:
-    entries = list(export.timeline(d, with_pictures=True))
-    # Keep the immediately preceding model events with their own user message.
-    starts = [i for i, e in enumerate(entries) if e["kind"] == "user" and not e.get("queued")]
-    skipped = max(0, len(starts) - turns)
-    page = entries[starts[skipped]:] if skipped else entries
-    return {"history": _history_events(page, asked=skipped), "older_history": bool(skipped)}
-
 
 def item_summary(item: Any) -> dict[str, Any]:
     """One item of the transcript for the context view: what it is, how big, and how it starts. The three APIs keep
@@ -207,6 +316,7 @@ said_item = ui.said_item
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, sequence: Iterator[int] | None = None) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.history_index = HistoryIndex()
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
@@ -353,7 +463,7 @@ class Controller:
         size = self._journal_size()
         if self._rounds_fallback and self._rounds_fallback[0] == size:
             return self._rounds_fallback[1]
-        count = sum(1 for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued"))
+        count = self.history_index.count(self.dir)
         self._rounds_fallback = (size, count)
         return count
 
@@ -467,7 +577,8 @@ class Controller:
             if unchanged and now == was:
                 return
             try:
-                shown = history(self.dir)
+                # Only pages listening to events need the history replayed; a plain request just syncs its state.
+                shown = history(self.dir) if self.listeners else None
                 if not now:
                     with self.agent._session_lock():
                         self.agent.sync()
@@ -477,9 +588,10 @@ class Controller:
             self.journal_size = size
             self.elsewhere = now
             self.fresh = self.fresh and not self.agent.items
-            asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
+            asks = [e for e in shown if e["type"] == "user" and not e.get("queued")] if shown is not None else []
             self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
-            self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
+            if shown is not None:
+                self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":

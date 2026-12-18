@@ -709,11 +709,15 @@ def test_recent_history_and_html_export_keep_the_right_images_after_rewind(proje
         ("replacement message", [images[3]], 1),
         ("kept follow-up", [images[4]], None),
     ]
-    status, page = project.request(route + "?history_turns=1")
-    assert status == 200 and page["older_history"]
+    controller.history_index.TURNS = 1
+    status, page = project.request(route + "?history=recent")
+    assert status == 200 and page["older"]
     assert page["history"] == full["history"][2:]
-    status, page = project.request(route + "?history_turns=2")
-    assert status == 200 and not page["older_history"] and page["history"] == full["history"]
+    assert page["previews"] == [{"text": "kept first message", "at": 1}]
+    status, older = project.request(route + "?history=recent&before=" + page["older"])
+    assert status == 200 and not older["older"] and older["history"] == full["history"][:2]
+    assert older["previews"] == []
+    assert project.request(route + "?history=recent&before=1:0")[0] == 409
 
     _, html = project.raw(route + "/export")
     assert re.findall(r'alt="([0-9]+\.png)"', html.decode("utf-8")) == [images[i] for i in (0, 3, 4)]

@@ -97,7 +97,7 @@ def test_subscription_replays_a_whole_turn_between_history_and_first_connection(
           const real = fetch;
           window.fetch = async (path, opts) => {
             const res = await real(path, opts);
-            if (path.includes("?history_turns=")) await new Promise(resolve => { window.release = resolve; });
+            if (path.includes("?history=recent")) await new Promise(resolve => { window.release = resolve; });
             return res;
           };
         })()""")
