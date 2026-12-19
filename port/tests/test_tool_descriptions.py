@@ -11,6 +11,7 @@ from fakes import FakeResponses, call, say
 from test_progress_updates import agent, fake
 from freehand import ui
 from freehand.control import doing
+from freehand.runtime import host
 from freehand.runtime.agent import tool_specs
 
 
@@ -31,7 +32,7 @@ def test_interactive_protocol_requires_description_and_returns_fresh_specs():
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_descriptions_survive_all_providers_and_progress_toggle_without_extra_requests(tmp_path, provider, enabled):
-    args = {"command": "printf actual-output", "description": "检查回归测试"}
+    args = {"command": "echo actual-output", "description": "检查回归测试"}
     script = {"openai-responses": [[call("bash", 1, **args)], [say("Done")]],
               "openai-chat": [{"tool_calls": [("bash", args)]}, {"content": "Done"}],
               "anthropic": [[tool_use("bash", 1, **args)], [text("Done")]]}[provider]
@@ -72,7 +73,8 @@ def test_headless_runs_omit_description_even_with_progress_updates(tmp_path, pro
             schema = tool.get("parameters", tool.get("input_schema"))
             assert set(schema["properties"]) == {"command", "timeout_s"}
             assert schema["required"] == ["command"]
-            assert "bash -lc" in tool["description"]
+            shell = f"Run a {host.shell_label()} command ({host.shell_invocation()})"
+            assert shell in tool["description"]
     finally:
         srv.close()
 

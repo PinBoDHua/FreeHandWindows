@@ -50,7 +50,7 @@ def prepare(data: bytes, limit: int) -> bytes:
 
     # Pillow 13 requires Python 3.11. Never use an older decoder left in a 3.10 environment.
     if sys.version_info < (3, 11):
-        raise ValueError("use a smaller image or Python 3.11+")
+        raise ValueError("too large · use the Web or desktop app, or Python 3.11+ to resize this image")
     from PIL import Image, ImageOps
 
     try:

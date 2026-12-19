@@ -17,8 +17,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   separate section. Searching leaves the draft untouched. **Customize shortcuts** opens the shortcut settings.
 - Attach up to eight PNG, JPEG, GIF or WebP images per message, up to 20 MB each. The browser, desktop and
   terminal keep images within the 4 MB sending budget byte-for-byte. Larger images are optimized locally without
-  changing the file on disk. Terminal resizing requires Python 3.11 or newer. On Python 3.10, use a smaller
-  image or attach it in the browser. Hover over the thumbnail to see the before and after sizes.
+  changing the file on disk. Terminal resizing requires Python 3.11 or newer. On Python 3.10, attach large images in
+  the browser or desktop app, or use Python 3.11+. Hover over the thumbnail to see the before and after sizes.
   Resizing accepts up to 40 megapixels, preserves aspect ratio and limits the longest edge to 4096 pixels.
   JPEG stays JPEG. Other resized images become PNG (only the first frame of an animation is sent).
   For a service with a smaller limit, set `image_max_bytes` in the connection configuration or in its
@@ -112,10 +112,11 @@ add model tools, change messages, or introduce automatic agent workflows.
 - While the model works, its Working line stays at the foot of the turn and what it says comes in above it, the
   words at an even pace; when the turn ends, that folds into the line, which heads the turn as Worked for…, and
   the answer glides into place under it.
-- When **Settings → General → Progress updates** is enabled, bash requires a brief description, shown as the
-  running status instead of Working and in Activity. It does not depend on reasoning summaries; the command and
-  output are still available by expanding the work. The latest description stays through subsequent model calls,
-  until another description or the turn ends; turns without descriptions keep the usual fallback.
+- In interactive sessions, bash requires a brief description, shown as the running status instead of Working and in
+  Activity whether or not **Settings → General → Progress updates** is enabled. It does not depend on reasoning
+  summaries; the command and output are still available by expanding the work. The latest description stays through
+  subsequent model calls, until another description or the turn ends; turns without descriptions keep the usual
+  fallback.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
   bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
   the terminal's `/thinking` setting remains independent.

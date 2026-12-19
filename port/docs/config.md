@@ -220,12 +220,14 @@ thresholds; at most three are sent until the next assistant update. Each user tu
 reasoning do not count as progress reports. Reminders do not start extra model calls, interrupt running tools or
 force the model to continue after a final reply. A long-running tool can delay the next opportunity to remind it.
 
-The bash tool's schema always has a required `description` string, whether or not progress updates are on: a
-brief, user-facing title in the person's language. The field asks for clear active voice, no repeated command text,
-flags or paths, brief descriptions for simple commands and enough context for pipes or unfamiliar options. Web and
-desktop show it during execution and in Activity. Older calls without a description still fall back to Working or the
-actual command. Inside expanded work, each step also uses the description as its title; opening that step
-reveals the full original command and output. Described steps start collapsed; failures still open automatically.
+In interactive sessions (terminal, browser and desktop), the bash tool's schema has a required `description` string,
+whether or not progress updates are on: a brief, user-facing title in the person's language. Headless runs
+(`freehand -p`), runs of the bare runtime and Harbor runs omit the `description` field from the schema, even when
+progress updates are configured. The field asks for clear active voice, no repeated command text, flags or paths,
+brief descriptions for simple commands and enough context for pipes or unfamiliar options. Web and desktop show it
+during execution and in Activity. Older calls without a description still fall back to Working or the actual
+command. Inside expanded work, each step also uses the description as its title; opening that step reveals the full
+original command and output. Described steps start collapsed; failures still open automatically.
 The description never participates in command execution. The latest description stays visible between commands
 and model calls until a new description replaces it or the turn ends, so fast commands do not make it flash back
 to Working.

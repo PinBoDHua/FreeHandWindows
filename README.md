@@ -5,7 +5,7 @@ Linux；本工作区中的版本让 CLI、交互式终端界面、Web 界面、A
 WSL2。
 
 源码位于 [`port/`](port/)，基于微软 FreeHand 的源码标签
-[`v0.1.5`](https://github.com/microsoft/FreeHand/tree/v0.1.5)（`50ffa88`），并保留 MIT 许可证。
+[`v0.1.6`](https://github.com/microsoft/FreeHand/tree/v0.1.6)（`e4bfb39`），并保留 MIT 许可证。
 Windows 安装包和便携版由本移植项目从该源码构建。
 
 [下载 Windows 预览版](https://github.com/PinBoDHua/FreeHandWindows/releases) ·
@@ -15,12 +15,13 @@ Windows 安装包和便携版由本移植项目从该源码构建。
 桌面版已内置 Python。单独运行源码时，Python 3.10 终端可以直接发送符合模型大小限制的图片，
 需要自动压缩大图时请使用 Python 3.11 以上版本、Web 界面或桌面版。
 
-截至 2026-12-16，官方 `main` 的 [`5f69ac9`](https://github.com/microsoft/FreeHand/commit/5f69ac9) 已同步。
-本移植同时包含官方仓库最新推送的修复提交：预算上限在历史花费未知时停止后续请求并支持缺少计数文件的会话恢复；
-API 密钥会去除首尾空白、拒绝无效字符且不回显；Copilot 会报告当前提示窗口和导入上下文大小；本地图片附件会
-冻结为会话快照并在提供方之间稳定重放；Web 界面的图片与文件附件会分组显示在消息气泡上方；新增 AI/ML API
-服务预设；MCP HTTP 服务器不再跟随重定向；折叠“会话”分组时仍显示运行中或已完成未查看的指示点。
-[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...5f69ac95d79d240df9461400c0311749f21e3982)
+截至 2026-12-19，官方 `main` 的 [`e4bfb39`](https://github.com/microsoft/FreeHand/commit/e4bfb39)（`v0.1.6`）已同步。
+本移植包含 0.1.6 的主要改动：模型与认证请求不再跟随 HTTP 重定向；Harbor 使用模型定价并在成本未知时留空，
+无头与 Harbor 运行不请求 bash `description`；会话计数文件缺失时恢复对话与命令输出；删除会话前检查占用并
+处理交互确认；预算上限在历史花费未知时停止后续请求；摘要被拒后恢复原对话并停止重复计费；本地图片快照与
+不完整图片重放更可靠；API 密钥会去除首尾空白、拒绝无效字符且不回显；Python 3.10 终端大图改为提示使用
+Web/桌面版或升级 Python 3.11+（Pillow 13）；并包含 Web 附件分组、AI/ML API 预设、折叠会话指示点等改进。
+[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...e4bfb390e25f8eba3b4c84c55d342aa4ec1b617c)
 
 ## Windows 本地更新 · 2026-12-15
 
@@ -168,7 +169,7 @@ npm install
 npm run dist -- --win --x64 --publish never
 ```
 
-默认输出目录为 `desktop/dist`，其中会生成 `Freehand-0.1.5-x64.exe` 和 `Freehand-0.1.5-x64-portable.exe`。
+默认输出目录为 `desktop/dist`，其中会生成 `Freehand-0.1.6-x64.exe` 和 `Freehand-0.1.6-x64-portable.exe`。
 
 ## 测试
 
@@ -218,9 +219,8 @@ port/                 Freehand 源码（Windows 移植）
 The first Windows preview is an **unsigned** community build. The desktop app includes Python. Terminal users on
 Python 3.10 can send images that fit the model limit. For automatic resizing, use Python 3.11+, the web UI or desktop.
 
-This workspace contains a native **Windows port of microsoft/FreeHand**, based on v0.1.5 and updated through upstream
-commit `5f69ac9`, including the official fix commits pushed on 2026-12-15. The CLI, TUI, web UI, ACP integration and
-desktop app run natively (no WSL required). The single
+This workspace contains a native **Windows port of microsoft/FreeHand**, based on upstream v0.1.6 (`e4bfb39`). The
+CLI, TUI, web UI, ACP integration and desktop app run natively (no WSL required). The single
 `bash` tool uses Git for Windows' POSIX bash (never WSL) and falls back to PowerShell when Git is absent. The port
 also adds `install.ps1`, Windows session locks,
 ConPTY web terminals with a line-mode fallback, winpty re-exec for Git Bash/mintty, CRLF/LF and path fixes, ACP stdio

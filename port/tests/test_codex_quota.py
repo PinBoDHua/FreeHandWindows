@@ -52,11 +52,15 @@ class Api:
                 raw = self.rfile.read(length) if length else b""
                 headers = {key.lower(): value for key, value in self.headers.items()}
                 api.seen.append((method, self.path, headers, raw))
-                status, payload = api.routes(method, self.path, headers, raw)
+                result = api.routes(method, self.path, headers, raw)
+                status, payload = result[:2]
+                extra_headers = result[2] if len(result) > 2 else {}
                 body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                for name, value in extra_headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -104,6 +108,30 @@ def test_own_codex_signin_reads_five_hour_and_weekly_windows(monkeypatch):
         assert headers["user-agent"].startswith("codex_cli_rs/")
     finally:
         api.close()
+
+
+def test_own_codex_signin_refuses_redirects_without_forwarding_tokens(monkeypatch):
+    target_seen = []
+    target = Api(lambda method, path, headers, raw: (
+        target_seen.append((method, path, headers.get("authorization"), headers.get("chatgpt-account-id"))) or
+        (200, wham_payload())))
+    redirect = Api(lambda method, path, headers, raw: (
+        302, b"", {"Location": target.base + "/backend-api/wham/usage"}))
+    try:
+        monkeypatch.setattr(codex, "WHAM_URL", redirect.base + "/backend-api/wham/usage")
+        auth.Store().set_codex_oauth({"auth_mode": "chatgpt", "tokens": {
+            "access_token": "redirect-access", "refresh_token": "redirect-refresh", "id_token": "",
+            "account_id": "acct-redirect"}})
+        found = limits.read("chatgpt", fresh=True)
+        assert found["state"] == "error" and "HTTP 302" in found["detail"]
+        assert target_seen == []
+        _, _, headers, _ = redirect.seen[0]
+        assert headers["authorization"] == "Bearer redirect-access"
+        assert headers["chatgpt-account-id"] == "acct-redirect"
+        assert "redirect-access" not in json.dumps(found)
+    finally:
+        redirect.close()
+        target.close()
 
 
 def test_codex_cli_auth_file_refreshes_and_writes_tokens_back(monkeypatch, tmp_path):

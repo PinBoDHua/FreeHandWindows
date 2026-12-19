@@ -53,7 +53,7 @@ def fake(provider, steps):
     script = []
     for i, update in enumerate(steps):
         final = i == len(steps) - 1
-        args = {"command": "printf tool-output"}
+        args = {"command": "echo tool-output"}
         if provider == providers.RESPONSES:
             script.append(([say(update)] if update else []) + ([] if final else [call("bash", i, **args)]))
         elif provider == providers.ANTHROPIC:

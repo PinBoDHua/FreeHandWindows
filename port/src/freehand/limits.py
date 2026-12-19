@@ -293,8 +293,9 @@ def _get_json(url: str, key: str, timeout: float = HTTP_TIMEOUT_S) -> dict[str, 
     request = urllib.request.Request(url, headers={
         "Authorization": f"Bearer {key}", "Accept": "application/json",
         "User-Agent": f"freehand/{__version__}"})
-    # Read the system proxy on every call: urllib's global opener caches it from the first request.
-    with urllib.request.build_opener().open(request, timeout=timeout) as response:
+    # A fresh opener reads the system proxy on every call (urllib's global opener caches it from the first request)
+    # and refuses redirects so the bearer key never reaches another origin.
+    with auth.api_opener().open(request, timeout=timeout) as response:
         raw = response.read(MAX_BALANCE_BYTES + 1)
     if len(raw) > MAX_BALANCE_BYTES:
         raise ValueError("the answer was too large")
@@ -318,10 +319,35 @@ def _amount(value: Any) -> str | None:
     return text if number.is_finite() else None
 
 
+def _deepseek_key_detail() -> str:
+    """Why the selected DeepSeek key failed validation, naming its source without echoing the value."""
+    env = os.environ.get("DEEPSEEK_API_KEY")
+    if env:
+        raw, from_env = env, True
+    else:
+        try:
+            raw = auth.Store().api_keys().get("DEEPSEEK_API_KEY") or ""
+        except Exception:  # noqa: BLE001  (a task container without a home directory has no saved keys)
+            raw = ""
+        from_env = False
+    blank = not raw.strip()
+    if from_env:
+        if blank:
+            return ("DEEPSEEK_API_KEY is blank. Set a valid DeepSeek API key or unset it to use the saved key "
+                    "in Settings → Models.")
+        return "DEEPSEEK_API_KEY contains invalid characters. Update or unset it in the environment."
+    if blank:
+        return "The saved DeepSeek API key is blank. Replace it in Settings → Models."
+    return "The saved DeepSeek API key contains invalid characters. Replace it in Settings → Models."
+
+
 def deepseek() -> dict[str, Any]:
     """The DeepSeek API account's balance for the saved key."""
     base = {"source": "DeepSeek API", "service": "DeepSeek API", "manage": DEEPSEEK_TOP_UP}
-    key = providers.api_key("DEEPSEEK_API_KEY")
+    try:
+        key = providers.request_key("DEEPSEEK_API_KEY")
+    except auth.NeedLogin:
+        return {**base, "state": "error", "detail": _deepseek_key_detail()}
     if not key:
         return {**base, "state": "error", "detail": "No DeepSeek API key is saved. Add one in Settings → Models."}
     try:
@@ -332,8 +358,8 @@ def deepseek() -> dict[str, Any]:
         reason = getattr(exc, "reason", exc)
         return {**base, "state": "error",
                 "detail": f"Could not reach DeepSeek to read the balance ({str(reason)[:120]})."}
-    except ValueError as exc:
-        return {**base, "state": "error", "detail": f"DeepSeek returned an unreadable balance ({exc})."[:200]}
+    except ValueError:
+        return {**base, "state": "error", "detail": "DeepSeek returned an unreadable balance."}
     balances = []
     infos = data.get("balance_infos")
     for info in infos[:8] if isinstance(infos, list) else []:

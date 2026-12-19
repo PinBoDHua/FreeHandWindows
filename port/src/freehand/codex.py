@@ -83,8 +83,9 @@ def _http_json(method: str, url: str, *, headers: dict[str, str] | None = None, 
                timeout: float = HTTP_TIMEOUT_S, limit: int = MAX_BYTES) -> dict[str, Any]:
     request = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     # A fresh opener reads the system proxy now: urllib's global opener caches proxies from its first request, so a
-    # service started before Clash/VPN was turned on would otherwise keep bypassing it until restarted.
-    with urllib.request.build_opener().open(request, timeout=timeout) as response:
+    # service started before Clash/VPN was turned on would otherwise keep bypassing it until restarted. Refusing
+    # redirects keeps OAuth tokens and account headers from traveling to another origin.
+    with auth.api_opener().open(request, timeout=timeout) as response:
         raw = response.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("the answer was too large")

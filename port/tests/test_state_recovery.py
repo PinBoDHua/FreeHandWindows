@@ -8,6 +8,10 @@ import pytest
 from fakes import FakeResponses, call, load_runtime, make_session, meta, say, transcript
 
 
+def output_body(path):
+    return path.read_bytes().split(b"\n", 1)[1].replace(b"\r\n", b"\n").strip()
+
+
 @pytest.mark.parametrize("counters", [None, {}, [], [1], {"turn": 2}])
 def test_recover_history_without_counters(tmp_path, counters):
     server = FakeResponses([[say("continued")]])
@@ -58,8 +62,8 @@ def test_last_good_copy_is_validated_when_counters_are_missing(tmp_path):
 
 @pytest.mark.parametrize("journal", [True, False])
 def test_recovery_keeps_previous_command_output(tmp_path, journal):
-    server = FakeResponses([[call("bash", 1, command="printf previous")], [say("first reply")],
-                            [call("bash", 2, command="printf next")], [say("second reply")]])
+    server = FakeResponses([[call("bash", 1, command="echo previous")], [say("first reply")],
+                            [call("bash", 2, command="echo next")], [say("second reply")]])
     try:
         h = make_session(tmp_path, server.url)
         runtime = load_runtime(h)
@@ -67,6 +71,7 @@ def test_recovery_keeps_previous_command_output(tmp_path, journal):
         outputs = h / "log" / "outputs"
         old = outputs / "t001_c1.txt"
         saved = old.read_bytes()
+        assert output_body(old) == b"previous"
         original = transcript(h)
         (h / ".state" / "meta.json").unlink()
         if journal:
@@ -78,7 +83,7 @@ def test_recovery_keeps_previous_command_output(tmp_path, journal):
         assert transcript(h)[:len(original)] == original
         assert old.read_bytes() == saved
         new = outputs / ("t003_c1.txt" if journal else "t002_c1.txt")
-        assert b"next" in new.read_bytes()
+        assert output_body(new) == b"next"
         assert meta(h)["cost_known"] is False
     finally:
         server.close()

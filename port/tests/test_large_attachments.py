@@ -70,7 +70,7 @@ def test_terminal_large_image(tmp_path, screenshot, monkeypatch, kind):
                 else:
                     assert driver.app.on_paste(str(screenshot)) == str(screenshot)
                 assert not driver.app.images and not model.requests
-                assert 'smaller image' in problems[0] and 'Python 3.11' in problems[0]
+                assert 'Web or desktop app' in problems[0] and 'Python 3.11' in problems[0]
                 assert screenshot.read_bytes() == original
                 return
             if kind == 'clipboard':
@@ -133,14 +133,14 @@ def test_browser_large_image(tmp_path, isolated_home, page, screenshot, switch):
 def test_older_terminal_keeps_fitting_images_and_reports_how_to_resize(monkeypatch):
     monkeypatch.setattr(attachments, "sys", SimpleNamespace(version_info=(3, 10)))
     assert attachments.prepare(web.PNG, len(web.PNG)) is web.PNG
-    with pytest.raises(ValueError, match="smaller image"):
+    with pytest.raises(ValueError, match="Web or desktop app"):
         attachments.prepare(web.PNG + bytes(2048), 1024)
 
 
 def test_fitting_bytes_are_untouched_and_smaller_gateway_budgets_keep_jpeg():
     assert attachments.prepare(web.PNG, len(web.PNG)) is web.PNG
     if sys.version_info < (3, 11):
-        with pytest.raises(ValueError, match='smaller image'):
+        with pytest.raises(ValueError, match='Web or desktop app'):
             attachments.prepare(web.PNG + bytes(2048), 1024)
         return
     from PIL import Image
@@ -165,7 +165,7 @@ def test_large_corrupt_and_oversize_terminal_images_are_not_attached(tmp_path):
     with path.open('r+b') as stream:
         stream.truncate(20_000_000)
     found, notes = inputs.find_images(path.name, tmp_path)
-    expected = 'could not read' if sys.version_info >= (3, 11) else 'smaller image'
+    expected = 'could not read' if sys.version_info >= (3, 11) else 'Web or desktop app'
     assert not found and expected in notes[0]
 
 

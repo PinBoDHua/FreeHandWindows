@@ -9,7 +9,7 @@ import pytest
 
 import test_workbench
 from freehand import limits
-from freehand.runtime import host
+from freehand.runtime import auth, host
 
 client = test_workbench.client          # the fixture, under its own name here
 get = test_workbench.get
@@ -255,10 +255,51 @@ def test_deepseek_balance_explains_auth_network_and_shape_failures(deepseek_ok, 
         "DeepSeek could not report the balance (HTTP 503: maintenance).")
     fail(urllib.error.URLError("offline"))
     assert "Could not reach DeepSeek" in limits.read("deepseek", fresh=True)["detail"]
-    fail(ValueError("not JSON"))
-    assert "unreadable balance" in limits.read("deepseek", fresh=True)["detail"]
+    fail(ValueError("not JSON; Authorization: Bearer test-deepseek-key"))
+    found = limits.read("deepseek", fresh=True)
+    assert found["detail"] == "DeepSeek returned an unreadable balance."
+    assert "test-deepseek-key" not in found["detail"]
     monkeypatch.setattr(limits.providers, "api_key", lambda name: None)
     assert "No DeepSeek API key is saved" in limits.read("deepseek", fresh=True)["detail"]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("bad\nkey", "DEEPSEEK_API_KEY contains invalid characters. Update or unset it in the environment."),
+    ("   \t ", "DEEPSEEK_API_KEY is blank. Set a valid DeepSeek API key or unset it to use the saved key "
+               "in Settings → Models."),
+])
+def test_deepseek_balance_rejects_a_malformed_environment_key_without_echoing_it(monkeypatch, raw, expected):
+    calls = []
+    monkeypatch.setenv("DEEPSEEK_API_KEY", raw)
+    auth.Store().set_api_key("DEEPSEEK_API_KEY", "test-saved-key")      # the environment takes precedence
+    monkeypatch.setattr(limits, "_get_json", lambda *a, **k: calls.append(a))
+    limits._cache.clear()
+    try:
+        found = limits.read("deepseek", fresh=True)
+    finally:
+        limits._cache.clear()
+    assert found["state"] == "error" and found["detail"] == expected
+    assert "test-saved-key" not in json.dumps(found) and "bad" not in found["detail"].lower()
+    assert not calls
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("bad\nkey", "The saved DeepSeek API key contains invalid characters. Replace it in Settings → Models."),
+    ("   \t ", "The saved DeepSeek API key is blank. Replace it in Settings → Models."),
+])
+def test_deepseek_balance_rejects_a_malformed_saved_key_without_echoing_it(monkeypatch, raw, expected):
+    calls = []
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    auth.Store().set_api_key("DEEPSEEK_API_KEY", raw)
+    monkeypatch.setattr(limits, "_get_json", lambda *a, **k: calls.append(a))
+    limits._cache.clear()
+    try:
+        found = limits.read("deepseek", fresh=True)
+    finally:
+        limits._cache.clear()
+    assert found["state"] == "error" and found["detail"] == expected
+    assert "bad" not in found["detail"].lower()
+    assert not calls
 
 
 def test_deepseek_http_request_sends_the_bearer_key_and_stays_bounded(deepseek_ok, monkeypatch):
@@ -297,3 +338,49 @@ def test_deepseek_http_request_sends_the_bearer_key_and_stays_bounded(deepseek_o
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_deepseek_http_refuses_redirects_without_forwarding_the_bearer_key(deepseek_ok, monkeypatch):
+    delivered = []
+
+    class Target(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            delivered.append((self.path, self.headers.get("Authorization")))
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), Target)
+    threading.Thread(target=target.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_address[1]}/balance")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    redirect = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=redirect.serve_forever, kwargs={"poll_interval": .01}, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{redirect.server_address[1]}"
+        monkeypatch.setattr(limits, "_get_json", _REAL_GET_JSON)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            limits._get_json(base + "/user/balance", "test-deepseek-key")
+        assert caught.value.code == 302 and delivered == []
+        monkeypatch.setattr(limits, "DEEPSEEK_BALANCE_URL", base + "/user/balance")
+        found = limits.deepseek()
+        assert found["state"] == "error" and "HTTP 302" in found["detail"]
+        assert "test-deepseek-key" not in json.dumps(found) and delivered == []
+    finally:
+        for httpd in (redirect, target):
+            httpd.shutdown()
+            httpd.server_close()
