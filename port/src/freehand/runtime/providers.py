@@ -330,6 +330,9 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
     return data
 
 
+_REDIRECT_ERROR = "The API returned a redirect. Configure the final API address instead."
+
+
 class HTTPStatusError(Exception):
     """An API answered with an error status. call_model turns it into a ModelError and decides on retries."""
 
@@ -834,7 +837,7 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), _auth.SameOriginRedirectHandler())
+    return _auth.api_opener(_HTTPHandler(), _HTTPSHandler())
 
 
 class _TrackedNetStream:
@@ -948,9 +951,10 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     return json.loads(resp.read().decode("utf-8"))
                 finally:
                     agent._resp = None
-    except _auth.RedirectBlocked as exc:
-        raise HTTPStatusError(exc.code, str(exc.reason)) from None
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            exc.close()
+            raise HTTPStatusError(exc.code, _REDIRECT_ERROR) from None
         with exc:
             raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
 
@@ -1497,22 +1501,16 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     (https://aiplatform.googleapis.com/v1/projects/<project>/locations/<location>); the SDK's Vertex client puts
     the model in the path and the API version in the body."""
     import anthropic
+    kwargs: dict[str, Any] = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout}
     vertex = VERTEX.fullmatch(base_url) if google else None
     if google and not vertex:
         raise ValueError(f"{base_url} is not a Vertex AI address like "
                          "https://aiplatform.googleapis.com/v1/projects/<project>/locations/global")
-
-    def check_origin(request: Any) -> None:
-        # The SDK runs this hook for each redirect, before sending that request's headers or body.
-        if not _auth.same_http_origin(base_url, str(request.url)):
-            error = _auth.RedirectBlocked(base_url)
-            raise anthropic.APIConnectionError(request=request, message=str(error.reason)) from error
-
-    client_options: dict[str, Any] = {"event_hooks": {"request": [check_origin]}}
+    # The SDK normally follows redirects. Match the endpoint policy of the standard-library transport.
+    mounts = {}
     if urllib.parse.urlsplit(base_url).hostname in ("127.0.0.1", "localhost", "::1"):
-        client_options["mounts"] = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
-    kwargs = {"base_url": base_url, "max_retries": max_retries, "timeout": timeout,
-              "http_client": anthropic.DefaultHttpxClient(**client_options)}
+        mounts = {"all://127.0.0.1": None, "all://localhost": None, "all://[::1]": None}
+    kwargs["http_client"] = anthropic.DefaultHttpxClient(follow_redirects=False, mounts=mounts)
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
@@ -1851,6 +1849,8 @@ class Anthropic:
                     else:
                         stream_cm.__exit__(None, None, None)
         except anthropic.APIStatusError as exc:
+            if 300 <= exc.status_code < 400:
+                raise HTTPStatusError(exc.status_code, _REDIRECT_ERROR) from None
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
             raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
         except anthropic.APITimeoutError:
@@ -1858,8 +1858,6 @@ class Anthropic:
             raise TimeoutError("the Anthropic API timed out") from None
         except anthropic.APIConnectionError as exc:
             agent._check_cancel()
-            if isinstance(exc.__cause__, _auth.RedirectBlocked):
-                raise HTTPStatusError(exc.__cause__.code, str(exc.__cause__.reason)) from None
             cause = f" ({exc.__cause__})" if exc.__cause__ else ""     # "Connection refused" is said only there
             raise ConnectionError(f"Anthropic API connection failed: {exc}{cause}") from None
         except Exception:

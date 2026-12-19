@@ -32,7 +32,7 @@ dependencies = [
     "rich>=13.7",
     "anthropic>=1.13,<2",
     # Pillow 13 requires 3.11. Older interpreters can still send images that fit the model budget.
-    "pillow>=13; python_version >= '3.11'",
+    "pillow>=13.0.0; python_version >= '3.11'",
 ]
 
 [project.urls]

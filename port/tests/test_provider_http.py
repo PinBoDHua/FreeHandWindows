@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -202,18 +203,25 @@ def test_reasoning_check_sends_the_user_agent(tmp_path):
     assert agents == [f"freehand/{__version__}"] * 2
 
 
-def test_authenticated_model_discovery_follows_a_same_origin_redirect(gateway):
+def test_authenticated_model_discovery_does_not_follow_redirects(gateway):
     url, seen = gateway
-    assert auth.get_json(f"{url}/same-origin", "fixture") == {"data": [{"id": "m1"}]}
-    assert [path for _, path, _ in seen] == ["/same-origin", "/v1/models"]
+    with pytest.raises(urllib.error.HTTPError) as error:
+        auth.get_json(f"{url}/same-origin", "fixture")
+    assert error.value.code == 302
+    error.value.close()
+    assert [path for _, path, _ in seen] == ["/same-origin"]
 
 
 def test_authenticated_discovery_and_oauth_keep_requests_on_the_configured_origin(gateway):
     url, seen = gateway
-    with pytest.raises(auth.RedirectBlocked, match="Use its final address"):
+    with pytest.raises(urllib.error.HTTPError) as error:
         auth.get_json(f"{url}/other-origin", "fixture")
-    with pytest.raises(auth.RedirectBlocked, match="Use its final address"):
+    assert error.value.code == 302
+    error.value.close()
+    with pytest.raises(urllib.error.HTTPError) as error:
         auth.post_form(f"{url}/other-origin", {"grant_type": "test"})
+    assert error.value.code == 302
+    error.value.close()
     assert [(method, path) for method, path, _ in seen] == [("GET", "/other-origin"), ("POST", "/other-origin")]
 
 
@@ -232,7 +240,7 @@ def test_model_requests_require_the_final_api_origin(tmp_path, monkeypatch, name
     finally:
         srv.close()
     assert len(srv.requests) == 1
-    assert "Use its final address" in meta(directory)["finish_summary"]
+    assert "final API address" in meta(directory)["finish_summary"]
 
 
 @pytest.mark.parametrize("provider", ["openai-responses", "openai-chat"])

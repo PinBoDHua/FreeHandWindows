@@ -48,9 +48,9 @@ def prepare(data: bytes, limit: int) -> bytes:
     if limit < OUTPUT_MIN:
         raise ValueError("too large")
 
-    # Only the terminal needs a decoder, and only for an oversized paste or file.
+    # Pillow 13 requires Python 3.11. Never use an older decoder left in a 3.10 environment.
     if sys.version_info < (3, 11):
-        raise ValueError("too large · use the Web or desktop app, or Python 3.11+ to resize this image")
+        raise ValueError("use a smaller image or Python 3.11+")
     from PIL import Image, ImageOps
 
     try:

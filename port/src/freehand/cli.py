@@ -68,7 +68,7 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
         req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
                                               "User-Agent": runtime.Agent.user_agent})
-        with auth.open_same_origin(req, timeout=300) as resp:
+        with auth.api_opener().open(req, timeout=300) as resp:
             return runtime.read_stream(resp)
 
     def user(text: str) -> dict[str, Any]:
@@ -749,9 +749,14 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             else:
                 print(text)
             return 0
-        if not args.yes and input(
-                f"Delete session {d.name} ({session.info(d).get('title') or 'untitled'})? [y/N] ").lower() != "y":
-            return 1
+        if not args.yes:
+            title = session.info(d).get("title") or "untitled"
+            try:
+                if input(f"Delete session {d.name} ({title})? [y/N] ").lower() != "y":
+                    return 1
+            except EOFError:
+                print("No answer; nothing was deleted (use -y).", file=sys.stderr)
+                return 1
         try:
             session.trash(d, permanent=True)
         except (RuntimeError, OSError) as exc:

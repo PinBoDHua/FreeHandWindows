@@ -55,7 +55,11 @@ def test_discovery_authorization_stays_with_its_target(monkeypatch, tmp_path, se
         requests.append((request.full_url, source.get(header, "unexpected")))
         return io.BytesIO(b'{"models": []}')
 
-    monkeypatch.setattr(auth, "open_same_origin", capture)
+    class _Opener:
+        def open(self, request, **kwargs):
+            return capture(request, **kwargs)
+
+    monkeypatch.setattr(auth, "api_opener", lambda *handlers: _Opener())
     monkeypatch.setattr(urllib.request, "urlopen", capture)
     session.write_settings(settings)
     cfg = session.new_config(tmp_path, interactive=True)

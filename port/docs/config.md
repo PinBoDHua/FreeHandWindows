@@ -29,7 +29,7 @@ replaced by defaults and never written over.
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
 | `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
-| `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
+| `api_base` | a URL | the provider's own | final API URL (no redirects); OpenAI URLs include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
@@ -282,7 +282,7 @@ object to `~/.freehand/config.json` for new sessions:
 | `enabled` | `false` | opt into automatic summaries; `false` preserves model-managed context |
 | `threshold_tokens` | `null` | fixed absolute token threshold; `null` uses the model window minus reserve |
 | `reserve_tokens` | `16384` | headroom below the model's context window, not the summary's output length |
-| `keep_recent_tokens` | `20000` | recent tokens kept verbatim, rounded to safe message boundaries |
+| `keep_recent_tokens` | `20000` | recent tokens retained, rounded to safe message boundaries |
 | `model_overrides` | `{}` | token-budget overrides keyed by exact `provider/model` |
 
 When a context window is known, the effective threshold is the smaller of `threshold_tokens` and
@@ -293,8 +293,9 @@ switch, Freehand falls back to approximate character-based counting. This is not
 hard upper bound, especially for images and non-English text. Use enough headroom for your workload.
 
 The current model and provider generate a structured summary of older messages, updating any previous summary.
-Recent messages retain their native API representation, including reasoning signatures. Tool calls stay with
-their results. If a long task must be split, its early messages get a separate summary. The summarizer has no
+Recent messages keep their native API format and tool calls stay with their results. For Anthropic Messages,
+Freehand omits thinking and redacted thinking blocks tied to the replaced history from the active conversation.
+If a long task must be split, its early messages get a separate summary. The summarizer has no
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
 Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
 native compact endpoint or automatically select a different model.
@@ -310,7 +311,9 @@ in the model-call journal. Thinking blocks are excluded from summary input; each
 to its first 2,000 characters. File paths and operations are retained through the summary, not inferred from
 arbitrary shell commands. Unsuccessful, refused, incomplete, non-shrinking or cancelled summaries do not replace
 the original context. With compaction enabled, a context-overflow error can trigger one compaction and retry;
-a sole oversized message or history with no safe removable prefix can still overflow.
+a sole oversized message or history with no safe removable prefix can still overflow. If the service rejects the
+compacted history as invalid, Freehand restores the pre-compaction conversation and stops the turn rather than
+paying to summarize it again.
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
@@ -351,8 +354,8 @@ provider's default address. For a gateway, proxy, local server or any `openai-ch
 in `api_key_env` if the service needs one. For example, use `"api_key_env": "OPENAI_API_KEY"` to send the
 OpenAI key through your own proxy.
 
-Model requests, authenticated model discovery and OAuth form submissions follow redirects within the same HTTP
-origin. Configure the final address if your service redirects to another scheme, host or port.
+Model and authentication requests use the configured address directly and do not follow HTTP redirects.
+Configure the final URL for a custom gateway or proxy.
 
 ### Commands, trust and hooks
 

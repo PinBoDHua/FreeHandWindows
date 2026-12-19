@@ -274,9 +274,10 @@ def test_image_validation_in_a_successful_stream_is_not_blindly_retried(runner, 
     assert not [data for kind, data in events if kind == "retry"]
 
 
-def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(runner):
+@pytest.mark.parametrize("message", ["image service temporarily unavailable", "Could not process image"])
+def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(runner, message):
     mod, agent, waits, events, sends, script = runner
-    script([mod.StreamFailure("unknown_error", '{"error":{"message":"image service temporarily unavailable"}}'),
+    script([mod.StreamFailure("unknown_error", json.dumps({"error": {"message": message}})),
             {"output": []}])
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and waits == [.2]
