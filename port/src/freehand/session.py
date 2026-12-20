@@ -761,14 +761,30 @@ def _file_version(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+@lru_cache(maxsize=256)
+def _messages_version(path: Path, stat: tuple[int, ...]) -> bytes:
+    # A reply's checkpoint commit is filled in after its turn goes idle; what the person sees did not change.
+    try:
+        records = json.loads(host.read_text_retry(path))
+    except (OSError, ValueError):
+        return str(stat).encode()
+    if isinstance(records, list):
+        records = [({k: v for k, v in record.items() if k != "commit"} if isinstance(record, dict) else record)
+                   for record in records]
+    return json.dumps(records, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def conversation_version(d: Path) -> str:
     """Bind a choice by message number to the transcript and message index shown to the person."""
     version = hashlib.sha256(os.fsencode(d))
     for name in ("transcript.json", "messages.json", "log/journal.jsonl"):
+        path = d / name
         try:
-            version.update(str(_file_version(d / name)).encode())
+            stat = _file_version(path)
         except FileNotFoundError:
             version.update(b"-")
+            continue
+        version.update(_messages_version(path, stat) if name == "messages.json" else str(stat).encode())
     return version.hexdigest()
 
 

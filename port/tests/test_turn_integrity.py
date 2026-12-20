@@ -142,6 +142,7 @@ def test_stop_before_tools_leaves_no_open_checkpoint(tmp_path, replies, monkeypa
     assert not c.snaps.entries()
     other = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
     other.work("next", [])
+    other._wait_snapshot()
     assert other.snaps.preview_restore_to(other.messages()[0]["commit"]) == []
 
 

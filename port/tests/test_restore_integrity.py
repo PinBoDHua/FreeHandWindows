@@ -112,6 +112,16 @@ def test_conversation_rewind_requires_the_session_lock_and_current_message_versi
     assert contents(c.dir) == before
 
 
+def test_conversation_version_survives_a_checkpoint_commit_being_recorded(project):
+    c = conversation(project)
+    c.save_messages([{"items": 0, "commit": None, "text": "hello", "time": 1.0}])
+    before = session.conversation_version(c.dir)
+    c.save_messages([{"items": 0, "commit": "abc1234", "text": "hello", "time": 1.0}])
+    assert session.conversation_version(c.dir) == before
+    c.save_messages([{"items": 0, "commit": "abc1234", "text": "changed", "time": 1.0}])
+    assert session.conversation_version(c.dir) != before
+
+
 def test_same_workspace_blocks_selective_restore_and_new_turns_during_restore(project, monkeypatch):
     c, other = conversation(project), conversation(project)
     change(c, "one")
@@ -260,6 +270,7 @@ def test_report_failure_does_not_lose_the_end_or_message_checkpoint(project, mon
     monkeypatch.setattr(c, "report_changes", broken)
     with Turn(c, "edit")(0, {"message_id": "one"}):
         c.agent.tools_gate.wait()
+        c.agent.meta["tool_calls"] += 1
         (c.cwd / "edit.txt").write_text("edit")
     entry, = c.snaps.entries()
     assert entry["end"] and entry["commit"] == c.messages()[0]["commit"]

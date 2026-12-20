@@ -352,7 +352,11 @@ const cases = {
   async stale_events() {
     const b = browser();
     const old = await b.open("A", true);
+    let refreshed = false;
+    b.context.view.changedTimer = setTimeout(() => { refreshed = true; }, 0);
     const pending = b.context.openSession("B");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(refreshed, false, "switching must cancel A's pending changes refresh before B loads");
     old.emit({ type: "tool_start", args: { command: "from A while B loads" } });
     assert.equal(b.shown.length, 1, "old events must be ignored as soon as switching starts");
     await b.answer("B");

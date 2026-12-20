@@ -892,6 +892,15 @@ class Hub:
             raise ApiError(409, "Close this conversation's integrated terminals before deleting it.")
         with c.lock:
             c.idle()
+            if c.shell_proc is not None:
+                raise ApiError(409, "Wait for the session's commands and snapshots to finish.")
+            snap = c._last_snap
+        if snap is not None:
+            # A completed text reply can still be writing its checkpoint to the directory about to move; the
+            # snapshot callback takes c.lock to record the reply, so wait without holding it.
+            snap.wait()
+        with c.lock:
+            c.idle()
             if c.shell_proc is not None or (c._last_snap is not None and not c._last_snap.is_set()):
                 raise ApiError(409, "Wait for the session's commands and snapshots to finish.")
             try:

@@ -1349,6 +1349,7 @@ class Interactive:
         self.held: list[tuple[str, dict[str, Any]]] | None = None   # events printed after the stage's line
         self.stage_closed = threading.Event()
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
+        self.lock = threading.RLock()                     # message records and turn state
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
         self.open(session_dir)
@@ -1381,6 +1382,7 @@ class Interactive:
         self.renderer.workdir = cwd
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, cwd)
+        self._last_snap = None                           # a previous session's checkpoint is not this one's
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
