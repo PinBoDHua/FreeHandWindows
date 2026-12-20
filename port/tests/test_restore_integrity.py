@@ -122,6 +122,34 @@ def test_conversation_version_survives_a_checkpoint_commit_being_recorded(projec
     assert session.conversation_version(c.dir) != before
 
 
+def test_edit_waits_for_a_checkpoint_that_starts_while_it_waits(project, monkeypatch):
+    c = conversation(project)
+    first, second = threading.Event(), threading.Event()
+    first.set()
+    c._last_snap = first
+    original = c._wait_snapshot
+
+    def starts_new_checkpoint() -> None:
+        original()
+        c._last_snap = second
+
+    monkeypatch.setattr(c, "_wait_snapshot", starts_new_checkpoint)
+    entered = threading.Event()
+
+    def edit() -> None:
+        with c._edit():
+            entered.set()
+
+    worker = threading.Thread(target=edit, daemon=True)
+    worker.start()
+    try:
+        assert not entered.wait(0.2)
+    finally:
+        second.set()
+        worker.join(5)
+    assert entered.is_set()
+
+
 def test_same_workspace_blocks_selective_restore_and_new_turns_during_restore(project, monkeypatch):
     c, other = conversation(project), conversation(project)
     change(c, "one")

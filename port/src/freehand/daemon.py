@@ -261,6 +261,7 @@ def _serve_locked(cwd: Path) -> int:
         for c in hub.loaded_controllers():
             if c.worker:
                 c.worker.join(15)
+        hub.wait_snapshots(15)                     # a finished text reply may still be writing its checkpoint
         httpd.server_close()
         current = read_state()
         if current and current.get("pid") == os.getpid():

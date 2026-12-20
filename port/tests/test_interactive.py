@@ -429,6 +429,38 @@ def test_replies_render_as_markdown_blocks():
     assert out.index("x = 1") < out.index("y = 2") < out.index("after")
 
 
+def test_a_text_only_turn_in_the_terminal_waits_for_its_file_checkpoint(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("Hello from the model.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        started, release = threading.Event(), threading.Event()
+        checkpoint = drv.app.snaps.checkpoint
+
+        def slow(label):
+            started.set()
+            assert release.wait(5)
+            return checkpoint(label)
+
+        monkeypatch.setattr(drv.app.snaps, "checkpoint", slow)
+        try:
+            drv.send("hello\r")
+            assert started.wait(5)
+            time.sleep(0.2)
+            assert drv.app.busy and drv.app.worker is not None and drv.app.worker.is_alive()
+        finally:
+            release.set()
+            drv.wait_idle()
+            drv.quit()
+    finally:
+        srv.close()
+    record, = drv.app.messages()
+    entry, = drv.app.snaps.entries()
+    assert record["commit"] == entry["commit"]
+    assert entry["end"] == drv.app.snaps.diff(entry["commit"], max_chars=0)["to"]
+
+
 def test_esc_esc_rewinds_the_conversation_and_the_files_to_before_a_message(tmp_path):
     """Esc Esc on an empty input lists your messages; going back before one restores the
     files and the conversation from it on, and puts the message back in the input."""

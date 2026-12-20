@@ -401,7 +401,22 @@ class Hub:
             return any(c.busy for c in self.controllers.values())
 
     def has_active_work(self) -> bool:
-        return self.busy() or self.workbench.terminals_running()
+        return (self.busy() or self.snapshots_running()
+                or self.workbench.terminals_running())
+
+    def snapshots_running(self) -> bool:
+        return any(c._last_snap is not None and not c._last_snap.is_set()
+                   for c in self.loaded_controllers())
+
+    def wait_snapshots(self, timeout: float | None = None) -> None:
+        """Wait for text replies whose checkpoints are still finishing, e.g. before the server process ends."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for c in self.loaded_controllers():
+            snap = c._last_snap
+            if snap is None:
+                continue
+            wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+            snap.wait(wait)
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""

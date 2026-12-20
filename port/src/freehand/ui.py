@@ -1351,6 +1351,7 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self.lock = threading.RLock()                     # message records and turn state
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
+        self._last_checkpoint: threading.Event | None = None    # raw checkpoint event, used to order checkpoints
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
@@ -1383,6 +1384,7 @@ class Interactive:
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, cwd)
         self._last_snap = None                           # a previous session's checkpoint is not this one's
+        self._last_checkpoint = None
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
 
@@ -1526,9 +1528,13 @@ class Interactive:
             self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
-        snap = self._last_snap
-        if snap is not None:
+        while True:
+            snap = self._last_snap
+            if snap is None:
+                return
             snap.wait()
+            if snap is self._last_snap:
+                return
 
     def add_image(self, data: bytes, label: str) -> str:
         try:
@@ -2043,7 +2049,8 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
-        turn = turns.Turn(self, text)
+        # Upstream only shortened the browser's text-only turns; the terminal still finishes its checkpoint first.
+        turn = turns.Turn(self, text, wait_text=True)
         parts = [p for _, data in images or [] if (p := image_part(data))]
 
         def prepare() -> str:

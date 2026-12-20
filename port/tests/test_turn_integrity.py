@@ -146,6 +146,31 @@ def test_stop_before_tools_leaves_no_open_checkpoint(tmp_path, replies, monkeypa
     assert other.snaps.preview_restore_to(other.messages()[0]["commit"]) == []
 
 
+def test_a_finished_text_reply_records_its_checkpoint_under_the_session_lock(tmp_path, replies, monkeypatch):
+    c = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    started, release = threading.Event(), threading.Event()
+    checkpoint = c.snaps.checkpoint
+
+    def slow(label):
+        started.set()
+        assert release.wait(5)
+        return checkpoint(label)
+
+    monkeypatch.setattr(c.snaps, "checkpoint", slow)
+    c.send("First question")
+    assert started.wait(5)
+    c.worker.join(5)
+    assert not c.busy and not c._last_snap.is_set()
+    other = Agent(c.dir)
+    with other._session_lock():
+        release.set()
+        assert not c._last_snap.wait(0.3)
+        assert c.messages()[0]["commit"] is None
+    assert c._last_snap.wait(5)
+    entry, = c.snaps.entries()
+    assert c.messages()[0]["commit"] == entry["commit"] and entry["end"] == entry["commit"]
+
+
 def test_reopening_during_an_unconfirmed_edit_keeps_the_task_and_delivered_steering(tmp_path, replies, monkeypatch):
     d = session.create(tmp_path, interactive=True)
     old = Agent(d)

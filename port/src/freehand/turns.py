@@ -14,8 +14,9 @@ from freehand.snapshots import SnapshotError
 
 
 class Turn:
-    def __init__(self, owner: Any, text: str, accepted: Callable[[dict[str, Any]], None] | None = None):
-        self.owner, self.text, self.accepted = owner, text, accepted
+    def __init__(self, owner: Any, text: str, accepted: Callable[[dict[str, Any]], None] | None = None, *,
+                 wait_text: bool = False):
+        self.owner, self.text, self.accepted, self.wait_text = owner, text, accepted, wait_text
         self.started = False
 
     @contextmanager
@@ -60,29 +61,50 @@ class Turn:
                 snaps.disabled = f"Could not save the end of the turn: {exc}"
 
         def record_done(commit: str | None) -> None:
-            finish = None
+            # Writes wait for the session lock: a fast text reply can finish its checkpoint after submit returns.
             with lock:
                 state["commit"] = commit
-                if commit and state.get("finished_text"):
-                    save_commit(commit)
-                    finish = commit
-            if finish:
-                finish_end(finish)
 
-        def finish_text() -> None:
-            # No command ran, so later edits are never this turn's: its checkpoint ends at its own tree.
+        def settle_after(previous_settled: threading.Event | None, settled: threading.Event) -> None:
+            if previous_settled is None or previous_settled.is_set():
+                settled.set()
+                return
+
+            def wait_previous() -> None:
+                previous_settled.wait()
+                settled.set()
+
+            threading.Thread(target=wait_previous, name="freehand-settle-snapshot", daemon=True).start()
+
+        def finish_text_commit() -> None:
             with lock:
-                state["finished_text"] = True
                 commit = state.get("commit")
                 if commit:
                     save_commit(commit)
             if commit:
                 finish_end(commit)
 
+        def finalize_text(ready: threading.Event, previous_settled: threading.Event | None,
+                          settled: threading.Event) -> None:
+            try:
+                ready.wait()
+                if previous_settled is not None:
+                    previous_settled.wait()
+                if directory.is_dir():
+                    with host.FileLock(host.session_lock_path(directory)):
+                        if directory.is_dir():
+                            finish_text_commit()
+            except (OSError, SnapshotError) as exc:
+                snaps.disabled = f"Could not save the end of the turn: {exc}"
+            finally:
+                settled.set()
+
         # Consecutive replies may finish before their checkpoints. Keep checkpoints in order without delaying
         # the next model call; commands still wait for their own checkpoint.
-        previous = owner._last_snap
+        previous = getattr(owner, "_last_checkpoint", None)
+        previous_settled = getattr(owner, "_last_snap", None)
         ready = snaps.checkpoint_async(label, record_done, lock=getattr(owner, "snap_lock", None), after=previous)
+        owner._last_checkpoint = ready
         owner._last_snap = agent.tools_gate = ready
         tools = agent.meta["tool_calls"]
         skipped = False
@@ -99,7 +121,9 @@ class Turn:
         finally:
             agent.tools_gate = None
             if skipped:
-                done = owner._last_snap = threading.Event()
+                done = threading.Event()
+                settled = threading.Event()
+                owner._last_checkpoint, owner._last_snap = done, settled
 
                 def discard() -> None:
                     try:
@@ -111,12 +135,13 @@ class Turn:
                         snaps.disabled = f"Could not discard the interrupted checkpoint: {exc}"
                     finally:
                         done.set()
+                        settle_after(previous_settled, settled)
 
                 if ready.is_set():
                     discard()
                 else:
                     threading.Thread(target=discard, name="freehand-discard-snapshot", daemon=True).start()
-            elif not completed or agent.meta["tool_calls"] > tools:
+            elif not completed or self.wait_text or agent.meta["tool_calls"] > tools:
                 ready.wait()
                 with lock:
                     commit = state.get("commit")
@@ -134,5 +159,25 @@ class Turn:
                             report(commit, end)
                         except (OSError, SnapshotError):
                             pass  # A missing journal summary must not invalidate a completed turn.
+                settled = threading.Event()
+                owner._last_snap = settled
+                settle_after(previous_settled, settled)
             else:
-                finish_text()
+                # No command ran, so later edits are never this turn's: its checkpoint ends at its own tree.
+                settled = threading.Event()
+                with lock:
+                    commit = state.get("commit")
+                    if commit:
+                        save_commit(commit)
+                    deferred = commit is None and not ready.is_set()
+                    owner._last_snap = settled
+                if deferred:
+                    # A background checkpoint finishes its metadata under the session lock, before undo/rewind,
+                    # another process, or a deletion can see it as done.
+                    threading.Thread(target=finalize_text, args=(ready, previous_settled, settled),
+                                     name="freehand-finish-snapshot", daemon=True).start()
+                else:
+                    ready.wait()
+                    if commit:
+                        finish_end(commit)
+                    settle_after(previous_settled, settled)

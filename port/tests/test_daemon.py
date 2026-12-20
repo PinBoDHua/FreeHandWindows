@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from freehand import daemon
+from freehand import daemon, session
 from test_server import Client
 
 
@@ -191,6 +191,30 @@ def test_shutdown_rechecks_for_open_terminals_before_replacing_service(tmp_path,
         assert client.request("/api/shutdown", {})[0] == 409
         assert not shutdown
         monkeypatch.setattr(client.hub.workbench, "terminals_running", lambda: False)
+        assert client.request("/api/shutdown", {})[0] == 200 and shutdown == [True]
+    finally:
+        client.close()
+
+
+def test_pending_text_checkpoint_counts_as_active_work_and_is_waited_for(tmp_path):
+    client = Client(tmp_path)
+    shutdown = []
+    client.hub.on_shutdown = lambda: shutdown.append(True)
+    try:
+        sid = session.create(tmp_path, interactive=True, web=True).name
+        c = client.hub.controller(sid)
+        pending = threading.Event()
+        c._last_snap = pending
+        assert client.request("/api/ping")[1]["busy"]
+        assert client.request("/api/shutdown", {})[0] == 409
+        assert not shutdown and client.hub.idle_for() == 0
+        waited = threading.Event()
+        waiter = threading.Thread(target=lambda: (client.hub.wait_snapshots(5), waited.set()), daemon=True)
+        waiter.start()
+        assert not waited.wait(0.2)
+        pending.set()
+        assert waited.wait(5)
+        assert not client.request("/api/ping")[1]["busy"]
         assert client.request("/api/shutdown", {})[0] == 200 and shutdown == [True]
     finally:
         client.close()

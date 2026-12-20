@@ -343,6 +343,7 @@ class Controller:
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
+        self._last_checkpoint: threading.Event | None = None    # raw checkpoint event, used to order checkpoints
         self._followup = False
         self.retry: dict[str, Any] | None = None
         self.doing: dict[str, Any] | None = None          # what a working turn is at now, for Activity to show
@@ -976,9 +977,13 @@ class Controller:
         self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
-        snap = self._last_snap
-        if snap is not None:
+        while True:
+            snap = self._last_snap
+            if snap is None:
+                return
             snap.wait()
+            if snap is self._last_snap:
+                return
 
     def idle(self) -> None:
         if self.busy:
@@ -1053,14 +1058,19 @@ class Controller:
     @contextlib.contextmanager
     def _edit(self, files: bool = False, version: str | None = None) -> Iterator[None]:
         self.idle()
-        self._wait_snapshot()
         try:
-            with self.lock:
-                self.idle()
-                if self.closed:
-                    raise ControlError("This session is closed.")
-                with session.edit(self.agent, restore=self.snaps.workdir if files else None, version=version):
-                    yield
+            while True:
+                self._wait_snapshot()
+                with self.lock:
+                    self.idle()
+                    if self.closed:
+                        raise ControlError("This session is closed.")
+                    snap = self._last_snap
+                    if snap is not None and not snap.is_set():
+                        continue                    # a new reply's checkpoint started while we waited
+                    with session.edit(self.agent, restore=self.snaps.workdir if files else None, version=version):
+                        yield
+                    return
         except SessionBusy as exc:
             raise ControlError(str(exc)) from None
         except SnapshotError as exc:
