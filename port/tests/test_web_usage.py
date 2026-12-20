@@ -84,7 +84,7 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     # the pointer on this month reads it: what was spent then, and by then all the year's spending
     x, y = chrome_page.eval("(() => {const r = document.querySelectorAll('.usage-chart .hits > div')"
                             "[new Date().getMonth()].getBoundingClientRect();"
-                            " return [r.x + r.width / 2, r.bottom - 4]})()")
+                            " return [r.x + r.width / 2, r.top + 8]})()")
     chrome_page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
     chrome_page.wait_for("document.querySelector('.usage-chart').classList.contains('reading')")
     year = chrome_page.eval("document.querySelector('.usage-total b').textContent")

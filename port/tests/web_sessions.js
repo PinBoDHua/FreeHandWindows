@@ -42,6 +42,7 @@ function browser(render = false) {
     setState(state) { view.state = state; }, syncModels() {},
     setChanges(data) { view.changes = data; },
     setStopping(on) { if (view.state) view.state = { ...view.state, stopping: Boolean(on && view.state.busy) }; },
+    findAgain() {},
     drawHistory(events) { visible = Array.from(events); },
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
     document: { querySelector() { return null; },
@@ -113,18 +114,18 @@ const cases = {
   async first_gap() {
     const b = browser();
     const opening = b.context.openSession("A");
-    b.request("/api/sessions/A?history=recent").resolve({ ...b.data("A"), event_seq: 0 });
+    b.request("/api/sessions/A?history=recent").resolve({ ...b.data("A"), seq: 0 });
     await tick();
     const stream = b.streams.at(-1);
     assert.match(stream.url, /after=0/);
-    stream.emit({ type: "hello", resumed: false, seq: 550 });
-    assert.equal(await opening, false);
-    await b.answer("A");
-    const fresh = b.streams.at(-1);
-    b.greet(fresh, "A");
-    fresh.emit({ type: "text", delta: "once", seq: 551 });
-    fresh.emit({ type: "text", delta: "once", seq: 551 });
-    assert.equal(b.shown.filter(event => event.type === "text").length, 1);
+    // The replay window expired before the page listened: hello carries a replacement snapshot.
+    stream.emit({ type: "hello", resumed: false, seq: 550, state: { id: "A", cwd: "/work", busy: true },
+                  snapshot: { history: [{ type: "assistant", text: "from snapshot" }], said: "", seq: 550 } });
+    assert.equal(await opening, true);
+    assert(b.visible().some(event => event.type === "assistant" && event.text === "from snapshot"));
+    stream.emit({ type: "text", delta: "once", seq: 551 });
+    stream.emit({ type: "text", delta: "once", seq: 551 });
+    assert.equal(b.shown.filter(event => event.type === "text" && event.delta === "once").length, 1);
   },
   async undo_target() {
     for (const destination of ["B", "A", null]) {
@@ -206,7 +207,7 @@ const cases = {
       getItem() { return '{"prior":5}'; },
       setItem(key, value) { writes.push([key, JSON.parse(value)]); },
     } });
-    vm.runInContext(app.slice(app.indexOf("const SHOWN ="), app.indexOf("// what sessionRow")), context);
+    vm.runInContext(app.slice(app.indexOf("const SHOWN ="), app.indexOf("// Something left in a session's input")), context);
     vm.runInContext(`
       markSeen("first", 100);
       markSeen("second", 200);

@@ -1291,23 +1291,19 @@ class Handler(BaseHTTPRequestHandler):
                                  for t in tools]})
         elif len(parts) == 3 and parts[:2] == ["api", "sessions"]:
             c = hub.controller(parts[2])
-            history_query = query.get("history") if query.get("history") in ("recent", "sent") else ""
-            before = query.get("before", "")
-            sent_only = history_query == "sent"
-            if history_query and (before or sent_only) and not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
-                raise ApiError(400, "Invalid history cursor.")
-            with c.lock:
-                if history_query:
-                    page = c.history_index.page(c.dir, before, sent_only=sent_only)
-                    if page is None:
-                        raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.",
-                                       "history_changed")
-                    if before:
-                        self.json(page)
-                        return
-                else:
-                    page = {"history": history(c.dir)}
-                page["event_seq"] = c.seq
+            mode = query.get("history")
+            before = query.get("before", "") if mode in ("recent", "sent") else ""
+            if before or mode == "sent":
+                if not re.fullmatch(r"[0-9]{1,12}:[0-9]{1,20}", before):
+                    raise ApiError(400, "Invalid history cursor.")
+                page = c.history_index.page(c.dir, before, sent_only=mode == "sent")
+            else:
+                page = c.opening_history(recent=mode == "recent")
+            if page is None:
+                raise ApiError(409, "Conversation changed. Reopen it to see earlier messages.", "history_changed")
+            if before:
+                self.json(page)
+                return
             self.json({"state": c.state(), **page,
                        "asset_ticket": hub.issue_ticket(f"/api/sessions/{parts[2]}/"),
                        "asset_ticket_expires_in": TICKET_TTL_S})
@@ -1372,22 +1368,32 @@ class Handler(BaseHTTPRequestHandler):
             # A disconnect during replay must resume from the last delivered event, including before the first.
             hello_seq = after if missed else c.seq
         try:
+            pending: list[dict[str, Any]] = [
+                {"type": "hello", "resumed": missed is not None, "seq": hello_seq}, *(missed or []),
+            ]
+            if after is not None and missed is None:
+                # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
+                snapshot = c.opening_history(recent=True)
+                if snapshot is None:
+                    raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
+                hello_seq = snapshot["seq"]
+                pending[0].update(snapshot=snapshot, seq=hello_seq)
+                del snapshot  # don't keep a history page alive for the lifetime of the connection
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
-            pending: list[dict[str, Any]] = [
-                {"type": "hello", "state": c.state(), "resumed": missed is not None, "seq": hello_seq},
-                *(missed or []),
-            ]
+            pending[0]["state"] = c.state()
             while True:
                 if pending:
                     event: dict[str, Any] | None = pending.pop(0)
                 else:
                     try:
                         event = inbox.get(timeout=PING_S)
+                        if event["seq"] <= hello_seq:  # already included in the replacement snapshot
+                            continue
                     except queue.Empty:
                         event = None
                 if event:
@@ -1579,8 +1585,10 @@ class Handler(BaseHTTPRequestHandler):
                                        "or stop that conversation first.", code="folder_busy") from None
                 n = int(data.get("n", -1))
                 asked = [e for e in history(c.dir) if e["type"] == "user" and e.get("n") == n]
+                raw_version = data.get("version")
+                version = raw_version if isinstance(raw_version, str) and raw_version else None
                 done = c.rewind(n, str(data.get("what")), force=data.get("force") is True,
-                                version=str(data.get("version") or ""), review=data.get("review"))
+                                version=version, review=data.get("review"))
                 # the message's images, for the input (or to send again): they stay in the session's folder
                 pictures = asked[0].get("pictures", []) if asked and done["conversation"] else []
                 return {**done, "pictures": pictures, "state": c.state(), "history": history(c.dir)}

@@ -464,12 +464,12 @@ def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_p
     chrome_page.wait_for("delayedStreams.length === 1")
     chrome_page.eval("document.querySelector('#inbox').focus(); "
                      "window.greet = (stream, resumed) => stream.onmessage({ "
-                     "data: JSON.stringify({type:'hello', state:view.state, resumed}) }); "
+                     "data: JSON.stringify(resumed ? {type:'hello', state:view.state, resumed:true, seq:1} "
+                     ": {type:'hello', state:view.state, resumed:false, seq:1, "
+                     "snapshot:{history:[], said:'', seq:1}}) }); "
                      f"greet(delayedStreams[0], {json.dumps(resumed)})")
     chrome_page.eval("opening")
-    if not resumed:
-        chrome_page.wait_for("delayedStreams.length === 2")
-        chrome_page.eval("greet(delayedStreams[1], true)")
+    assert chrome_page.eval("delayedStreams.length") == 1
     assert chrome_page.eval("document.activeElement.matches('#inbox')")
     chrome_page.eval("window.EventSource = originalEvents")
 
@@ -619,8 +619,10 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
     page = chrome_page
     start(page, client, run)                           # the open one counts as seen: not one of those
     page.eval(f"unmarkSeen({bad!r}, 0); unmarkSeen({done!r}, 0); drawSessions()")
-    assert page.eval("$('inbox').querySelector('.badge').textContent") == "3"
+    badges = "[...document.querySelectorAll('#inbox .badge:not([hidden])')].map(b => [b.textContent, b.title])"
     try:
+        assert page.eval(badges) == [["1", "Running: 1"], ["2", "Needs review: 2"]]
+        assert page.eval("new Set([...document.querySelectorAll('#inbox .badge')].map(b => b.offsetTop)).size") == 1
         page.eval("freehandWorkbench.open('tasks')")
         page.wait_for("Boolean(document.querySelector('.act-card'))")
         # running: what it is doing now, and for how long
@@ -658,7 +660,7 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
         page.eval("document.querySelector('.act-all').click()")
         page.wait_for("!document.querySelector('.act-card') && "
                       "document.querySelector('.act-empty h3')?.textContent === 'All caught up'")
-        assert page.eval("$('inbox').querySelector('.badge').textContent") == "1"
+        assert page.eval(badges) == [["1", "Running: 1"]]
         assert not page.exceptions
     finally:
         c.busy = False

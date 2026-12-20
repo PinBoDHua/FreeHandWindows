@@ -24,19 +24,24 @@ EXPORT_IMAGE_MAX = 8_000_000
 HTML_EXPORT_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 
 
-def journal(d: Path) -> Iterator[dict[str, Any]]:
+def _journal_lines(d: Path) -> Iterator[bytes]:
+    # Only LF separates JSONL records. Unicode line separators can be part of the message being rewound.
     try:
-        stream = (d / "log" / "journal.jsonl").open(encoding="utf-8", errors="replace")
+        stream = (d / "log" / "journal.jsonl").open("rb")
     except FileNotFoundError:
         return
     with stream:
-        for raw in stream:
-            try:
-                event = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(event, dict):
-                yield event
+        yield from stream
+
+
+def journal(d: Path) -> Iterator[dict[str, Any]]:
+    for raw in _journal_lines(d):
+        try:
+            event = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            yield event
 
 
 def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -92,6 +97,36 @@ def _known_calls(d: Path) -> dict[str, Any]:
             if isinstance(args, dict):
                 out[json.dumps(args)[:3000]] = args
     return out
+
+
+_KIND_FIRST = re.compile(rb'\A\s*\{\s*"kind"\s*:\s*"([^"\\]*)"')
+_KIND_JOURNAL = re.compile(
+    rb'\A\s*\{\s*"ts"\s*:\s*[^,}\s]+\s*,\s*(?:"turn"\s*:\s*[^,}\s]+\s*,\s*)?"kind"\s*:\s*"([^"\\]*)"')
+
+
+def asked_count(d: Path) -> int:
+    """How many messages the person sent as turns, without rebuilding the timeline."""
+    count = 0
+    for raw in _journal_lines(d):
+        # Skip huge tool/reply records without parsing them when their kind is written up front.
+        m = _KIND_JOURNAL.match(raw) or _KIND_FIRST.match(raw)
+        if m and m.group(1) not in (b"user", b"rewind"):
+            continue
+        try:
+            ev = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("kind")
+        if kind == "user":
+            if not ev.get("context_only") and not ev.get("queued"):
+                count += 1
+        elif kind == "rewind":
+            n = max(0, int(ev.get("users") or 0))
+            if n < count:
+                count = n
+    return count
 
 
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0,
