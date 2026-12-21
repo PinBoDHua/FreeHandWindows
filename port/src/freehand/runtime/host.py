@@ -29,6 +29,10 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 _WSL_BASH = re.compile(r"[\\/](?:System32|WindowsApps)[\\/]bash\.exe$", re.IGNORECASE)
 _DRIVE_PATH = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+# CreateProcessW caps a command line at 32767 UTF-16 code units including the terminating NUL; cmd.exe
+# truncates its /c line below that. Longer commands run from a temporary script instead.
+_WINDOWS_COMMAND_LIMIT = 32767
+_WINDOWS_CMD_COMMAND_LIMIT = 8191
 
 
 # ---- shells -------------------------------------------------------------------------------------------------------- #
@@ -291,16 +295,86 @@ def _is_plain_sh(path: str) -> bool:
     return Path(path).name.lower() in ("sh", "sh.exe", "dash", "dash.exe")
 
 
-def shell_command(command: str, *, login: bool = True) -> list[str]:
-    """argv that runs *command* in the host's shell. bash gets `-lc` (the login profile supplies the user's PATH);
-    PowerShell gets its non-interactive flags and the command as one argument."""
-    kind, executable = _required_shell()
+def _shell_argv(kind: str, executable: str, command: str, *, login: bool = True) -> list[str]:
     if kind in ("bash", "sh"):
         return [executable, "-lc" if login else "-c", command]
     if kind == "powershell":
         return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                 command]
     return [executable, "/d", "/s", "/c", command]
+
+
+def shell_command(command: str, *, login: bool = True) -> list[str]:
+    """argv that runs *command* in the host's shell. bash gets `-lc` (the login profile supplies the user's PATH);
+    PowerShell gets its non-interactive flags and the command as one argument."""
+    kind, executable = _required_shell()
+    return _shell_argv(kind, executable, command, login=login)
+
+
+def _windows_command_line_units(argv: list[str]) -> int:
+    """UTF-16 units of the Windows command line subprocess passes to CreateProcessW, including its trailing NUL."""
+    line = subprocess.list2cmdline(argv)
+    return len(line.encode("utf-16-le", "surrogatepass")) // 2 + 1
+
+
+def _command_too_long(argv: list[str], kind: str | None = None) -> bool:
+    if not IS_WINDOWS or not argv:
+        return False
+    if kind is None:
+        kind, _ = shell()
+    limit = _WINDOWS_CMD_COMMAND_LIMIT if kind == "cmd" else _WINDOWS_COMMAND_LIMIT
+    return _windows_command_line_units(argv) >= limit
+
+
+def _write_command_script(command: str, kind: str) -> Path:
+    nl, cr = "\n", "\r"
+    text = command if command.endswith(nl) else command + nl
+    if kind == "powershell":
+        data = text.encode("utf-8-sig")             # Windows PowerShell 5.1 needs the BOM for non-ASCII scripts
+    elif kind == "cmd":
+        data = text.replace(cr + nl, nl).replace(nl, cr + nl).encode("oem", "replace")
+    else:
+        data = text.encode("utf-8")
+    suffix = {"powershell": ".ps1", "cmd": ".cmd"}.get(kind, ".sh")
+    fd, name = tempfile.mkstemp(prefix="freehand-command-", suffix=suffix)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
+    return path
+
+
+def _script_argv(kind: str, executable: str, script: Path, *, login: bool = True) -> list[str]:
+    if kind in ("bash", "sh"):
+        flags = "-lc" if login else "-c"
+        return [executable, flags, f". {shlex.quote(to_posix_path(script))}"]
+    if kind == "powershell":
+        return [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(script)]
+    return [executable, "/d", "/s", "/c", str(script)]
+
+
+@contextlib.contextmanager
+def shell_runner(command: str, *, login: bool = True) -> Iterator[list[str]]:
+    """argv that runs *command*, staging it to a temporary script when Windows cannot carry it on one command line.
+
+    The command text is kept verbatim, so a long heredoc that writes a report file succeeds in one call instead of
+    failing with WinError 206 or needing manual appends. Keep the context open until the process stops reading it."""
+    kind, executable = _required_shell()
+    argv = _shell_argv(kind, executable, command, login=login)
+    if not _command_too_long(argv, kind):
+        yield argv
+        return
+    script = _write_command_script(command, kind)
+    try:
+        yield _script_argv(kind, executable, script, login=login)
+    finally:
+        with contextlib.suppress(OSError):
+            script.unlink()
 
 
 def interactive_shell_command(selected: tuple[str, str] | None = None) -> list[str]:
@@ -418,7 +492,8 @@ def command_runner(command: str, cwd: Path, private: tuple[Path, ...]) -> Iterat
     """Keep Docker credentials, host networking and host profile files outside isolated model commands."""
     image = sandbox_image()
     if not image:
-        yield shell_command(command)
+        with shell_runner(command) as argv:
+            yield argv
         return
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]*", image):
         raise IsolationError("FREEHAND_SANDBOX_IMAGE must name a local Linux image containing Bash.")
@@ -433,13 +508,20 @@ def command_runner(command: str, cwd: Path, private: tuple[Path, ...]) -> Iterat
         raise IsolationError("Isolated commands require Docker Desktop's Linux engine and docker.exe on PATH.")
     target = to_posix_path(project)
     name = "freehand-command-" + secrets.token_hex(16)
-    with tempfile.TemporaryDirectory(prefix="freehand-docker-") as config:
+    with tempfile.TemporaryDirectory(prefix="freehand-docker-") as config, contextlib.ExitStack() as stack:
         base = [str(docker), "--config", config, "--host", "npipe:////./pipe/dockerDesktopLinuxEngine"]
-        create = [*base, "create", "--name", name, "--pull=never", "--network=none", "--read-only",
-                  "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256", "--user=65534:65534",
-                  "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp", "--workdir", target,
-                  "--mount", f"type=bind,source={source},target={target}", "--entrypoint=/bin/bash",
-                  image, "-c", command]
+        options = [*base, "create", "--name", name, "--pull=never", "--network=none", "--read-only",
+                   "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=256",
+                   "--user=65534:65534", "--tmpfs", "/tmp:rw,nosuid,nodev", "--env", "HOME=/tmp",
+                   "--workdir", target, "--mount", f"type=bind,source={source},target={target}"]
+        create = [*options, "--entrypoint=/bin/bash", image, "-c", command]
+        if _command_too_long(create, "bash"):
+            scripts = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="freehand-docker-command-")))
+            script = scripts / "command.sh"
+            nl = "\n"
+            script.write_bytes((command if command.endswith(nl) else command + nl).encode("utf-8"))
+            create = [*options, "--mount", f"type=bind,source={scripts},target=/freehand-command,readonly",
+                      "--entrypoint=/bin/bash", image, "-c", ". /freehand-command/command.sh"]
         try:
             try:
                 subprocess.run(create, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

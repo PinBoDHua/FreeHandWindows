@@ -1019,6 +1019,102 @@ def test_tool_bash_exposes_freehand_session_as_a_posix_path_in_git_bash(tmp_path
     assert f"SESSION={host.to_posix_path(directory)}" in output
 
 
+def test_an_overlong_command_writes_its_report_file_through_a_script(tmp_path, isolated_home, monkeypatch):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    created = []
+    write_script = host._write_command_script
+
+    def record_script(command, kind):
+        path = write_script(command, kind)
+        created.append(path)
+        return path
+
+    monkeypatch.setattr(host, "_write_command_script", record_script)
+    work = tmp_path / "work"
+    work.mkdir()
+    nl = chr(10)
+    body = nl.join(f"line {i:05d}: " + ("report content " * 6) for i in range(1000))
+    command = "cat > report.md <<'EOF'" + nl + body + nl + "EOF"
+    assert len(command) > host._WINDOWS_COMMAND_LIMIT
+    directory = session.create(work, interactive=True, project=False)
+    agent = Agent(directory)
+    agent.log_to_stderr = False
+    agent.start()
+    output = agent.tool_bash({"command": command}, 1)
+    assert "exit 0" in output
+    assert (work / "report.md").read_text(encoding="utf-8") == body + nl
+    assert created and not any(path.exists() for path in created)
+
+
+def test_an_overlong_powershell_command_is_staged_and_cleaned_up(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "powershell")
+    if host.shell()[0] != "powershell":
+        pytest.skip("needs Windows PowerShell")
+    payload = "中文-" + ("x" * (host._WINDOWS_COMMAND_LIMIT + 2000))
+    command = "Set-Content -Path report.txt -Value '" + payload + "' -Encoding UTF8"
+    work = tmp_path / "work"
+    work.mkdir()
+    with host.command_runner(command, work, ()) as argv:
+        assert argv[-2] == "-File"
+        script = Path(argv[-1])
+        assert script.is_file() and script.read_text(encoding="utf-8-sig").strip() == command
+        done = subprocess.run(argv, cwd=work, capture_output=True, timeout=60, **host.group_kwargs(),
+                              env=host.shell_env(dict(os.environ)))
+        assert done.returncode == 0, done.stderr
+    assert not script.exists()
+    assert (work / "report.txt").read_text(encoding="utf-8-sig").strip() == payload
+
+
+def test_an_overlong_cmd_command_is_staged_as_a_batch_script(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "cmd")
+    if host.shell()[0] != "cmd":
+        pytest.skip("needs cmd.exe")
+    rows = [f"echo line-{i:04d}>>report.txt" for i in range(500)]
+    command = chr(10).join(rows)
+    work = tmp_path / "work"
+    work.mkdir()
+    with host.command_runner(command, work, ()) as argv:
+        assert argv[1:4] == ["/d", "/s", "/c"] and argv[-1].lower().endswith(".cmd")
+        assert Path(argv[-1]).read_bytes().count(bytes([13, 10])) == len(rows)
+        done = subprocess.run(argv, cwd=work, capture_output=True, timeout=60, **host.group_kwargs(),
+                              env=host.shell_env(dict(os.environ)))
+        assert done.returncode == 0, done.stderr
+    assert not Path(argv[-1]).exists()
+    written = (work / "report.txt").read_text(encoding="oem").splitlines()
+    assert written == [f"line-{i:04d}" for i in range(len(rows))]
+
+
+def test_short_commands_stay_on_the_command_line(monkeypatch):
+    monkeypatch.setenv("FREEHAND_SHELL", "bash")
+    command = "printf 'short command'"
+    with host.shell_runner(command) as argv:
+        assert argv == host.shell_command(command)
+
+
+def test_an_overlong_isolated_command_mounts_a_script(tmp_path, monkeypatch):
+    docker = tmp_path / "docker.exe"
+    docker.touch()
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("FREEHAND_SANDBOX_IMAGE", "freehand-tools:local")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    commands = []
+    monkeypatch.setattr(host.subprocess, "run", lambda argv, **kwargs: commands.append(argv))
+    command = "echo " + "x" * 40000
+    with host.command_runner(command, project, (tmp_path / "private",)) as argv:
+        assert argv[-3:-1] == ["start", "--attach"]
+        create = commands[0]
+        mount = next(str(x) for x in create if "target=/freehand-command" in str(x))
+        source = Path(mount.split("source=", 1)[1].split(",", 1)[0])
+        assert (source / "command.sh").read_text(encoding="utf-8") == command + chr(10)
+        assert create[-1] == ". /freehand-command/command.sh"
+        assert source.is_dir()
+    assert not source.exists()
+
+
 def test_install_codex_uses_hidden_group_and_kills_tree_on_timeout(monkeypatch):
     from freehand import limits
 

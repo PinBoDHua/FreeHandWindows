@@ -66,6 +66,11 @@ child it started (`taskkill /T /F`). The session's environment is filtered as on
 `FREEHAND_SESSION`, `FREEHAND_HOME`, `HOME` and `TMPDIR` are translated to `/c/...` form for bash; UNC paths use
 `//server/share/...` form.
 
+Commands that would exceed Windows' command-line limit (32767 UTF-16 code units, or cmd.exe's 8191) are written
+to a temporary script and run by the same shell, so a long heredoc that writes a report or source file succeeds
+in one call instead of failing with `WinError 206`. The script is removed when the command exits; isolated
+commands with `FREEHAND_SANDBOX_IMAGE` mount it read-only in the container instead.
+
 Paths the model sees are Windows paths (`D:\work`); inside bash `pwd` is the MSYS form (`/d/work`). Both name the same
 place, and the first message says `os: Windows ...` and `shell: bash (Git for Windows)` so the model knows which
 conventions to use.
