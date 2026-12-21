@@ -2256,7 +2256,8 @@ class Interactive:
         changes: list[tuple[str, str]] = []
         conflicts: list[str] = []
         review = None
-        if record and record.get("commit") and not self.snaps.disabled:
+        if (record and record.get("commit") and not self.snaps.disabled
+                and self.snaps.has_checkpoint(record["commit"])):
             try:
                 plan, review = self.snaps.review_restore_to(record["commit"])
                 changes = [(f["status"], f["path"]) for f in plan]

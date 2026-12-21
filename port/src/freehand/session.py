@@ -1011,12 +1011,25 @@ def fork_locked(d: Path, items: list[dict[str, Any]] | None, messages: list[dict
     return new
 
 
+@contextlib.contextmanager
+def checkpointing(d: Path) -> Iterator[None]:
+    """Hold a shared lock while a text turn's checkpoint is still being written, so deletion waits for it."""
+    lock = host.FileLock(host.checkpoint_lock_path(d), blocking=False, shared=True)
+    if not lock.acquire():
+        raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def trash(d: Path, *, permanent: bool = False) -> Path:
     """Move a session as a unit before removing anything. Keep all ownership locks outside the directory."""
     from freehand.runtime import calltrace
 
     with contextlib.ExitStack() as stack:
         for path, reason in ((host.session_lock_path(d), "the model is working in that session"),
+                             (host.checkpoint_lock_path(d), "a file checkpoint or deletion is in progress"),
                              (host.acp_lock_path(d), "the session is connected to an ACP client"),
                              (host.metadata_lock_path(d), "the session metadata is being updated")):
             lock = host.FileLock(path, blocking=False)

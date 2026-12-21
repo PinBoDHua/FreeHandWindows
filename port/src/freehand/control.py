@@ -1169,7 +1169,8 @@ class Controller:
         if self._last_snap is not None and not self._last_snap.is_set():
             return {"version": version, "files": [],
                     "off": "The file checkpoint is still being saved. Only the conversation will be undone."}
-        if self.snaps.disabled or not record or not record.get("commit"):
+        if (self.snaps.disabled or not record or not record.get("commit")
+                or not self.snaps.has_checkpoint(record["commit"])):
             return {"version": version, "files": [],
                     "off": self.snaps.disabled or "No saved file checkpoint for this message."}
         try:
@@ -1201,7 +1202,8 @@ class Controller:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         changes: list[tuple[str, str]] = []
         overwritten: list[str] = []
-        if record and record.get("commit") and not self.snaps.disabled:
+        if (record and record.get("commit") and not self.snaps.disabled
+                and self.snaps.has_checkpoint(record["commit"])):
             if code:
                 changes = self.snaps.restore_to(record["commit"], require_end=True, force=force, review=review)
                 overwritten = self.snaps.overwritten[1] if self.snaps.overwritten else []

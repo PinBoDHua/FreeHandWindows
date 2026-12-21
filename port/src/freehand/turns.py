@@ -1,6 +1,7 @@
 """Keep the message index and the file checkpoint inside the accepted turn's session lock."""
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import time
@@ -85,15 +86,24 @@ class Turn:
                 finish_end(commit)
 
         def finalize_text(ready: threading.Event, previous_settled: threading.Event | None,
-                          settled: threading.Event) -> None:
+                          settled: threading.Event, guard: contextlib.ExitStack) -> None:
             try:
                 ready.wait()
                 if previous_settled is not None:
                     previous_settled.wait()
-                if directory.is_dir():
-                    with host.FileLock(host.session_lock_path(directory)):
-                        if directory.is_dir():
-                            finish_text_commit()
+                # The checkpoint lock keeps a deletion from racing the metadata write; the session lock keeps
+                # undo, rewind and another Freehand from seeing the reply as done until its commit is recorded.
+                with guard:
+                    commit = None
+                    if directory.is_dir():
+                        with host.FileLock(host.session_lock_path(directory)):
+                            if directory.is_dir():
+                                with lock:
+                                    commit = state.get("commit")
+                                    if commit:
+                                        save_commit(commit)
+                    if commit:
+                        finish_end(commit)
             except (OSError, SnapshotError) as exc:
                 snaps.disabled = f"Could not save the end of the turn: {exc}"
             finally:
@@ -173,9 +183,17 @@ class Turn:
                     owner._last_snap = settled
                 if deferred:
                     # A background checkpoint finishes its metadata under the session lock, before undo/rewind,
-                    # another process, or a deletion can see it as done.
-                    threading.Thread(target=finalize_text, args=(ready, previous_settled, settled),
-                                     name="freehand-finish-snapshot", daemon=True).start()
+                    # another process, or a deletion can see it as done. Reserve its checkpoint lock now so a
+                    # deletion cannot slip in before the background thread gets its first timeslice.
+                    guard = contextlib.ExitStack()
+                    guard.enter_context(session.checkpointing(directory))
+                    try:
+                        threading.Thread(target=finalize_text, args=(ready, previous_settled, settled, guard),
+                                         name="freehand-finish-snapshot", daemon=True).start()
+                    except BaseException:
+                        guard.close()
+                        settled.set()
+                        raise
                 else:
                     ready.wait()
                     if commit:

@@ -58,7 +58,9 @@ def test_a_long_command_keeps_the_cache_warm_with_the_last_request_and_no_reply(
 
 
 def test_no_keepalive_for_a_short_command_or_when_turned_off(tmp_path, monkeypatch):
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]])
+    # Git Bash -lc startup can approach 0.3s on Windows; the command must still fit inside the refresh interval.
+    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]],
+                 cache_keepalive_s=1.5)
     assert srv.keepalives == [] and "cache_keepalives" not in meta(h)
     srv, h = run(tmp_path / "off", monkeypatch, [[tool_use("bash", 1, command="sleep 0.8")], [text("done")]],
                  cache_keepalive_s=0)

@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from freehand import safepath
+from freehand import safepath, session
 from freehand.runtime import host
 from freehand.runtime.agent import write_json
 from freehand.session import StalePreview
@@ -178,7 +178,22 @@ class Snapshots:
         except (FileNotFoundError, ValueError):
             return []
 
+    def has_checkpoint(self, commit: str) -> bool:
+        """Whether *commit* is still one of this session's checkpoints (an undo drops it)."""
+        return any(entry.get("commit") == commit for entry in self.entries())
+
+    # The message record can outlive the checkpoint after an undo. Treating an unknown commit as "restore
+    # everything since it" would bypass the conflict check and overwrite later edits.
+    def _checkpoint_index(self, commit: str, entries: list[dict[str, Any]]) -> int:
+        at = next((i for i, entry in enumerate(entries) if entry.get("commit") == commit), None)
+        if at is None:
+            raise SnapshotError("That file checkpoint is no longer in this session; only the conversation can go back.")
+        return at
+
     def _save(self, entries: list[dict[str, Any]]) -> None:
+        # Through a temporary file: an interrupted write must not leave a truncated index that reads as no
+        # checkpoints at all (which silently drops the file history of every turn). write_json also retries the
+        # replace while another process reads the file on Windows.
         write_json(self.index, entries)
 
     def _commit(self, message: str) -> str:
@@ -359,23 +374,29 @@ class Snapshots:
         """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
         commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
         done = threading.Event()
+        # Reserve before scheduling: a reply can finish even before the worker gets its first timeslice.
+        guard = contextlib.ExitStack()
+        guard.enter_context(session.checkpointing(self.index.parent))
 
         def run() -> None:
-            commit = None
             try:
-                if after is not None:
-                    after.wait()
-                if lock is not None:
-                    with lock:
-                        commit = self.checkpoint(label)
-                else:
-                    commit = self.checkpoint(label)
+                with guard:
+                    commit = None
+                    try:
+                        if after is not None:
+                            after.wait()
+                        with lock if lock is not None else contextlib.nullcontext():
+                            commit = self.checkpoint(label)
+                    finally:
+                        then(commit)
             finally:
-                try:
-                    then(commit)
-                finally:
-                    done.set()
-        threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+                done.set()
+
+        try:
+            threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+        except BaseException:
+            guard.close()
+            raise
         return done
 
     def checkpoint(self, label: str) -> str | None:
@@ -407,6 +428,16 @@ class Snapshots:
             kept = [e for e in entries if e.get("commit") != commit or e.get("end")]
             if len(kept) != len(entries):
                 self._save(kept)
+
+    def drop(self, commit: str) -> bool:
+        """Forget one checkpoint, under the lock so a checkpoint another process adds meanwhile is not lost."""
+        with self._locked():
+            entries = self.entries()
+            kept = [entry for entry in entries if entry.get("commit") != commit]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
+            return True
 
     def _keep_tree(self, tree: str) -> None:
         # Git GC cannot see snapshots.json. Only durable boundaries and overwrite backups need a ref.
@@ -602,7 +633,7 @@ class Snapshots:
         whether someone else's change in it is "kept" or in "conflict" with the turns' own edits."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if planned is None:
                 raise SnapshotError(MISSING_END)
@@ -639,7 +670,7 @@ class Snapshots:
         were are then in `overwritten` for restore_paths()."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if require_end and planned is None:
                 raise SnapshotError(MISSING_END)

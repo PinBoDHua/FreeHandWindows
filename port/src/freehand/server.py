@@ -919,6 +919,7 @@ class Hub:
             if c.shell_proc is not None or (c._last_snap is not None and not c._last_snap.is_set()):
                 raise ApiError(409, "Wait for the session's commands and snapshots to finish.")
             try:
+                # another process may still be finishing a checkpoint
                 session.trash(c.dir)
             except (OSError, RuntimeError) as exc:
                 raise ApiError(409, f"Could not move this session to trash: {exc}") from None

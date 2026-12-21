@@ -1008,6 +1008,10 @@ def metadata_lock_path(session_dir: Path) -> Path:
     return _directory_lock(session_dir, "metadata")
 
 
+def checkpoint_lock_path(session_dir: Path) -> Path:
+    return _directory_lock(session_dir, "checkpoint")
+
+
 def _process_table() -> dict[int, tuple[int, str]]:
     """pid -> (parent pid, executable name) for every process, from one Toolhelp snapshot (no wmic, no PowerShell)."""
     if not IS_WINDOWS:
