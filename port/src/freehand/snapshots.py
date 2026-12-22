@@ -22,10 +22,10 @@ import subprocess
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, BinaryIO, Iterator
 
-from freehand import safepath, session
+from freehand import gitpaths, safepath, session
 from freehand.runtime import host
 from freehand.runtime.agent import write_json
 from freehand.session import StalePreview
@@ -37,7 +37,7 @@ TIMEOUT_S = 30
 MAX_FILE_BYTES = 1024 * 1024
 ALWAYS_LEFT_OUT = ["node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".mypy_cache/", ".pytest_cache/",
                    ".ruff_cache/", ".tox/", ".DS_Store"]
-GIT_OPTIONS = ("-c", "core.quotePath=false")   # paths as they are: 说明.md, not "\350…"
+GIT_OPTIONS = ("-c", "core.quotePath=false", "-c", "core.autocrlf=false")   # paths as they are: 说明.md, not "\350…"
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -99,6 +99,10 @@ def ignores_case(folder: Path) -> bool:
     return False
 
 
+def _at_root(folder: PurePath) -> bool:
+    return folder.is_absolute() and folder.parent == folder
+
+
 class Snapshots:
     def __init__(self, session_dir: Path, workdir: Path) -> None:
         own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
@@ -113,7 +117,7 @@ class Snapshots:
         self._held = 0                               # how deep this process is inside the file lock
         self._ignore_case: bool | None = None
         resolved = workdir.resolve()
-        if resolved == resolved.parent or resolved == Path.home().resolve():
+        if _at_root(resolved) or resolved == Path.home().resolve():
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
 
@@ -144,8 +148,7 @@ class Snapshots:
                 finally:
                     self._held = 0
 
-    def _git(self, *args: str, check: bool = True, stream: BinaryIO | None = None) -> str:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    def _command(self, *args: str) -> list[str]:
         # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
         # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
         # looks like a new file beside the old one, and undo deletes the only copy. Given on every call, so
@@ -154,10 +157,24 @@ class Snapshots:
             self._ignore_case = ignores_case(self.workdir)
         case = ["-c", "core.ignorecase=true"] if self._ignore_case else []
         storage = ["-c", "core.looseCompression=1", "-c", "core.fsyncMethod=batch"] if host.IS_WINDOWS else []
+        return host.git_command(*GIT_OPTIONS, *case, *storage, f"--git-dir={self.git_dir}",
+                                f"--work-tree={self.workdir}", *IDENTITY, *args, cwd=self.workdir)
+
+    def _batches(self, command: list[str], paths: list[str]) -> list[list[str]]:
+        try:
+            return [command + group for group in gitpaths.batches(self._command(*command), paths)]
+        except gitpaths.TooLong as exc:
+            raise SnapshotError(str(exc)) from None
+
+    def _checkout_plan(self, commit: str, paths: list[str]) -> list[list[str]]:
+        # Validate every batch before the first deletion, including the longer :(literal) form.
+        return self._batches(["--literal-pathspecs", "checkout", commit, "--"], paths)
+
+    def _git(self, *args: str, check: bool = True, stream: BinaryIO | None = None) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         with self._locked():
             try:
-                command = host.git_command(*GIT_OPTIONS, *case, *storage, f"--git-dir={self.git_dir}",
-                                           f"--work-tree={self.workdir}", *IDENTITY, *args, cwd=self.workdir)
+                command = self._command(*args)
                 out = subprocess.run(
                     command,
                     cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
@@ -531,9 +548,8 @@ class Snapshots:
     def _tree(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str]]:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
         wanted, found = set(paths), {}
-        for i in range(0, len(paths), 200):
-            rows = self._git("--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--",
-                             *paths[i:i + 200])
+        for args in self._batches(["--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--"], paths):
+            rows = self._git(*args)
             for row in rows.split("\0"):
                 meta, _, path = row.partition("\t")
                 if path in wanted:
@@ -589,16 +605,22 @@ class Snapshots:
             to = to or self._capture()
             status = dict(reversed(pair) for pair in self._pairs(
                 self._git("diff", "--name-status", "--no-renames", "-z", commit, to, *spec)))
+            # Git Bash often writes LF into a CRLF checkout. Show the edited lines, not a rewrite of the file.
+            # If ignoring CR would hide a changed file entirely, keep the exact diff instead.
+            for options in (("--ignore-cr-at-eol",), ()):
+                stats = self._git("diff", "--numstat", "--no-renames", "-z", *options, commit, to, *spec)
+                if stats.count("\0") == len(status):
+                    break
             files = []
-            for row in self._git("diff", "--numstat", "--no-renames", "-z", commit, to, *spec).split("\0"):
+            for row in stats.split("\0"):
                 added, _, rest = row.partition("\t")
                 deleted, _, path = rest.partition("\t")
                 if path:
                     files.append({"path": path, "status": status.get(path, "M"), "binary": added == "-",
                                   "added": int(added) if added.isdigit() else 0,
                                   "deleted": int(deleted) if deleted.isdigit() else 0})
-            patch = (self._git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--unified=3", commit, to, *spec)
-                     if max_chars else "")
+            patch = (self._git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--unified=3", *options,
+                               commit, to, *spec) if max_chars else "")
         cut = len(patch) > max_chars
         return {"commit": commit, "to": to, "files": files, "patch": patch[:max_chars], "cut": cut}
 
@@ -695,16 +717,18 @@ class Snapshots:
         if conflicts and not force:
             raise SnapshotConflict(conflicts, revision)
         by_source: dict[str, list[str]] = {}
+        for path, _, result, source in steps:
+            if result is not None and not isinstance(result, bytes):
+                by_source.setdefault(source, []).append(path)
+        plan = [args for source, paths in by_source.items() for args in self._checkout_plan(source, paths)]
         if conflicts:
             self._keep_tree(now)
         self._prepare_paths(changes)
-        for path, _, result, source in steps:
+        for path, _, result, _ in steps:
             if isinstance(result, bytes):
                 safepath.write_bytes(self.workdir, self.workdir / path, result)
-            elif result is not None:
-                by_source.setdefault(source, []).append(path)
-        for source, paths in by_source.items():
-            self._checkout(source, paths)
+        for args in plan:
+            self._git(*args)
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
         self._replacement = {p: result for p, how, result, _ in steps if how == "conflict" and result}
@@ -842,22 +866,24 @@ class Snapshots:
                 self._remove(path)
         for status, path in changes:
             target = self.workdir / path
-            if status != "A" and target.is_dir() and not target.is_symlink():
+            if status != "A" and target.is_dir() and not safepath.is_link(target):
                 try:
                     target.rmdir()
                 except OSError as exc:
                     raise SnapshotError(f"Cannot replace directory {path}: {exc}") from None
 
     def _checkout(self, commit: str, paths: list[str]) -> None:
-        for i in range(0, len(paths), 200):
-            self._git("--literal-pathspecs", "checkout", commit, "--", *paths[i:i + 200])
+        for args in self._checkout_plan(commit, paths):
+            self._git(*args)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
             changes = self.changes_since(commit)
         self._check_restore(changes)
+        plan = self._checkout_plan(commit, [path for status, path in changes if status != "A"])
         self._prepare_paths(changes)
-        self._checkout(commit, [path for status, path in changes if status != "A"])
+        for args in plan:
+            self._git(*args)
         return changes
 
 

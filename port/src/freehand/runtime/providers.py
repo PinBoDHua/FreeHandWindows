@@ -30,7 +30,6 @@ import math
 import os
 import queue
 import re
-import socket
 import threading
 import time
 import urllib.error
@@ -42,10 +41,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth, imagefiles
+    from . import auth as _auth, host as _host, imagefiles
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import host as _host  # noqa: E402
     import imagefiles  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
@@ -288,11 +288,30 @@ def _note_first_token(agent: Any) -> None:
         hook()
 
 
+class _ResponseItems:
+    """A replayed done event replaces the item at that index, within one response only."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[int, bool], dict[str, Any]] = {}
+
+    def add(self, event: dict[str, Any]) -> None:
+        index = event.get("output_index")
+        # A missing index gives arrival order, not an identity that can replace an indexed item.
+        position = len(self.items) if index is None else int(index)
+        self.items[position, index is not None] = event["item"]
+
+    def finish(self, event: dict[str, Any]) -> dict[str, Any]:
+        final = dict(event.get("response") or {})
+        if self.items:
+            final["output"] = [self.items[key] for key in sorted(self.items, key=lambda k: k[0])]
+        return final
+
+
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
     `response.completed` (or `response.incomplete`) supplies status and usage. Anything else is a failure."""
-    items: list[tuple[int, dict[str, Any]]] = []
+    items = _ResponseItems()
     for event, data in iter_sse(lines):
         if data.strip() == "[DONE]":
             break
@@ -304,12 +323,9 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         if listener:
             listener(kind, d)
         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-            items.append((int(d.get("output_index", len(items))), d["item"]))
+            items.add(d)
         elif kind in ("response.completed", "response.incomplete"):
-            final = dict(d.get("response") or {})
-            if items:
-                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
-            return final
+            return items.finish(d)
         elif kind in ("response.failed", "error") or event == "error":
             raise _stream_failure(d)
     raise StreamInterrupted("the stream ended before response.completed")
@@ -604,7 +620,7 @@ class Responses:
 
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
-            items: list[tuple[int, dict[str, Any]]] = []
+            items = _ResponseItems()
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
@@ -645,14 +661,12 @@ class Responses:
                                 early, state["early"] = state["early"], []
                                 for text in early:
                                     send_steer(text)
-                            items, streaming = [], True
+                            items, streaming = _ResponseItems(), True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-                            items.append((int(d.get("output_index", len(items))), d["item"]))
+                            items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
-                            final = dict(d.get("response") or {})
-                            if items:
-                                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
+                            final = items.finish(d)
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
@@ -690,15 +704,7 @@ def _wsclient() -> Any:
 
 def _abort_socket(sock: Any) -> None:
     """Wake a thread blocked in connect/handshake/recv without waiting for a socket timeout."""
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        try:
-            sock.close()
-        except OSError:
-            pass
+    _host.abort_socket(sock)
 
 
 class _SocketTracker:

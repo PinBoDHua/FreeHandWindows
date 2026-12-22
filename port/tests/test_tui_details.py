@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 from rich.console import Console
@@ -299,6 +300,38 @@ def test_a_model_name_the_service_does_not_list_is_asked_about_not_saved(tmp_pat
         wait_until(lambda: drv.app.prompt.app.is_running, what="the prompt")
         assert drv.app.agent.cfg["model"] == "gpt-5-mini" and session.load_settings().get("model") != "bogus-xyz"
         assert before != "bogus-xyz"
+        drv.quit()
+    finally:
+        srv.close()
+
+
+
+def test_up_brings_cleared_text_back_before_the_next_repaint(tmp_path):
+    """The history is back in the input when it is cleared, not at the repaint after: a key can arrive before that."""
+    srv = FakeResponses([])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        prompt = drv.app.prompt
+        buffer, loop, done = prompt.buffer, prompt.app.loop, threading.Event()
+        drv.send("half a thought")
+        wait_until(lambda: buffer.text == "half a thought", what="the typing")
+
+        def up():
+            buffer.auto_up()
+            done.set()
+
+        def clear_then_up():
+            prompt.clear_input()
+            loop.call_soon(up)                                      # the next thing the loop does, as a key would be
+
+        loop.call_soon_threadsafe(clear_then_up, context=prompt.app.context)
+        assert done.wait(10)
+        assert buffer.text == "half a thought"
+        drv.send("\x1b")                                            # Ctrl-D quits only an empty input
+        time.sleep(0.3)
+        drv.send("\x1b")
+        wait_until(lambda: buffer.text == "", what="the input to clear")
         drv.quit()
     finally:
         srv.close()

@@ -409,7 +409,7 @@ def test_reveal_on_windows_accepts_explorers_exit_code(client, monkeypatch):
     monkeypatch.setattr(server.subprocess, "run", run)
     assert client.request(f"/api/sessions/{sid}/file-action", {"path": file.name, "action": "reveal"}) == (200, {"ok": True})
     explorer = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe"
-    assert calls[-1] == [str(explorer), "/select,", str(file)]
+    assert calls[-1] == f'"{explorer}" /select,"{file}"'
 
 
 def test_native_actions_are_authenticated_post_only_and_use_argv(client, launches):

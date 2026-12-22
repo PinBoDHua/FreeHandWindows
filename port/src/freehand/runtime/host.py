@@ -15,6 +15,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -648,6 +649,48 @@ def kill_tree(proc: Any, *, force: bool = True) -> None:
         proc.wait(timeout=5)
 
 
+def wait(proc: Any, timeout: float | None = None) -> int:
+    """proc.wait(timeout). Windows cannot interrupt a wait in the kernel, so Ctrl-C would only arrive once the command
+    had ended; there the wait is taken in short pieces."""
+    if not IS_WINDOWS:
+        return proc.wait(timeout=timeout)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        try:
+            return proc.wait(timeout=0.1 if left is None else min(0.1, left))
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def abort_socket(sock: Any) -> None:
+    """Wake a thread that waits on sock in connect, a handshake or a read, without waiting for its timeout.
+
+    shutdown() does that on POSIX. Winsock leaves a read that is already waiting where it is, and only closing the
+    handle ends it; close() does not close while a file made from the socket is open, so the handle is taken from
+    the socket and closed."""
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        if not IS_WINDOWS:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return
+    if IS_WINDOWS:
+        detach = getattr(sock, "detach", None)
+        if detach is not None:
+            try:
+                socket.close(detach())
+            except (OSError, ValueError):
+                pass
+
+
 def terminate_tree(proc: Any) -> None:
     """Ask a command to stop (SIGTERM / taskkill without /F), then kill it if it has not."""
     if proc is None or proc.poll() is not None:
@@ -820,6 +863,16 @@ def is_locked(path: Path | str) -> bool:
     return False
 
 
+def is_link(path: Path) -> bool:
+    """Whether *path* itself is a symbolic link or a Windows junction/reparse point (not what it points to)."""
+    if not IS_WINDOWS:
+        return path.is_symlink()
+    try:
+        return bool(getattr(path.lstat(), "st_reparse_tag", 0)) or path.is_symlink()
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return False
+
+
 def replace_file(tmp: Path | str, path: Path | str, *, timeout: float = 1.0) -> None:
     """`os.replace`, retried while Windows reports the destination in use.
 
@@ -848,6 +901,19 @@ def open_text(path: Path | str, encoding: str = "utf-8", *, timeout: float = 1.0
     while True:
         try:
             return path.open(encoding=encoding)
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def read_bytes_retry(path: Path | str, *, timeout: float = 1.0) -> bytes:
+    """`Path.read_bytes` with the same wait as `open_text` for a file another process is replacing atomically."""
+    path = Path(path)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return path.read_bytes()
         except PermissionError:
             if time.monotonic() >= deadline:
                 raise

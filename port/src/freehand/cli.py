@@ -25,6 +25,9 @@ PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
 SOURCE = "git+https://github.com/microsoft/FreeHand"     # where install.sh builds it from; not on PyPI yet
 CHECK_MODEL = "gpt-6.1-sol"          # live checks use this model by default, not the benchmark model (gpt-6-astra)
+# Git Bash's own window (mintty) hands a program pipes rather than a console, and the interface needs a console.
+NO_CONSOLE = ("This terminal is not a Windows console, so the interactive interface cannot draw in it. Start freehand "
+              "from Windows Terminal or PowerShell, or in Git Bash's window with `winpty freehand`.")
 # `freehand login <service>` saves an API key under the variable the provider reads it from.
 KEY_SERVICES = {
     "openai": ("OpenAI", providers.RESPONSES, "OPENAI_API_KEY"),
@@ -409,6 +412,11 @@ def cmd_models(args: argparse.Namespace) -> int:
                 print(session.credentials_problem(cfg) or f"Set {cfg.get('api_key_env')}.", file=sys.stderr)
                 return 1
             if name == providers.ANTHROPIC and not gw:
+                env = providers.key_env(cfg, prov) or ""
+                if not key:  # the SDK would fall back to ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this address
+                    print(f"Set {env}." if env else 'Name the variable that holds the key for this address '
+                          '("api_key_env" in config.json).', file=sys.stderr)
+                    return 1
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -729,7 +737,13 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
             print(f"Could not update this session: {exc}", file=sys.stderr)
             return 2
         app.renderer.server = ui.urlparse_host(app.agent.cfg.get("api_base"))
-    return app.run()
+    try:
+        return app.run()
+    except Exception as exc:                         # the class exists on Windows only, so it is known by its name
+        if type(exc).__name__ != "NoConsoleScreenBufferError":
+            raise
+        print(NO_CONSOLE, file=sys.stderr)
+        return 2
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -1177,7 +1191,9 @@ def _dir_bytes(path: Path) -> int:
             return path.stat().st_size
         except OSError:
             return 0
-    for root, _, files in os.walk(path):
+    for root, children, files in os.walk(path):
+        if sys.platform == "win32":
+            children[:] = [d for d in children if not safepath.is_link(Path(root) / d)]
         for name in files:
             try:
                 total += (Path(root) / name).stat().st_size

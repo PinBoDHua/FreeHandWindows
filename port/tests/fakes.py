@@ -23,6 +23,14 @@ PROMPT = PKG / "prompt.md"
 TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
 
 
+def stand_in_editor(tmp_path: Path, body: str = "") -> str:
+    """A $VISUAL that runs *body* (Python; `path` is the file it was given) where a person's editor would open: a
+    script for the test's own Python, so it starts on Windows as it does anywhere else."""
+    script = tmp_path / f"editor-{len(list(tmp_path.glob('editor-*.py')))}.py"
+    script.write_text("import sys\npath = sys.argv[-1]\n" + body + "\n", encoding="utf-8")
+    return f'"{sys.executable}" "{script}"'
+
+
 def load_runtime(session: Path):
     os.environ["FREEHAND_SESSION"] = str(session)
     spec = importlib.util.spec_from_file_location("freehand_runtime_under_test", RUNTIME / "agent.py")

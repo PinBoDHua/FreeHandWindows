@@ -423,3 +423,17 @@ def test_enter_completes_an_inline_skill_without_sending_the_message(tmp_path, i
         drv.quit()
     finally:
         srv.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a native Windows path")
+@pytest.mark.parametrize("quote", ["", '"'])
+def test_a_native_windows_path_names_an_image(tmp_path, quote):
+    (tmp_path / "Pictures").mkdir()
+    path = tmp_path / "Pictures" / "shot.png"
+    path.write_bytes(PNG)
+    assert "\\" in str(path)
+    spelling = quote + str(path) + quote
+    images, problems = inputs.find_images(f"what is in {spelling}?", tmp_path)
+    assert [p for p, _ in images] == [path] and problems == []
+    assert inputs.image_path(spelling, tmp_path) == path
+    assert inputs.image_path(r"Pictures\shot.png", tmp_path) == path     # relative, as Explorer's address bar shows

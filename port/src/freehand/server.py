@@ -288,16 +288,24 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
     target = browser_url if action == "browser" else str(path)
     if action == "editor":
         apps = {"code": "Visual Studio Code", "cursor": "Cursor", "windsurf": "Windsurf", "zed": "Zed"}
-        # GUI installations on macOS need not install the optional shell command.
-        try:
-            args = (["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin"
-                    else [host.resolve_program(editor, cwd), str(path)])
-        except OSError:
-            raise ApiError(409, f"Could not find {apps[editor]}. Check that it is installed and on PATH.") from None
+        if sys.platform == "win32":
+            try:
+                args = workbench.windows_editor_command(editor, path, cwd=cwd)
+            except workbench.WorkbenchError as exc:
+                raise ApiError(exc.status, str(exc)) from None
+        else:
+            # GUI installations on macOS need not install the optional shell command.
+            try:
+                args = (["/usr/bin/open", "-a", apps[editor], str(path)] if sys.platform == "darwin"
+                        else [host.resolve_program(editor, cwd), str(path)])
+            except OSError:
+                raise ApiError(409, f"Could not find {apps[editor]}. Check that it is installed and on PATH.") from None
     elif sys.platform == "darwin":
         args = ["/usr/bin/open", *({"reveal": ["-R"], "preview": ["-a", "Preview"]}.get(action, [])), target]
     elif sys.platform == "win32":
-        args = [str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe"), "/select,", str(path)]
+        # One command line, as Explorer reads it: after "/select, " with a space it opens Documents instead.
+        explorer = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "explorer.exe")
+        args = f'"{explorer}" /select,"{path}"' 
     else:
         args = ["xdg-open", str(path.parent) if action == "reveal" else target]
     try:
@@ -631,6 +639,27 @@ class Hub:
         projects = self.projects(cwd, limit=10**6, found=self.listed_sessions(found))
         return [{"path": p["path"], "name": p["name"], "count": p["count"]}
                 for p in projects if needle in p["name"].lower() and not p["missing"]][:10]
+
+    def sidebar(self, query: dict[str, str]) -> dict[str, Any]:
+        """Page one list independently of the polled overview. Filter before slicing, even for older titles."""
+        kind = query.get("kind")
+        needle = query.get("q", "").strip().casefold()
+        if kind == "projects":
+            projects = self.projects(self.location(query), limit=10**6)
+            rows = [{k: p[k] for k in ("name", "path", "count", "missing", "archived")} for p in projects]
+        elif kind == "conversations" or (kind == "sessions" and query.get("path")):
+            project = query["path"] if kind == "sessions" else None
+            rows = [self.row(s) for s in self.listed_sessions() if s.get("interactive") and not s.get("archived")
+                    and session.project_path(s) == project]
+            rows.sort(key=lambda r: not r["pinned"])
+        else:
+            raise ApiError(400, "Choose a sidebar list.")
+        key = "name" if kind == "projects" else "title"
+        matches = [r for r in rows if needle in r[key].casefold()] if needle else rows
+        offset = int(query["offset"]) if query.get("offset", "").isdecimal() else 0
+        pages = int(query["pages"]) if query.get("pages", "").isdecimal() else 1
+        page = matches[offset:offset + max(pages, 1) * MAX_LISTED]
+        return {"rows": page, "total": len(rows), "matches": len(matches)}
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
         found = self.listed_sessions()
@@ -1032,26 +1061,25 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- replies -------------------------------------------------------------------------------------------------- #
     def _drain_body(self) -> None:
-        """Read a body the answer did not consume, so the close is a FIN rather than a reset that can reach the client
-        before the answer (Windows resets a connection closed with unread input). Bounded and time-limited: a refused
-        request need not be honest."""
+        """Read a bounded amount of a body the answer did not consume, so the close is a FIN rather than a reset that
+        can reach the client before the answer (Windows resets a connection closed with unread input). Bounded and
+        time-limited: a refused request need not be honest."""
         if getattr(self, "_body_read", False):
             return
         try:
-            length = int((self.headers.get("Content-Length") or "0").strip())
-        except ValueError:
-            return
-        if not 0 < length <= BODY_MAX:
-            return
-        previous = self.connection.gettimeout()
-        try:
-            self.connection.settimeout(1.0)
-            self.rfile.read(length)
+            left = min(int(self.headers.get("Content-Length", "0")), 64 * 1024)
+            deadline = time.monotonic() + 0.25
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(left)
+                if not chunk:
+                    break
+                left -= len(chunk)
         except (OSError, ValueError):
-            pass
-        finally:
-            with contextlib.suppress(OSError, ValueError):
-                self.connection.settimeout(previous)
+            pass  # Invalid length, timeout or peer already gone. This connection will not be reused.
 
     def reply_headers(self, status: int, length: int, content_type: str,
                       headers: dict[str, str] | None = None) -> None:
@@ -1237,6 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001  (no key, no network, a service without a model list)
                 code, message = connections.discovery_error(exc)
                 raise ApiError(502, message, code="discovery_" + code) from None
+        elif parts == ["api", "sidebar"]:
+            self.json(hub.sidebar(query))
         elif parts == ["api", "archived"]:            # a project's archived sessions, which the list leaves out
             project = None if query.get("no_project") == "1" else str(query.get("path") or "")
             self.json({"hits": [hub.row(s) for s in session.all_sessions()

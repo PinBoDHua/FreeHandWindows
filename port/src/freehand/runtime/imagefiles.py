@@ -4,12 +4,16 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import os
 import re
 import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    from . import host
+except ImportError:  # standalone runtime
+    import host  # noqa: E402
 
 
 PREFIX = "freehand-image:"
@@ -80,13 +84,15 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
-def local_data(raw: str, workdir: Path, home: Path | None = None, limit: int = MAX_BYTES) -> bytes:
+def _local_path(raw: str) -> str:
     if raw.lower().startswith("file:"):
         url = urllib.parse.urlsplit(raw)
         if url.netloc.lower() not in ("", "localhost") or not url.path.startswith("/"):
             raise ValueError("not a local file URL.")
         raw = urllib.parse.unquote(url.path, errors="strict")
-    if os.name == "nt":
+    if host.IS_WINDOWS and raw.replace("\\", "/").startswith("//"):
+        raise ValueError("not a local file path.")
+    if host.IS_WINDOWS:
         # File URLs carry /C:/... (and Git Bash uses /c/...), neither of which is a native Windows path.
         if re.match(r"^/[a-zA-Z]:[/\\]", raw):
             raw = raw[1:]
@@ -94,11 +100,16 @@ def local_data(raw: str, workdir: Path, home: Path | None = None, limit: int = M
             raw = f"{raw[1]}:{raw[2:]}"
     if "\x00" in raw:
         raise ValueError("local image path contains a NUL byte.")
+    return raw
+
+
+def local_data(raw: str, workdir: Path, home: Path | None = None, limit: int = MAX_BYTES) -> bytes:
+    raw = _local_path(raw)
     path = (workdir / Path(raw).expanduser()).resolve()
     roots = [workdir, Path(tempfile.gettempdir())]
-    if os.name != "nt":
+    if not host.IS_WINDOWS:
         roots.append(Path("/tmp"))
-    if home and not (home / "images").is_symlink():
+    if home and not host.is_link(home / "images"):
         roots.append(home / "images")
     if not any(root.resolve() in path.parents for root in roots):
         raise ValueError("image is outside the working, attachment and temporary directories.")
@@ -108,7 +119,7 @@ def local_data(raw: str, workdir: Path, home: Path | None = None, limit: int = M
 def _store(home: Path, data: bytes) -> str:
     folder = home / DIRECTORY
     folder.mkdir(mode=0o700, exist_ok=True)
-    if folder.is_symlink():
+    if host.is_link(folder):
         raise ValueError("invalid image storage directory.")
     digest = hashlib.sha256(data).hexdigest()
     target = folder / digest
@@ -118,7 +129,7 @@ def _store(home: Path, data: bytes) -> str:
         try:
             with file:
                 file.write(data)
-            os.replace(file.name, target)
+            host.replace_file(file.name, target)
         finally:
             Path(file.name).unlink(missing_ok=True)
     return PREFIX + digest
@@ -211,7 +222,8 @@ def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:
             return encoded[url]
         digest = url[len(PREFIX):]
         folder = agent.h / DIRECTORY
-        if not re.fullmatch("[0-9a-f]{64}", digest) or folder.is_symlink() or (folder / digest).is_symlink():
+        if (not re.fullmatch("[0-9a-f]{64}", digest) or host.is_link(folder)
+                or host.is_link(folder / digest)):
             raise ValueError("invalid image snapshot.")
         data = _read(folder / digest, MAX_BYTES)
         if hashlib.sha256(data).hexdigest() != digest:

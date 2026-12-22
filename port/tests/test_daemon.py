@@ -259,3 +259,48 @@ def test_an_acknowledged_shutdown_that_never_finishes_keeps_the_existing_service
     monkeypatch.setattr(daemon, "_call", lambda *_: {"ok": True})
     monkeypatch.setattr(daemon.subprocess, "Popen", lambda *_a, **_k: pytest.fail("duplicate service"))
     assert daemon.ensure(tmp_path) == {"url": state["url"], "version": "0.1", "reused": True, "stale": True}
+
+
+
+def test_windows_state_is_unpublished_before_its_delete_pending_window(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    path = tmp_path / 'web.json'
+    retired = tmp_path / 'retired.json'
+    path.write_text('{}')
+    monkeypatch.setattr(daemon.host, 'IS_WINDOWS', True)
+    monkeypatch.setattr(daemon, 'read_state', lambda: {'pid': os.getpid()})
+    unlink = Path.unlink
+    observed = []
+
+    def observe(target, **kwargs):
+        observed.append(path.exists())
+        return unlink(target, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', observe)
+    daemon._remove_own_state(path, retired)
+    assert observed == [False] and not retired.exists()
+
+
+
+def test_busy_windows_state_is_rechecked_before_removal(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    path = tmp_path / 'web.json'
+    retired = tmp_path / 'retired.json'
+    path.write_text('{}')
+    monkeypatch.setattr(daemon.host, 'IS_WINDOWS', True)
+    owner = os.getpid()
+    monkeypatch.setattr(daemon, 'read_state', lambda: {'pid': owner})
+    replace = Path.replace
+
+    def busy(target, destination):
+        nonlocal owner
+        if owner == os.getpid():
+            owner += 1
+            raise PermissionError('file in use')
+        return replace(target, destination)
+
+    monkeypatch.setattr(Path, 'replace', busy)
+    daemon._remove_own_state(path, retired)
+    assert path.exists() and not retired.exists()

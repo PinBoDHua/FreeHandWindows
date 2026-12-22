@@ -306,3 +306,19 @@ def test_undo_and_rewind_still_restore_ordinary_files(tmp_path):
     assert last["commit"] == commit
     assert (work / "sub" / "victim.txt").read_text() == "inside v1\n" and not (work / "sub" / "added.txt").exists()
     assert (outside / "victim.txt").read_text() == "outside data\n"
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='requires Windows directory junctions')
+def test_junctions_behave_like_directory_links_during_undo_and_cleanup(tmp_path):
+    snaps, work, outside, _ = turn(tmp_path)
+    junction = work / 'linked folder'
+    subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(junction), str(outside)], check=True)
+    try:
+        assert safepath.is_link(junction)
+        with pytest.raises(SnapshotError, match='No files were changed'):
+            snaps._check_restore([('A', 'linked folder/victim.txt')])
+        safepath.remove(work, junction)
+        assert not junction.exists() and (outside / 'victim.txt').read_text() == 'outside data\n'
+    finally:
+        if junction.exists():
+            junction.rmdir()

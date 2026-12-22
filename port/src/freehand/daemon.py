@@ -214,6 +214,29 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
     raise RuntimeError(f"{message}; see {log_path}")
 
 
+def _remove_own_state(path: Path, tmp: Path) -> None:
+    for attempt in range(40):
+        current = read_state()
+        if not current or current.get("pid") != os.getpid():
+            return
+        if not host.IS_WINDOWS:
+            path.unlink(missing_ok=True)
+            return
+        # An open handle can leave a deleted name inaccessible on Windows. Retire the published name
+        # before unlinking. If a reader blocked the rename, recheck ownership before trying again.
+        try:
+            path.replace(tmp)
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.025)
+        else:
+            tmp.unlink(missing_ok=True)
+            return
+
+
 def serve(cwd: Path) -> int:
     """Run as the background server: say where in web.json (readable by this account only), end when idle."""
     lock = host.FileLock(service_lock_path(), blocking=False)
@@ -263,7 +286,5 @@ def _serve_locked(cwd: Path) -> int:
                 c.worker.join(15)
         hub.wait_snapshots(15)                     # a finished text reply may still be writing its checkpoint
         httpd.server_close()
-        current = read_state()
-        if current and current.get("pid") == os.getpid():
-            path.unlink(missing_ok=True)
+        _remove_own_state(path, tmp)
     return 0

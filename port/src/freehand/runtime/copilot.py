@@ -221,7 +221,10 @@ class Bridge:
                 job.close()
         for pipe in (proc.stdin, proc.stdout):
             if pipe:
-                pipe.close()
+                try:
+                    pipe.close()
+                except (OSError, ValueError):   # a request the stopped adapter never read cannot be flushed
+                    pass
 
 
 def invoke(operation: str, *, notify: Callable[[dict[str, Any]], Any] | None = None,

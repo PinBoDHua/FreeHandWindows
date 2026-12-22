@@ -889,8 +889,12 @@ class Agent:
                 pass
         elif resp is not None:
             try:
-                resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)   # unblocks a read that is waiting on the network
+                sock = resp.fp.raw._sock
             except Exception:  # noqa: BLE001
+                sock = None
+            if sock is not None:
+                _host.abort_socket(sock)                       # unblocks a read that is waiting on the network
+            else:
                 try:
                     resp.close()
                 except Exception:  # noqa: BLE001
@@ -1294,7 +1298,7 @@ class Agent:
 
     def _read_transcript(self) -> bytes | None:
         try:
-            return (self.h / "transcript.json").read_bytes()
+            return _host.read_bytes_retry(self.h / "transcript.json")
         except FileNotFoundError:
             return None
 
@@ -1314,7 +1318,7 @@ class Agent:
             self.transcript_sha = digest or sha(raw)
         except (ValueError, KeyError):
             good = self.state_dir / "transcript.last_good.json"
-            self.items = self._transcript_items(good.read_bytes())
+            self.items = self._transcript_items(_host.read_bytes_retry(good))
             self.transcript_sha = ""
         self.saved_len = len(self.items)
         if self.edited_pending and self.transcript_sha and self.transcript_sha == meta.get("transcript_sha"):
@@ -1860,12 +1864,12 @@ class Agent:
         deadline = time.monotonic() + timeout
         interval = self.cfg.get("cache_keepalive_s")
         if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
-            return p.wait(timeout=timeout)
+            return _host.wait(p, timeout=timeout)
         rates = self._rates(self.meta["last_context_tokens"])
         read = float(rates.get("cached_input") or 0)
         write = float(rates.get("cache_write", rates.get("input")) or 0)
         if not 0 < read < write:
-            return p.wait(timeout=timeout)
+            return _host.wait(p, timeout=timeout)
         # A refresh is only useful while its cost is less than the write it can save.
         cap = self.cfg.get("cache_keepalive_max")
         stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
@@ -1875,7 +1879,7 @@ class Agent:
             if not self._last_wire or due >= deadline - time.monotonic():
                 break
             try:
-                return p.wait(timeout=due)
+                return _host.wait(p, timeout=due)
             except subprocess.TimeoutExpired:
                 pass
             after = self.meta["cost_usd"] + self._last_cache_tokens * read
@@ -1890,7 +1894,7 @@ class Agent:
             except Exception as exc:  # noqa: BLE001 -- even failure to start the worker must not abandon the process
                 self._last_wire = None
                 self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
-        return p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return _host.wait(p, timeout=max(0.0, deadline - time.monotonic()))
 
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
@@ -2157,7 +2161,7 @@ class Agent:
                                      "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    self.items = json.loads(_host.read_text_retry(last_good))["items"]
                     # Only roll back the edited history. New user turns and steering may include images.
                     self.items.extend(self._unbacked_inputs)
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"

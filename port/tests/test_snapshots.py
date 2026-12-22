@@ -380,6 +380,8 @@ def test_sessions_in_one_folder_share_one_store_and_a_repository_lends_its_objec
     work = tmp_path / "repo"
     work.mkdir()
     git(work, "init", "-q")
+    # The project stores its files as they are, so the snapshot's exact-byte blobs can be borrowed.
+    git(work, "config", "core.autocrlf", "false")
     for k in range(20):
         (work / f"f{k}.py").write_text(f"print({k})\n" * 50)
     git(work, "add", "-A")
@@ -641,3 +643,85 @@ def test_reading_changes_never_commits_and_finish_records_one_durable_boundary(t
     snaps._git("gc", "--prune=now")
     assert snaps.undo(require_end=True)[1] == [("A", "new.txt")]
     assert (work / "later.txt").read_text() == "user"
+
+
+@pytest.mark.parametrize('ending,keep', [(b'\n', False), (b'\r\n', True)])
+def test_undo_preserves_line_endings_with_git_for_windows_defaults(tmp_path, monkeypatch, ending, keep):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    (tmp_path / '.gitconfig').write_text('[core]\n\tautocrlf = true\n')
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    file = work / 'notes.txt'
+    original = ending.join([b'one', b'two', b'three', b'four', b'five', b'six', b''])
+    file.write_bytes(original)
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    file.write_bytes(original.replace(b'one', b'ONE'))
+    snaps.finish(start, snaps.diff(start, max_chars=0)['to'])
+    if keep:
+        file.write_bytes(file.read_bytes().replace(b'six', b'SIX'))
+    snaps.restore_to(start, require_end=True)
+    assert file.read_bytes() == (original.replace(b'six', b'SIX') if keep else original)
+
+
+def test_windows_roots_disable_undo():
+    from pathlib import PureWindowsPath
+    from freehand.snapshots import _at_root
+    assert _at_root(PureWindowsPath('D:/'))
+    assert _at_root(PureWindowsPath('//server/share/'))
+    assert not _at_root(PureWindowsPath('D:/projects'))
+
+
+def test_checkout_batches_are_planned_before_removing_files(tmp_path, monkeypatch):
+    from freehand import gitpaths
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    files = [work / ('demo ' + 'x' * 60 + str(n)) for n in range(12)]
+    for f in files:
+        f.write_bytes(b'old')
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    for f in files:
+        f.write_bytes(b'new')
+    added = work / 'added'
+    added.write_bytes(b'demo')
+    snaps.finish(start, snaps.diff(start, max_chars=0)['to'])
+    run = subprocess.run
+    lengths = []
+
+    def limit(argv, **kwargs):
+        if 'checkout' in argv:
+            lengths.append(len(subprocess.list2cmdline(argv).encode('utf-16-le')) // 2 + 1)
+            assert lengths[-1] <= gitpaths.LIMIT
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', limit)
+    monkeypatch.setattr(gitpaths, 'LIMIT', 10)
+    with pytest.raises(SnapshotError, match='too long'):
+        snaps.restore(start)
+    assert added.exists() and all(f.read_bytes() == b'new' for f in files)
+    monkeypatch.setattr(gitpaths, 'LIMIT', 1000)
+    snaps.restore_to(start, require_end=True)
+    assert len(lengths) > 1 and not added.exists() and all(f.read_bytes() == b'old' for f in files)
+
+
+def test_diff_counts_edits_without_hiding_line_endings_only_changes(tmp_path):
+    work, sess = tmp_path / 'project', tmp_path / 'session'
+    work.mkdir()
+    sess.mkdir()
+    file = work / 'notes.txt'
+    file.write_bytes(b'old\r\nunchanged\r\n')
+    snaps = Snapshots(sess, work)
+    start = snaps.checkpoint('edit')
+    file.write_bytes(b'new\nunchanged\n')
+    result = snaps.diff(start)
+    row, = result['files']
+    assert (row['added'], row['deleted']) == (1, 1)
+    assert ' unchanged\n' in result['patch'] and '-unchanged' not in result['patch']
+    file.write_bytes(b'old\nunchanged\n')
+    result = snaps.diff(start)
+    assert result['files'][0]['path'] == 'notes.txt' and '-unchanged' in result['patch']
+    snaps.undo()
+    assert file.read_bytes() == b'old\r\nunchanged\r\n'

@@ -934,6 +934,8 @@ class InputArea:
         self.cleared = self.buffer.text
         self.buffer.history.append_string(self.buffer.text)
         self.buffer.reset()
+        # reset() leaves the history to be read back at the next repaint; ↑ can arrive before that, on Windows often
+        self.buffer.load_history_if_not_yet_loaded()
         self.flash("Cleared · ↑ brings it back", 2.0)
 
     def give_back(self, text: str) -> None:
