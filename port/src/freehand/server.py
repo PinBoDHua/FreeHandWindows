@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from freehand import (__version__, attachments, builtins as builtin_catalog, connections, export, mcp,
-                      modelicons, session, ui, usercommands, workbench)
+                      modelicons, session, supervisor, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history
 from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
@@ -374,6 +374,7 @@ class Hub:
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
+        self.supervisor = supervisor.Supervisor(self)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
@@ -409,7 +410,7 @@ class Hub:
             return any(c.busy for c in self.controllers.values())
 
     def has_active_work(self) -> bool:
-        return (self.busy() or self.snapshots_running()
+        return (self.busy() or self.snapshots_running() or self.supervisor.working()
                 or self.workbench.terminals_running())
 
     def snapshots_running(self) -> bool:
@@ -1244,6 +1245,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, script.encode(), "text/javascript; charset=utf-8")
         elif len(parts) == 3 and parts[:2] == ["api", "workbench"]:
             self.json(hub.workbench.get(parts[2], query))
+        elif parts == ["api", "supervisor", "state"]:
+            self.json(hub.supervisor.snapshot(query.get("since")))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "pdf":
             self.reply_file(linked_file(hub.controller(parts[2]), query.get("path", "")), pdf=True)
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
@@ -1481,6 +1484,15 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(exc, workbench.WorkbenchError):
                     raise
                 raise workbench.WorkbenchError(str(exc)) from None
+        if len(parts) == 3 and parts[:2] == ["api", "supervisor"]:
+            try:
+                if parts[2] == "chat":
+                    return hub.supervisor.chat(data.get("text"))
+                if parts[2] == "act":
+                    return hub.supervisor.act(data)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            raise ApiError(404, "Not found.")
         if parts == ["api", "shutdown"]:             # a background server being replaced by a newer build
             if hub.on_shutdown is None:
                 raise ApiError(404, "Not found.")
@@ -1676,6 +1688,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
 
     def close_workbench() -> None:
         hub._watch_stop.set()
+        hub.supervisor.close()
         for controller in hub.loaded_controllers():
             controller.closed = True
             controller.suggestions.cancel()

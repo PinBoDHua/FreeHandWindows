@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/workbench.css">
 <link rel="stylesheet" href="/panels.css">
+<link rel="stylesheet" href="/supervisor.css">
 <link rel="stylesheet" href="/file-icons.css">
 </head>
 <body>
@@ -36,6 +37,11 @@
         <span>Activity</span>
         <span class="badge running" role="img" hidden></span>
         <span class="badge unread" role="img" hidden></span>
+      </button>
+      <button id="supervisor" class="nav-action" type="button"
+              title="Supervisor: a second model that watches your sessions and alerts you to trouble">
+        <span>Supervisor</span>
+        <span class="badge" role="img" hidden></span>
       </button>
     </nav>
     <label class="find" hidden><span class="sr">Search sessions</span>
@@ -150,6 +156,7 @@
                 title="Keys and commands"><span>Keys and commands</span></button>
       </div>
     </div>
+    <section id="supervisor-view" hidden aria-label="Supervisor"></section>
   </main>
 
   <div id="scrim"></div>
@@ -173,5 +180,6 @@
 <script src="/workbench.js"></script>
 <script src="/terminal.js"></script>
 <script src="/panels.js"></script>
+<script src="/supervisor.js"></script>
 </body>
 </html>
