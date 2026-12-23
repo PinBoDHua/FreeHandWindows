@@ -1098,6 +1098,7 @@ function toolDescription(args) {
 }
 
 function liveDescription() {
+  if (view.state?.questions?.some((q) => q.wait)) return "Waiting for your answer";
   return toolDescription(view.tool?.args) || view.workDescription;
 }
 
@@ -1117,7 +1118,9 @@ function addTool(name, args) {
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
   else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
-  else cmd.textContent = `${name} ${JSON.stringify(args)}`;
+  else if (name === "request_user_input") {
+    cmd.textContent = Array.isArray(args?.questions) ? args.questions.map((q) => q?.title).join(" · ") : "Question";
+  } else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
   box.append(summary);
@@ -2035,6 +2038,7 @@ function showEvent(ev) {
       notice("Queued messages were not sent; they are back in the input.");
       break;
     }
+    case "questions_changed":
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
       break;
@@ -3015,10 +3019,152 @@ function setStopping(on) {
   drawStopping();
 }
 const newConversationTitle = () => document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation";
+
+function questionPage(q, index) {
+  const body = el("fieldset", "question-body"), options = q.options || [];
+  const custom = el("input", "custom-answer");
+  body.append(el("legend", "sr raw", q.title));
+  if (options.length >= 4) body.classList.add(options.length === 4 ? "four" : "many");
+  const radios = options.map((text, i) => {
+    const label = el("label", "answer-choice raw"), radio = el("input", "sr");
+    radio.type = "radio";
+    radio.name = `question-${index}`;
+    radio.value = text;
+    radio.onchange = () => { custom.value = ""; };
+    label.title = text;
+    label.append(radio, el("span", "answer-number", i + 1), el("span", "answer-text", text), icon("check"));
+    body.append(label);
+    return radio;
+  });
+  const other = el("label", "answer-choice custom");
+  custom.placeholder = options.length ? "Something else…" : "Type your answer…";
+  custom.setAttribute("aria-label", custom.placeholder);
+  other.append(el("span", "answer-number", options.length ? options.length + 1 : ""), custom, icon("check"));
+  body.append(other);
+  custom.oninput = () => { for (const radio of radios) radio.checked = false; };
+  const read = () => radios.find((radio) => radio.checked)?.value || custom.value.trim();
+  return { body, read, title: q.title };
+}
+
+function questionForm(request, expanded) {
+  const form = el("form", "question-card"), bar = el("div", "question-actions");
+  form.dataset.id = request.id;
+  form.autocomplete = "off";
+  const pages = request.questions.map(questionPage), count = pages.length;
+  const header = el("div", "question-head"), toggle = el("button", "question-toggle");
+  const title = el("span", "question-title raw"), preview = el("span", "answer-preview raw");
+  toggle.type = "button";
+  toggle.append(el("span", "answer-mark"), title, preview, icon("down"));
+  header.append(toggle);
+  const pager = el("div", "question-pager"), position = el("span");
+  const prev = el("button", "icon"), next = el("button", "icon");
+  if (count > 1) {
+    for (const [button, step, label] of [[prev, -1, "Previous question"], [next, 1, "Go to next question"]]) {
+      button.type = "button";
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.append(icon(step < 0 ? "back" : "chev"));
+      button.onclick = () => move(step);
+    }
+    pager.append(prev, position, next);
+    header.append(pager);
+  }
+  const note = el("span", "question-label"), skip = el("button", "quiet", count > 1 ? "Skip all" : "Skip");
+  const submit = el("button", "btn ink"), advance = el("span", "", "Next");
+  const sendLabel = el("span", "", count > 1 ? "Send answers" : "Send answer");
+  advance.append(icon("chev"));
+  submit.append(advance, sendLabel);
+  skip.type = "button";
+  submit.type = "submit";
+  bar.append(note, skip, submit);
+  form.append(header, ...pages.map((p) => p.body), bar);
+  let active = 0, open = expanded;
+  function update() {
+    const current = pages[active], last = active === count - 1;
+    form.classList.toggle("collapsed", !open);
+    bar.hidden = pager.hidden = !open;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.title = open ? "Hide question" : current.title;
+    if (title.textContent !== current.title) title.textContent = current.title;
+    const value = open ? "" : current.read();
+    if (preview.textContent !== value) preview.textContent = value;
+    pages.forEach((p, i) => { p.body.hidden = !open || active !== i; });
+    if (count > 1) {
+      position.textContent = `${active + 1} / ${count}`;
+      prev.disabled = skip.disabled || active === 0;
+      next.disabled = skip.disabled || last;
+    }
+    advance.hidden = last;
+    sendLabel.hidden = !last;
+    submit.disabled = skip.disabled || !(last ? pages.every((p) => p.read()) : current.read());
+    if (count > 1) note.textContent = "";
+    else if (request.wait) note.textContent = "Waiting for your answer.";
+    else note.textContent = view.state?.busy ? "Still working. Answer when you can." : "Answer to continue from here.";
+  }
+  function move(step) {
+    if (skip.disabled || !pages[active + step]) return;
+    active += step;
+    update();
+    // Never focus an answer field on arrival or open the phone keyboard just to turn a page.
+    toggle.focus({ preventScroll: true });
+    header.scrollIntoView({ block: "nearest" });
+  }
+  toggle.onclick = () => { open = !open; update(); };
+  form.onkeydown = (event) => {
+    if (composing(event) || !open) return;
+    if (event.key === "Enter" && event.target.matches("input")) {
+      event.preventDefault();
+      if (!submit.disabled) form.requestSubmit(submit);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      toggle.click();
+      toggle.focus();
+    }
+  };
+  form.refreshQuestion = update;
+  form.oninput = update;
+  async function respond(values) {
+    if (skip.disabled) return;
+    const sid = view.session;
+    skip.disabled = submit.disabled = true;
+    try {
+      await api(at("answer"), { id: request.id, answers: values });
+    } catch (err) {
+      skip.disabled = false;
+      update();
+      if (view.session === sid) notice(err.message);
+    }
+  }
+  skip.onclick = () => respond(null);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (submit.disabled || !open) return;
+    if (active < count - 1) move(1);
+    else respond(pages.map((p) => p.read()));
+  };
+  update();
+  return form;
+}
+
+// Keep the same controls through SSE updates: a question must not steal focus or replace a draft.
+function syncQuestions(state) {
+  const box = $("questions"), requests = state?.questions || [];
+  box.hidden = !requests.length;
+  for (const form of [...box.children]) {
+    if (!requests.some((q) => q.id === form.dataset.id)) form.remove();
+  }
+  requests.forEach((request, index) => {
+    const current = box.children[index];
+    if (current?.dataset.id === request.id) current.refreshQuestion();
+    else box.insertBefore(questionForm(request, !index && !matchMedia("(max-width: 600px)").matches), current || null);
+  });
+}
+
 function setState(state) {
   view.state = state;
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
+  syncQuestions(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
@@ -3688,7 +3834,13 @@ function sessionRow(s, meta) {
     name.prepend(pin);
   }
   // the dot already says a conversation is working: the row keeps its time rather than repeating it in words
-  row.append(name, el("span", "meta", s.archived ? `archived · ${meta}` : meta), more);
+  const info = el("span", "meta", s.archived ? `archived · ${meta}` : meta);
+  if (s.question_count && s.id !== view.session) {
+    info.textContent = `${s.question_count} ?`;
+    info.title = "Questions for you";
+    info.classList.add("question-label");
+  }
+  row.append(name, info, more);
   const open = async () => {
     $("app").classList.remove("nav");
     drawSideButtons();

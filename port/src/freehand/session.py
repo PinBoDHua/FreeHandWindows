@@ -290,6 +290,18 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     return changed
 
 
+def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    """Apply --model and --effort to a resumed session's config for this run. A new model brings its own context
+    window and output limits, as /model and a new session give it, so the context meter and compaction follow the
+    model in use rather than the one the session was saved with."""
+    if not overrides:
+        return
+    if "model" in overrides:
+        config.update(model_changes({**config, **overrides}, str(overrides["model"])))
+    # Only inherited settings should be fitted to the model, not an explicit --effort.
+    config.update(overrides)
+
+
 @contextlib.contextmanager
 def edit_settings() -> Iterator[dict[str, Any]]:
     """Read and update the current settings as one transaction across CLI and Web processes."""
@@ -334,15 +346,23 @@ def _select_model(config: dict[str, Any], model: str) -> dict[str, Any]:
 
 
 def apply_resume_overrides(agent: Agent, overrides: dict[str, Any] | None) -> None:
-    """Publish the selected route and fitted effort together, without changing new-session defaults."""
-    if not overrides or not ({"model", "reasoning_effort"} & overrides.keys()):
+    """Override the model or reasoning effort for a resumed session of this run, without changing saved
+    defaults. A model that the gateway routes to another API moves the session to it (the transcript is converted),
+    since a converted transcript cannot be read under the old provider; every other override stays in memory."""
+    relevant = {k: v for k, v in (overrides or {}).items() if k in ("model", "reasoning_effort")}
+    if not relevant:
         return
-    with edit(agent):
-        changes = _select_model(agent.cfg, overrides["model"]) if "model" in overrides else {}
-        if "reasoning_effort" in overrides:
-            efforts = model_efforts({**agent.cfg, **changes})
-            changes["reasoning_effort"] = fit_effort(overrides["reasoning_effort"], efforts)
-        agent.change_settings(changes)
+    route = gateway_route(str(relevant["model"]), agent.cfg["gateway"]) if (
+        "model" in relevant and agent.cfg.get("gateway")) else None
+    if route and route["provider"] != agent.provider.name:
+        with edit(agent):
+            changes = _select_model(agent.cfg, relevant["model"])
+            if "reasoning_effort" in relevant:
+                efforts = model_efforts({**agent.cfg, **changes})
+                changes["reasoning_effort"] = fit_effort(relevant["reasoning_effort"], efforts)
+            agent.change_settings(changes)
+        return
+    apply_run_overrides(agent.cfg, relevant)
 
 
 def configure_session(agent: Agent, key: str, value: Any, *, expected: dict[str, Any] | None = None) -> None:
@@ -1287,7 +1307,11 @@ def project_files(cwd: Path) -> list[Path]:
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
-    fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    try:
+        fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    except SettingsError:
+        # An unreadable setting may have disabled optional instructions. AGENTS.md still applies.
+        fallbacks = []
     if not isinstance(fallbacks, list):
         fallbacks = INSTRUCTION_FALLBACKS
     names = ["AGENTS.md"]

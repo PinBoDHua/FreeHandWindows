@@ -39,8 +39,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
-                      style, tui, turns, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
+                      session, style, tui, turns, usercommands)
 from freehand.runtime import auth, host, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -654,6 +654,8 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
+        if self.tool and self.tool[0] == "request_user_input":
+            return "Asking a question"
         if self.tool and self.tool[0] == "bash":
             return "Running"
         if self.retrying:
@@ -1034,6 +1036,9 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        if name == "request_user_input":
+            self.end_group()
+            return
         if self.live and name == "bash":
             g = self.group
             if g is None:
@@ -1057,6 +1062,11 @@ class Renderer:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.tool_encoding, self.heard = None, None, True
+        if name == "request_user_input":
+            status, detail = questions.receipt(result)
+            if status != "Asked":
+                self.notice(detail, "dim" if status else "err")
+            return
         if name == "bash" and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
@@ -1247,6 +1257,8 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+        elif k == "request_user_input" and entry.get("result"):
+            self.tool_end(k, entry["args"], entry["result"]["result"])
         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
@@ -1337,6 +1349,7 @@ class Interactive:
         self.turn_t0 = 0.0
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
+        self.question_boxes: dict[Path, questions.Questions] = {}
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1365,6 +1378,10 @@ class Interactive:
     def open(self, session_dir: Path) -> None:
         cwd = session_workdir(session_dir)
         agent = Agent(session_dir)
+        if session_dir not in self.question_boxes:
+            self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
+        self.questions = self.question_boxes[session_dir]
+        agent.user_input = self.questions
         agent.log_to_stderr = False
         agent.login_hint = "/login"
         agent.observer = self.observe
@@ -1552,8 +1569,9 @@ class Interactive:
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
-            self.refresh()
             self.agent.cancel()
+            self.questions.clear()
+            self.refresh()
 
     def _wait_snapshot(self) -> None:
         while True:
@@ -1988,6 +2006,15 @@ class Interactive:
                 for c in commands}
         return {**COMMANDS, **mine}
 
+    def send_answer(self, text: str) -> None:
+        # The answer is literal user text, not a slash command, shell command or file mention.
+        if self.busy:
+            self.queued.append(text)
+            self.agent.queue_message(text)
+        else:
+            self.renderer.user(text)
+            self.start_turn(text)
+
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
@@ -1995,7 +2022,14 @@ class Interactive:
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
 
+        def finish() -> None:
+            self.return_pending()
+            self.stopping = False
+            self.renderer.close_line()
+            self.busy = False
+
         def work() -> None:
+            finished = False
             try:
                 message: str | None = text
                 attached = images or []
@@ -2005,17 +2039,17 @@ class Interactive:
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
-                        if leftovers:
-                            self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(message)
+                        if not leftovers:
+                            finished = True
+                            finish()
+                            return
+                        self.queued.clear()
+                    message = "\n\n".join(leftovers)
+                    self.renderer.user(message)
             finally:
-                with self.queue_lock:
-                    self.return_pending()
-                    self.stopping = False
-                    self.renderer.close_line()
-                    self.busy = False
+                if not finished:
+                    with self.queue_lock:
+                        finish()
                 self.refresh()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
@@ -2290,6 +2324,7 @@ class Interactive:
                 if "conversation" in what and cut is not None:
                     self.agent.items = self.agent.items[:cut]
                     self.agent.save_transcript()
+                    self.questions.clear()
                     self.agent.journal("rewind", users=pick)
                     self.agent.save_meta()
                     self.save_messages(records[:max(pick - offset, 0)])

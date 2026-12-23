@@ -499,7 +499,7 @@ class Hub:
                 if not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
                 controller = self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd),
-                                                                  sequence=self._sequence)
+                                                                  sequence=self._sequence, user_input=True)
             self.controllers.move_to_end(sid)
             held = getattr(self._requests, "controllers", None)
             if held is not None and controller not in held:
@@ -574,6 +574,7 @@ class Hub:
                 "project": Path(folder).name if folder else "No project",
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
+                "question_count": sum(len(q["questions"]) for q in c.questions.snapshot()) if c else 0,
                 "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
@@ -1636,6 +1637,11 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if action == "interrupt":
                 c.interrupt()
+                return {"ok": True}
+            if action == "answer":
+                if "answers" not in data:
+                    raise ControlError("An answer or explicit skip is required.")
+                c.answer(str(data.get("id") or ""), data["answers"])
                 return {"ok": True}
             if action == "unqueue":
                 c.unqueue(str(data.get("text") or ""), queue_id=str(data.get("queue_id") or ""))
