@@ -2176,10 +2176,9 @@ class Studio:
                     raise ValueError("after must be a list of indexes of earlier tasks in this plan")
                 after: list[int] = []
                 for value in raw_after:
-                    try:
-                        index = int(value)
-                    except (TypeError, ValueError):
-                        raise ValueError(f"after contains a non-integer: {value!r}") from None
+                    if type(value) is not int:
+                        raise ValueError(f"after contains a non-integer: {value!r}")
+                    index = value
                     if index < 0 or index >= len(tasks):
                         raise ValueError(f"after index {index} must point to an earlier task in this plan "
                                          f"(there are {len(tasks)} earlier task(s))")

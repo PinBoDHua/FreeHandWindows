@@ -319,3 +319,13 @@ def test_reset_worker_starts_a_fresh_session_on_the_next_task(client, tmp_path, 
     finally:
         close_studio(client)
         srv.close()
+
+
+def test_propose_rejects_non_integer_after_index(client):
+    sup = client.hub.studio
+    for bad in (True, 1.9, "1"):
+        with pytest.raises(ValueError, match="after contains a non-integer"):
+            sup._tool_propose({"tasks": [{"title": "A"}, {"title": "B", "after": [bad]}]})
+    assert sup.act({"action": "prefs", "plan_approval": False})["ok"] is True
+    ok = json.loads(sup._tool_propose({"tasks": [{"title": "A"}, {"title": "B", "after": [0]}]}))
+    assert ok["ok"] is True and ok["created"] == ["T1", "T2"]
