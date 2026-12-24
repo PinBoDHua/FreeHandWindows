@@ -10,7 +10,8 @@
   const desktop = window.freehandDesktop || null;
   const ui = {};
   let data = null, lastRev = "", open = false, inFlight = false, kick = false, timer = 0;
-  let keys = {}, sending = false, tab = "", settingsDirty = {};
+  let keys = {}, sending = false, tab = "", settingsDirty = {}, boardView = "board", chatMode = "lead",
+    editOpen = "";
   let connections = null, connectionsLoading = false;
   const knownApprovals = new Set(), knownAlerts = new Set();
   const ROLE_LABELS = [["supervisor", "Supervisor", "监工"], ["lead", "Lead", "总负责人"],
@@ -28,7 +29,10 @@
   const TASK_STATES = { todo: ["todo", "待办"], doing: ["working", "进行中"], review: ["to review", "待验收"],
     done: ["done", "已完成"] };
   const ACTOR = { lead: ["Lead", "总负责人"], secretary: ["Secretary", "秘书"], user: ["You", "你"],
-    studio: ["Studio", "工作室"], supervisor: ["Supervisor", "监工"] };
+    studio: ["Studio", "工作室"], supervisor: ["Supervisor", "监工"], pm: ["Project manager", "项目管理"],
+    subagent: ["Subagent", "子智能体"] };
+  const AGENT_STATES = { queued: ["queued", "排队"], running: ["working", "运行中"], done: ["done", "完成"],
+    failed: ["failed", "失败"] };
 
   const button = (cls, text, fn, title = "") => {
     const b = el("button", cls, text);
@@ -89,10 +93,12 @@
     ui.chipReview = el("span", "stu-chip");
     ui.chipAppr = el("span", "stu-chip");
     ui.chipSec = el("span", "stu-chip");
+    ui.chipSub = el("span", "stu-chip");
+    ui.chipSub.hidden = true;
     ui.chipErr = el("span", "stu-chip warn");
     ui.chipErr.hidden = true;
     ui.chipErr.textContent = tr("error", "有错误");
-    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipErr);
+    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipSub, ui.chipErr);
     const tools = el("div", "stu-tools");
     ui.refresh = button("btn", tr("Refresh", "刷新"), () => act({ action: "refresh" }));
     ui.stop = button("btn danger", tr("Stop", "停止"), () => act({ action: "stop_job" }),
@@ -129,6 +135,24 @@
     const prow = el("div", "stu-progress-row");
     prow.append(ui.progress, ui.percent);
     bh.append(bl, prow);
+    const btabs = el("div", "stu-board-tabs");
+    btabs.setAttribute("role", "tablist");
+    ui.boardTabs = {};
+    for (const [id, en, cn] of [["board", "Board", "看板"], ["worktrees", "Worktrees", "Worktree"],
+      ["graph", "Commits", "提交图"]]) {
+      const b = button("stu-tab stu-board-tab", tr(en, cn), () => {
+        boardView = id;
+        keys.board = "";
+        if (data) drawBoard();
+      });
+      b.dataset.board = id;
+      b.setAttribute("role", "tab");
+      ui.boardTabs[id] = b;
+      btabs.append(b);
+    }
+    bh.append(btabs);
+    ui.gitView = el("div", "stu-gitview");
+    ui.gitView.hidden = true;
     ui.addForm = el("form", "stu-add-form");
     ui.addForm.hidden = true;
     ui.addTitle = el("input", "stu-input");
@@ -161,7 +185,7 @@
     ui.colDone = column("done", tr("Done", "已完成"));
     ui.cols = el("div", "stu-cols");
     ui.cols.append(ui.colTodo.root, ui.colDoing.root, ui.colDone.root);
-    board.append(bh, ui.boardHint, ui.addForm, ui.cols);
+    board.append(bh, ui.boardHint, ui.addForm, ui.cols, ui.gitView);
     mainCol.append(team, board);
 
     const side = el("aside", "stu-side");
@@ -210,16 +234,22 @@
     ui.chipAppr.textContent = tr(`approvals ${(data.approvals || []).length}`, `待审批 ${(data.approvals || []).length}`);
     ui.chipAppr.classList.toggle("warn", (data.approvals || []).length > 0);
     ui.chipSec.textContent = tr(`secretary ${data.settings.secretary_mode}`, `秘书 ${data.settings.secretary_mode}`);
+    const subs = data.subagents || [];
+    const subActive = subs.filter((x) => x.status === "running" || x.status === "queued").length;
+    ui.chipSub.hidden = subActive === 0;
+    ui.chipSub.textContent = tr(`subagents ${subActive}`, `子智能体 ${subActive}`);
     ui.chipErr.hidden = !data.last_error;
     if (data.last_error) ui.chipErr.title = data.last_error;
     else ui.chipErr.removeAttribute("title");
     ui.state.replaceChildren();
     ui.state.classList.toggle("live", Boolean(data.busy));
     if (data.busy) {
-      const who = data.busy.role === "secretary" ? tr("secretary", "秘书") : tr("lead", "总负责人");
+      const who = data.busy.role === "secretary" ? tr("secretary", "秘书")
+        : data.busy.role === "pm" ? tr("project manager", "项目管理") : tr("lead", "总负责人");
       const what = data.busy.kind === "review"
         ? tr(`reviewing ${data.busy.task_id || ""}`, `验收 ${data.busy.task_id || ""}`)
-        : data.busy.kind === "brief" ? tr("briefing", "写简报") : tr("replying", "回复中");
+        : data.busy.kind === "brief" ? tr("briefing", "写简报")
+          : data.busy.kind === "pm" ? tr("looking after git", "处理 git") : tr("replying", "回复中");
       ui.state.append(el("span", "stu-spin"), document.createTextNode(`${who} ${what}…`));
     } else {
       const lead = data.team.lead || {};
@@ -300,9 +330,11 @@
       ui.team.append(card);
     }
     const pm = t.pm || {};
-    ui.team.append(personCard(tr("Project management", "项目管理"), "",
-      tr(`phase 2 · ${pm.count || 1} seat(s) reserved`, `二期 · 已预留 ${pm.count || 1} 人`), false,
-      el("span", "stu-pill", tr("phase 2", "二期")), "disabled"));
+    ui.team.append(personCard(tr("Project management", "项目管理"), pm.model || "",
+      pm.state === "working" ? pm.doing || tr("working…", "处理中…") : tr("idle", "空闲"), pm.state === "working",
+      button("btn stu-mini stu-pm-run", tr("Tidy git", "收尾 git"), () => act({ action: "pm_run" }),
+        tr("Commit and merge finished worker branches, report blockers",
+          "提交并合并已完成任务的分支，报告阻塞")), "pm"));
   }
 
   // ---- drawing: the task board ------------------------------------------------------------------------------- //
@@ -351,21 +383,89 @@
       `总任务 ${it.total || 0} · 待办 ${it.todo || 0} · 进行中 ${(it.doing || 0) + (it.review || 0)} · 完成 ${it.done || 0}`);
     ui.percent.textContent = `${it.percent || 0}%`;
     ui.progressBar.style.width = `${it.percent || 0}%`;
+    for (const [id, b] of Object.entries(ui.boardTabs)) {
+      b.setAttribute("aria-selected", String(id === boardView));
+    }
+    const isBoard = boardView === "board";
     const tasks = (data.tasks || []).filter((t) => (t.iteration || it.id) === it.id);
-    ui.boardHint.hidden = tasks.length > 0;
+    ui.cols.hidden = !isBoard;
+    ui.gitView.hidden = isBoard;
+    ui.boardHint.hidden = !isBoard || tasks.length > 0;
+    if (!isBoard) {
+      ui.addForm.hidden = true;
+      const gkey = boardView + "|" + JSON.stringify(data.git || {}) + "|" + (zh() ? 1 : 0);
+      if (gkey === keys.git) return;
+      keys.git = gkey;
+      drawGitView();
+      return;
+    }
     const todo = tasks.filter((t) => t.status === "todo");
     const doing = [...tasks.filter((t) => t.status === "doing"), ...tasks.filter((t) => t.status === "review")];
     const done = tasks.filter((t) => t.status === "done").reverse();
     ui.colTodo.count.textContent = String(todo.length);
     ui.colDoing.count.textContent = String(doing.length);
     ui.colDone.count.textContent = String(done.length);
-    const key = it.id + "|" + JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker, t.assignee, t.title,
-      t.result, t.review_note, t.session, t.created, t.started, t.finished, t.supervisor]));
+    const key = it.id + "|" + editOpen + "|" + JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker,
+      t.assignee, t.title, t.detail, t.result, t.review_note, t.session, t.created, t.started, t.finished,
+      t.supervisor, (t.subagent_reports || []).length]));
     if (key === keys.board) return;
     keys.board = key;
     fillColumn(ui.colTodo.list, todo, tr("Nothing queued.", "没有待办任务。"));
     fillColumn(ui.colDoing.list, doing, tr("Nothing in progress.", "没有进行中的任务。"));
     fillColumn(ui.colDone.list, done.slice(0, 30), tr("Nothing done yet.", "还没有完成的任务。"));
+  }
+
+  function drawGitView() {
+    const g = data.git || {};
+    ui.gitView.replaceChildren();
+    if (!g.repo) {
+      ui.gitView.append(el("div", "stu-hint", tr(
+        "The workspace is not a git repository. Workers run in the shared folder; worktrees and the commit graph "
+        + "need a git repository as the workspace folder.",
+        "工作目录不是 git 仓库：组员在共享目录里工作；Worktree 与提交图需要把 git 仓库设为工作目录。")));
+      return;
+    }
+    if (boardView === "worktrees") {
+      const list = el("div", "stu-wt-list");
+      for (const w of g.worktrees || []) {
+        const card = el("div", "stu-wt-card" + (w.main ? " main" : ""));
+        const top = el("div", "stu-wt-top");
+        const label = w.main ? tr("main folder", "主目录") : (w.branch || "?");
+        top.append(el("span", "stu-pill" + (w.main ? "" : " lead"), label),
+          el("span", "stu-wt-head", w.head || ""));
+        if (w.worker) top.append(el("span", "stu-pill", w.worker));
+        if (w.task_id) top.append(el("span", "stu-pill h-warn", `${w.task_id} ${w.task_title || ""}`));
+        card.append(top);
+        const bits = [];
+        if (w.task_status) bits.push(stateLabel(TASK_STATES, w.task_status));
+        bits.push(w.dirty ? tr(`${w.dirty} uncommitted file(s)`, `${w.dirty} 个未提交改动`) : tr("clean", "干净"));
+        card.append(el("div", "stu-wt-meta", bits.join(" · ")));
+        card.append(el("div", "stu-wt-path", w.path || ""));
+        const t = w.task_id ? (data.tasks || []).find((x) => x.id === w.task_id) : null;
+        if (t && t.session) {
+          const acts = el("div", "stu-task-acts");
+          acts.append(button("quiet stu-mini", tr("Open session", "打开会话"), () => openSessionFromPanel(t.session)));
+          card.append(acts);
+        }
+        list.append(card);
+      }
+      if (!(g.worktrees || []).length) list.append(el("div", "stu-muted", tr("No worktrees yet.", "还没有 worktree。")));
+      ui.gitView.append(el("div", "stu-muted", tr(`Repository ${g.root} · main branch ${g.branch || "?"}`,
+        `仓库 ${g.root} · 主分支 ${g.branch || "?"}`)), list);
+      return;
+    }
+    const list = el("div", "stu-graph");
+    for (const c of g.graph || []) {
+      const row = el("div", "stu-graph-row");
+      row.append(el("span", "stu-graph-hash", c.short || ""));
+      const refs = el("span", "stu-graph-refs");
+      for (const r of c.refs || []) refs.append(el("span", "stu-graph-ref", r));
+      row.append(refs, el("span", "stu-graph-subject", c.subject || ""));
+      row.append(el("span", "stu-graph-meta", `${c.author || ""} · ${c.when || ""}`));
+      list.append(row);
+    }
+    if (!(g.graph || []).length) list.append(el("div", "stu-muted", tr("No commits yet.", "还没有提交。")));
+    ui.gitView.append(list);
   }
 
   function fillColumn(list, tasks, emptyText) {
@@ -397,7 +497,30 @@
       if (t.supervisor.summary) line.append(el("span", "stu-task-sup-text", t.supervisor.summary));
       card.append(line);
     }
-    if (t.detail) card.append(el("div", "stu-task-detail", t.detail));
+    if (editOpen === t.id) {
+      const form = el("div", "stu-edit-form");
+      const ti = el("input", "stu-input");
+      ti.type = "text";
+      ti.value = t.title || "";
+      ti.setAttribute("aria-label", tr("Task title", "任务标题"));
+      const de = el("textarea", "stu-input stu-add-detail");
+      de.rows = 2;
+      de.value = t.detail || "";
+      de.setAttribute("aria-label", tr("Task details", "任务说明"));
+      const row = el("div", "stu-field-row");
+      row.append(button("btn ink stu-mini", tr("Save", "保存"), () => {
+        editOpen = "";
+        act({ action: "edit_task", task_id: t.id, title: ti.value, detail: de.value });
+      }), button("quiet stu-mini", tr("Cancel", "取消"), () => {
+        editOpen = "";
+        keys.board = "";
+        drawBoard();
+      }));
+      form.append(ti, de, row);
+      card.append(form);
+    } else if (t.detail) {
+      card.append(el("div", "stu-task-detail", t.detail));
+    }
     if (t.review_note && t.status === "review") {
       card.append(el("div", "stu-task-note", `${tr("Lead note: ", "总负责人：")}${t.review_note}`));
     }
@@ -407,6 +530,12 @@
         : tr("worker's reply", "组员回复")));
       res.append(el("div", "stu-task-result-text", t.result));
       card.append(res);
+    }
+    for (const rep of t.subagent_reports || []) {
+      const det = el("details", "stu-task-result");
+      det.append(el("summary", "", `${tr("subagent", "子智能体")} ${rep.id}: ${rep.goal || ""}`.slice(0, 90)));
+      det.append(el("div", "stu-task-result-text", rep.report || ""));
+      card.append(det);
     }
     const acts = el("div", "stu-task-acts");
     if (t.session) {
@@ -442,6 +571,11 @@
       acts.append(button("quiet", tr("Back to queue", "放回待办"), () => act({ action: "retry_task", task_id: t.id }),
         tr("Put this task back to the queue", "把这个任务放回待办")));
     }
+    acts.append(button("quiet", tr("Edit", "编辑"), () => {
+      editOpen = editOpen === t.id ? "" : t.id;
+      keys.board = "";
+      drawBoard();
+    }, tr("Edit the title and details", "修改标题和说明")));
     if (t.status === "todo" || t.status === "done") {
       acts.append(button("quiet", tr("Delete", "删除"), () => void deleteTask(t),
         tr("Remove this task", "删除这个任务")));
@@ -824,7 +958,7 @@
   }
 
   function drawMonitor() {
-    const key = JSON.stringify([data.team.workers, data.team.lead, data.team.secretary]);
+    const key = JSON.stringify([data.team.workers, data.team.lead, data.team.secretary, data.subagents]);
     if (key === keys.monitor) return;
     keys.monitor = key;
     const p = ui.panelMonitor;
@@ -864,6 +998,26 @@
     }
     if (!(data.team.workers || []).length) list.append(el("div", "stu-muted", tr("No workers.", "没有组员。")));
     p.append(list);
+    p.append(el("h3", "stu-sec-head stu-gap", tr("Subagents", "子智能体")));
+    const subs = [...(data.subagents || [])].reverse().slice(0, 8);
+    const slist = el("div", "stu-mon-list");
+    if (!subs.length) {
+      slist.append(el("div", "stu-muted", tr("None yet: the lead can spawn one to investigate read-only.",
+        "还没有：总负责人可以派出子智能体做只读调查。")));
+    }
+    for (const sub of subs) {
+      const dot = sub.status === "running" ? "running" : sub.status === "done" ? "review"
+        : sub.status === "failed" ? "offline" : "queued";
+      const card = el("div", "stu-mon-card");
+      const top = el("div", "stu-mon-top");
+      top.append(el("span", "stu-dot " + dot), el("span", "stu-mon-name", sub.id),
+        el("span", "stu-pill", stateLabel(AGENT_STATES, sub.status)));
+      if (sub.task_id) top.append(el("span", "stu-pill h-warn", sub.task_id));
+      card.append(top, el("div", "stu-mon-text", sub.goal || ""));
+      if (sub.report) card.append(el("div", "stu-sub-report", sub.report));
+      slist.append(card);
+    }
+    p.append(slist);
   }
 
   // ---- side panel: settings (roomy cards, labels above their controls) --------------------------------------- //
@@ -920,6 +1074,28 @@
     const pc = seg([1, 2, 3, 4].map((n) => [n, String(n)]), per, (v) => setGroups(gcount, Number(v)));
     pc.setAttribute("aria-label", "Workers per group");
     sched.append(field(tr("Workers per group", "每组人数"), pc));
+    const wtLabel = el("label", "stu-toggle");
+    const wtBox = el("input");
+    wtBox.type = "checkbox";
+    wtBox.checked = s.worktrees !== false;
+    wtBox.addEventListener("change", () => act({ action: "prefs", worktrees: wtBox.checked }));
+    wtLabel.append(wtBox, el("span", "", tr("One git worktree and branch per worker", "每个组员用自己的 git worktree 和分支")));
+    sched.append(field(tr("Worktrees", "Worktree"), wtLabel, tr(
+      "When the workspace is a git repository, new workers get a branch of their own; the project manager can "
+      + "commit and merge them.",
+      "工作目录是 git 仓库时，新组员会有自己的分支；项目管理可以提交并合并它们。")));
+    const sa = seg([1, 2, 3, 4].map((n) => [n, String(n)]), s.subagent_limit || 2,
+      (v) => act({ action: "prefs", subagent_limit: Number(v) }));
+    sa.setAttribute("aria-label", "Subagent limit");
+    sched.append(field(tr("Subagents at once", "子智能体并发"), sa, tr(
+      "Read-only helpers the lead may spawn to investigate; the rest queue.",
+      "总负责人可派出的只读调查助手数量；其余排队。")));
+    const rr = seg([0, 1, 2, 3].map((n) => [n, String(n)]), s.review_retries ?? 1,
+      (v) => act({ action: "prefs", review_retries: Number(v) }));
+    rr.setAttribute("aria-label", "Review retries");
+    sched.append(field(tr("Automatic review retries", "验收自动重试次数"), rr, tr(
+      "When the lead gives no verdict or its call fails, how many times to ask again by itself.",
+      "总负责人没给结论或调用失败时，自动再验收几次。")));
     p.append(sched);
 
     const roles = card(tr("Roles", "角色"));
@@ -927,10 +1103,13 @@
       (v) => act({ action: "prefs", secretary_mode: v }));
     sm.setAttribute("aria-label", "Secretary mode");
     roles.append(field(tr("Secretary mode", "秘书模式"), sm,
-      tr("minimal: briefs only; chat and agent arrive in phase 2", "minimal：只做简报；chat / agent 二期实现")));
+      tr("minimal: briefings only · chat: talks in the group chat · agent: may also add tasks",
+        "minimal：只做简报 · chat：可在群聊里对话 · agent：还可新建任务")));
     const pm = seg([[1, "1"], [2, "2"]], s.pm_count, (v) => act({ action: "prefs", pm_count: Number(v) }));
     pm.setAttribute("aria-label", "Project managers");
-    roles.append(field(tr("Project managers", "项目管理人数"), pm, tr("reserved for phase 2", "二期启用")));
+    roles.append(field(tr("Project managers", "项目管理人数"), pm, tr(
+      "The project manager commits and merges worker branches (Tidy git in its card).",
+      "项目管理负责提交并合并组员分支（点团队卡里的「收尾 git」）。")));
     const planRow = el("label", "stu-toggle");
     const planBox = el("input");
     planBox.type = "checkbox";
@@ -1173,25 +1352,90 @@
   function ensureFeed() {
     if (ui.feedChat) return;
     const p = ui.panelFeed;
+    const toggle = el("div", "stu-chat-toggle");
+    toggle.setAttribute("role", "tablist");
+    ui.chatToggle = {};
+    for (const [id, en, cn] of [["lead", "Lead", "总负责人"], ["group", "Group", "群聊"]]) {
+      const b = button("stu-tab stu-board-tab", tr(en, cn), () => setChatMode(id));
+      b.dataset.chat = id;
+      b.setAttribute("role", "tab");
+      ui.chatToggle[id] = b;
+      toggle.append(b);
+    }
     ui.feedChat = el("div", "stu-chat");
     ui.feedHint = el("div", "stu-muted", tr(
       "Tell the lead what you want done, e.g. “create hello.txt in this folder with hi in it”. "
       + "It proposes a plan here for you to approve.",
       "告诉总负责人你想完成什么，比如「在当前目录创建 hello.txt，内容是 hi」。它会在这里给出任务计划，等你批准。"));
+    ui.groupList = el("div", "stu-group-chat");
+    ui.groupList.hidden = true;
     ui.feedActivity = el("div", "stu-activity");
-    p.append(el("h3", "stu-sec-head", tr("Conversation with the lead", "与总负责人的对话")),
-      ui.feedHint, ui.feedChat, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")), ui.feedActivity);
+    p.append(toggle, el("h3", "stu-sec-head", tr("Conversation", "对话")),
+      ui.feedHint, ui.feedChat, ui.groupList, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")),
+      ui.feedActivity);
+  }
+
+  function applyChatMode() {
+    for (const [id, b] of Object.entries(ui.chatToggle || {})) {
+      b.setAttribute("aria-selected", String(id === chatMode));
+    }
+    const chat = (data.chat || []).filter((m) => !(m.role === "note" && m.kind === "assess"));
+    const busyChat = Boolean(data.busy) && ["chat", "brief", "secretary", "group_lead"].includes(data.busy.kind);
+    ui.feedHint.hidden = chatMode !== "lead" || chat.length > 0 || busyChat;
+    ui.feedChat.hidden = chatMode !== "lead";
+    ui.groupList.hidden = chatMode !== "group";
+    ui.feedInput.placeholder = chatMode === "group"
+      ? tr("Message the group… (@secretary, @pm, @worker-1-1; default the lead)",
+        "在群聊里说……（@秘书、@pm、@worker-1-1，默认总负责人）")
+      : tr("Tell the lead what you want done… (Enter sends, Shift+Enter for a new line)",
+        "告诉总负责人你想完成什么……（Enter 发送，Shift+Enter 换行）");
+  }
+
+  function setChatMode(mode) {
+    chatMode = mode;
+    applyChatMode();
+    if (chatMode === "group" && data) drawGroupChat();
+    if (open) ui.feedInput.focus();
+  }
+
+  function drawGroupChat() {
+    const items = data.group || [];
+    const last = items[items.length - 1];
+    const key = `${items.length}:${last ? last.id : ""}:${zh() ? 1 : 0}`;
+    if (key === keys.group) return;
+    keys.group = key;
+    ui.groupList.replaceChildren();
+    if (!items.length) {
+      ui.groupList.append(el("div", "stu-muted", tr(
+        "The group room: @secretary asks the secretary, @pm asks the project manager, @worker-1-1 messages a "
+        + "worker's session; anything else goes to the lead.",
+        "群聊：@秘书 找秘书、@pm 找项目管理、@worker-1-1 给组员会话发消息；不 @ 就交给总负责人。")));
+      return;
+    }
+    for (const m of items) {
+      const from = m.from || "studio";
+      const mine = from === "user";
+      const row = el("div", "stu-gmsg " + (mine ? "user" : "other"));
+      if (!mine) {
+        const who = from.startsWith("worker:") ? from.slice(7) : (ACTOR[from] ? tr(...ACTOR[from]) : from);
+        row.append(el("b", "stu-gmsg-from", who));
+      }
+      row.append(el("div", "stu-gmsg-text", m.text || ""));
+      ui.groupList.append(row);
+    }
+    ui.groupList.scrollTop = ui.groupList.scrollHeight;
   }
 
   function drawFeed() {
     ensureFeed();
+    applyChatMode();
+    if (chatMode === "group") drawGroupChat();
     const chat = data.chat || [];
     const last = chat[chat.length - 1];
-    const busy = data.busy && (data.busy.kind === "chat" || data.busy.kind === "brief")
+    const busy = data.busy && ["chat", "brief", "secretary", "group_lead"].includes(data.busy.kind)
       ? `${data.busy.kind}:${data.busy.step || 0}:${(data.busy.tools || []).join(",")}` : "";
     const ckey = `${chat.length}:${last ? last.id : ""}:${zh() ? 1 : 0}:${busy}`;
-    ui.feedHint.hidden = chat.length > 0 || Boolean(busy);
-    if (ckey !== keys.chat) {
+    if (chatMode === "lead" && ckey !== keys.chat) {
       keys.chat = ckey;
       ui.feedChat.replaceChildren();
       for (const m of chat) {
@@ -1231,7 +1475,8 @@
     sending = true;
     ui.feedSend.disabled = true;
     try {
-      await api("/api/studio/chat", { text });
+      if (chatMode === "group") await api("/api/studio/act", { action: "group_post", text });
+      else await api("/api/studio/chat", { text });
       ui.feedInput.value = "";
       grow(ui.feedInput);
       pollNow();
@@ -1242,6 +1487,20 @@
       ui.feedSend.disabled = false;
       if (open) ui.feedInput.focus();
     }
+  }
+
+  async function act(payload) {
+    try {
+      await api("/api/studio/act", payload);
+      pollNow();
+    } catch (err) {
+      toast(err.message || String(err));
+    }
+  }
+
+  function openSessionFromPanel(id) {
+    closeStudio();
+    guard(openSession)(id);
   }
 
   // ---- side panel: history ------------------------------------------------------------------------------------ //
@@ -1263,19 +1522,23 @@
       const iter = t.iteration_name ? `${t.iteration_name} · ` : "";
       row.append(top, el("div", "stu-hist-text",
         `${iter}${tr("worker", "组员")} ${t.worker || "?"} · ${t.review_note || t.result || ""}`));
+      const acts = el("div", "stu-task-acts");
+      acts.append(button("quiet stu-mini", tr("Delete", "删除"), () => void deleteTask(t)));
+      row.append(acts);
       p.append(row);
     }
     if (decided.length) {
       p.append(el("h3", "stu-sec-head stu-gap", tr("Approvals decided", "已处理的审批")));
       for (const a of [...decided].reverse()) {
         const row = el("div", "stu-decided");
+        const what = a.source === "supervisor" ? (a.summary || a.kind || "")
+          : tr(`${(a.tasks || []).length} tasks`, `${(a.tasks || []).length} 个任务`);
         row.append(el("time", "", clock(a.decided_at || a.at)), el("b", "", decidedLabel(a.status)),
-          el("span", "", tr(`${(a.tasks || []).length} tasks`, `${(a.tasks || []).length} 个任务`)));
+          el("span", "", what));
         p.append(row);
       }
     }
   }
-
   function drawBadge() {
     const pending = ((data && data.approvals) || []).length;
     const review = ((data && data.tasks) || []).filter((t) => t.status === "review").length;
@@ -1388,10 +1651,12 @@
     clearTimeout(timer);
     timer = setTimeout(poll, ms);
   }
+
   function pollNow() {
     if (inFlight) { kick = true; return; }
     schedule(10);
   }
+
   async function poll() {
     if (inFlight) { kick = true; return; }
     inFlight = true;
@@ -1403,20 +1668,6 @@
     }
     inFlight = false;
     if (kick) { kick = false; schedule(20); } else schedule(open ? 1200 : 6000);
-  }
-
-  async function act(payload) {
-    try {
-      await api("/api/studio/act", payload);
-      pollNow();
-    } catch (err) {
-      toast(err.message || String(err));
-    }
-  }
-
-  function openSessionFromPanel(id) {
-    closeStudio();
-    guard(openSession)(id);
   }
 
   function openStudio() {

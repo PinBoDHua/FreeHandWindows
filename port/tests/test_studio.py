@@ -360,7 +360,7 @@ def test_manual_task_actions_review_retry_and_new_iteration(client, tmp_path, mo
         session.set_trust(tmp_path, True)
         client.request("/api/studio/state")
         assert client.request("/api/studio/act", {"action": "prefs", "plan_approval": False,
-                                                  "concurrency": 1})[0] == 200
+                                                  "concurrency": 1, "review_retries": 0})[0] == 200
         added = client.request("/api/studio/act", {"action": "add_task", "title": "T1 manual", "detail": "do it",
                                                    "assignee": "worker-2-1"})[1]
         assert added["ok"] is True and added["id"] == "T1"

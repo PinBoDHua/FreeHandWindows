@@ -64,6 +64,17 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         assert task["status"] == "done" and task["worker"] == "worker-1-1"
         assert page.eval("document.querySelector('.stu-hint').hidden") is True
         assert page.eval("document.querySelector('.stu-new-iter') !== null")
+        # phase 2 UI: the board's other views, the project manager card and the group chat toggle
+        assert page.eval("document.querySelectorAll('.stu-board-tabs .stu-board-tab').length") == 3
+        assert page.eval("document.querySelector('.stu-pm-run') !== null")
+        page.eval("document.querySelector('.stu-board-tab[data-board=\"worktrees\"]').click()")
+        page.wait_for("!document.querySelector('.stu-gitview').hidden")
+        assert "git" in page.eval("document.querySelector('.stu-gitview').innerText").lower()
+        page.eval("document.querySelector('.stu-board-tab[data-board=\"board\"]').click()")
+        page.wait_for("document.querySelector('.stu-gitview').hidden")
+        page.eval("document.querySelector('.stu-tab[data-chat=\"group\"]').click()")
+        page.wait_for("!document.querySelector('.stu-group-chat').hidden")
+        page.eval("document.querySelector('.stu-tab[data-chat=\"lead\"]').click()")
 
         # a task added by hand through the inline form lands on the board
         page.eval("document.querySelector('.stu-add-task').click()")

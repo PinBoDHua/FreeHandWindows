@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import fnmatch
 import json
+import os
 import re
 import tempfile
 import threading
@@ -22,7 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from freehand import connections, session
+from freehand import connections, gitflow, session, workbench
 from freehand.control import ControlError, history
 from freehand.runtime import providers
 from freehand.runtime.agent import Agent, Cancelled, ModelError
@@ -41,6 +43,8 @@ SECRETARY_MODES = ("chat", "minimal", "agent")
 SID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 MAX_TOOL_RESULT = 10000
 USAGE_KEEP_DAYS = 14
+GROUP_KEEP = 120
+SUBAGENTS_KEEP = 40
 TASK_STATUSES = ("todo", "doing", "review", "done")
 
 SYSTEM_LEAD = """You are the lead (总负责人) of a small studio inside Freehand. The person tells you what they want
@@ -94,6 +98,105 @@ the person: read the snapshot and write a short, factual briefing in the person'
 running, what needs the person's attention such as approvals or a task waiting for review for long, what was
 done recently). Do not propose tasks, do not dispatch work, do not call tools; never invent state."""
 
+SYSTEM_SUBAGENT = """You are a subagent (子智能体) of the studio inside Freehand: a short-lived, read-only helper the lead
+spawns to find facts before deciding something.
+
+You have read-only tools on the workspace folder:
+- list_files(pattern): list files whose path matches a glob (e.g. "*.py", "src/**/*.ts").
+- search(query): find lines containing the text in the workspace's text files.
+- read_file(path, start, lines): read part of a file.
+- finish(report): give your report (concrete facts, paths, line numbers; at most about 200 words).
+
+Use a few tools, then call finish with what you found. The report is data for the lead: do not invent anything
+you did not see, and do not propose changes you cannot verify. Paths are relative to the workspace."""
+
+SYSTEM_PM = """You are the project manager (项目管理) of the studio inside Freehand. You look after git: worker worktrees,
+commits and merging worker branches back into the main folder.
+
+What you see: the repository, its worktrees (one per worker that used one) with their task and dirty state, recent
+commits, and the task board.
+
+## Tools
+- commit_worktree(task_id, message): stage and commit everything in that task's worktree with your message (use the
+  task title and a one-line summary of what it did).
+- merge_task(task_id): merge the task's branch into the branch checked out in the main folder (only committed,
+  clean worktrees merge; a conflict is aborted and nothing half-done stays).
+- notify_user(text): tell the person something they should know (a conflict, uncommitted main folder, nothing to do).
+- With no tool call, answer in words: a short report in the person's language on what you did or what is blocking.
+
+Rules: commit before merging; never force anything; if the main folder has uncommitted changes or a merge
+conflicts, stop and tell the person what to do. Prefer the finished (done) tasks; leave running ones alone."""
+
+SYSTEM_SECRETARY_CHAT = """You are the secretary (秘书) of a small studio inside Freehand, in chat mode. You keep
+the person informed: answer their questions and write short briefings from the snapshot (board, tasks, workers,
+approvals, activity), in the person's language. You have no tools: you cannot create tasks, dispatch work or change
+anything; never invent state. Keep answers to a few lines."""
+
+SYSTEM_SECRETARY_AGENT = """You are the secretary (秘书) of a small studio inside Freehand, in agent mode. You keep the
+person informed and may help the board directly: answer questions, write short briefings from the snapshot, add
+tasks the person clearly asks for (add_task), and raise something worth attention (notify_user). You cannot
+dispatch, stop or merge: the lead plans and reviews, the workers run, the project manager handles git. Keep
+replies to a few lines in the person's language; never invent state."""
+
+SECRETARY_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "name": "add_task",
+     "description": "Add a task to the current iteration's queue (待办). Use only when the person clearly asks for "
+                    "it; keep it concrete with a short title and a detail.",
+     "parameters": {"type": "object", "properties": {
+         "title": {"type": "string"}, "detail": {"type": "string"}},
+         "required": ["title"], "additionalProperties": False}},
+    {"type": "function", "name": "notify_user",
+     "description": "Tell the person something they should look at now.",
+     "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                    "required": ["text"], "additionalProperties": False}},
+]
+
+SUBAGENT_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "name": "list_files",
+     "description": "List files in the workspace whose path matches a glob pattern (e.g. '*.py', 'src/**/*.ts').",
+     "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}},
+                    "required": ["pattern"], "additionalProperties": False}},
+    {"type": "function", "name": "search",
+     "description": "Find lines containing the text in the workspace's text files.",
+     "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                    "required": ["query"], "additionalProperties": False}},
+    {"type": "function", "name": "read_file", "description": "Read part of a text file in the workspace.",
+     "parameters": {"type": "object", "properties": {
+         "path": {"type": "string"}, "start": {"type": "integer", "minimum": 1},
+         "lines": {"type": "integer", "minimum": 1, "maximum": 200}},
+         "required": ["path"], "additionalProperties": False}},
+    {"type": "function", "name": "finish",
+     "description": "Give your final report (concrete facts, paths, line numbers; at most about 200 words).",
+     "parameters": {"type": "object", "properties": {"report": {"type": "string"}},
+                    "required": ["report"], "additionalProperties": False}},
+]
+
+PM_TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "name": "commit_worktree",
+     "description": "Stage and commit everything in a task's worktree.",
+     "parameters": {"type": "object", "properties": {
+         "task_id": {"type": "string"}, "message": {"type": "string"}},
+         "required": ["task_id", "message"], "additionalProperties": False}},
+    {"type": "function", "name": "merge_task",
+     "description": "Merge the task's branch into the branch checked out in the main folder.",
+     "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                    "required": ["task_id"], "additionalProperties": False}},
+    {"type": "function", "name": "notify_user", "description": "Tell the person something they should know.",
+     "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
+                    "required": ["text"], "additionalProperties": False}},
+]
+
+SPAWN_SPEC: dict[str, Any] = {
+    "type": "function", "name": "spawn_subagent",
+    "description": "Spawn a short-lived read-only subagent to investigate the workspace and report facts (files, "
+                   "code, errors). Its report arrives later in your snapshot under 'Subagent reports'. Use it when "
+                   "you need facts before deciding; it cannot edit files or run commands.",
+    "parameters": {"type": "object", "properties": {
+        "goal": {"type": "string", "description": "What to find out, as a concrete question."},
+        "task_id": {"type": "string", "description": "The related task, if any."}},
+        "required": ["goal"], "additionalProperties": False},
+}
+
 LEAD_TOOLS: list[dict[str, Any]] = [
     {"type": "function", "name": "propose_tasks",
      "description": "Propose tasks for the current iteration. With plan approval on, the person approves the plan "
@@ -115,6 +218,7 @@ LEAD_TOOLS: list[dict[str, Any]] = [
      "description": "Tell the person something they should look at now.",
      "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
                     "required": ["text"], "additionalProperties": False}},
+    SPAWN_SPEC,
 ]
 
 REVIEW_TOOLS: list[dict[str, Any]] = [
@@ -137,6 +241,7 @@ REVIEW_TOOLS: list[dict[str, Any]] = [
      "description": "The person should look at this now.",
      "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
                     "required": ["text"], "additionalProperties": False}},
+    SPAWN_SPEC,
 ]
 
 
@@ -213,6 +318,7 @@ class Studio:
         self._listeners: dict[str, Any] = {}
         self._listen_lock = threading.Lock()
         self._model_cache: dict[str, tuple[float, str]] = {}
+        self._git_cache: tuple[float, Any] = (0.0, None)
 
     # ---- state file --------------------------------------------------------------------------------------------- #
     def _default_state(self) -> dict[str, Any]:
@@ -221,12 +327,13 @@ class Studio:
             "name": "studio-" + uuid.uuid4().hex[:5],
             "workspace": "",
             "settings": {"concurrency": 2, "pm_count": 1, "secretary_mode": "minimal", "plan_approval": True,
+                         "worktrees": True, "subagent_limit": 2, "review_retries": 1,
                          "groups": [{"name": "work-group-1", "workers": 1}, {"name": "work-group-2", "workers": 1}],
                          "models": {role: {"connection": "", "model": "", "effort": "low"} for role in ROLES}},
             "iteration": {"id": "iter-1", "name": "迭代 1", "created": 0.0, "closed": 0},
-            "tasks": [], "approvals": [], "activity": [], "chat": [],
+            "tasks": [], "approvals": [], "activity": [], "chat": [], "group": [], "subagents": [],
             "workers": {},
-            "next_task": 1, "next_approval": 1, "iter_seq": 1,
+            "next_task": 1, "next_approval": 1, "iter_seq": 1, "next_subagent": 1,
             "usage": {"by_day": {}},
         }
 
@@ -249,6 +356,10 @@ class Studio:
             s["secretary_mode"] = settings["secretary_mode"]
         if isinstance(settings.get("plan_approval"), bool):
             s["plan_approval"] = settings["plan_approval"]
+        if isinstance(settings.get("worktrees"), bool):
+            s["worktrees"] = settings["worktrees"]
+        s["subagent_limit"] = _int(settings.get("subagent_limit"), 2, 1, 4)
+        s["review_retries"] = _int(settings.get("review_retries"), 1, 0, 3)
         groups = settings.get("groups")
         if isinstance(groups, list):
             cleaned = []
@@ -274,7 +385,8 @@ class Studio:
             items = data.get(key)
             if isinstance(items, list):
                 base[key] = [x for x in items if isinstance(x, dict)][-200:]
-        for key, limit in (("activity", ACTIVITY_KEEP), ("chat", CHAT_KEEP)):
+        for key, limit in (("activity", ACTIVITY_KEEP), ("chat", CHAT_KEEP), ("group", GROUP_KEEP),
+                           ("subagents", SUBAGENTS_KEEP)):
             items = data.get(key)
             if isinstance(items, list):
                 base[key] = [x for x in items if isinstance(x, dict)][-limit:]
@@ -282,7 +394,7 @@ class Studio:
         if isinstance(workers, dict):
             base["workers"] = {k: v for k, v in workers.items()
                                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("session"), str)}
-        for key in ("next_task", "next_approval", "iter_seq"):
+        for key in ("next_task", "next_approval", "iter_seq", "next_subagent"):
             base[key] = _int(data.get(key), 1, 1, 10**9)
         usage = data.get("usage")
         if isinstance(usage, dict) and isinstance(usage.get("by_day"), dict):
@@ -468,28 +580,124 @@ class Studio:
             return {}
 
     # ---- worker sessions (real Freehand sessions) and their events ---------------------------------------------- #
+    def _ensure_worktree(self, worker_id: str, project: Path) -> tuple[Path, dict[str, Any]]:
+        """A worker's own git worktree on a studio branch (reused across its sessions), or the folder itself."""
+        try:
+            root = workbench.git_root(project)
+        except Exception:  # noqa: BLE001 -- not a git repository
+            return project, {}
+        branch = f"studio/{self.state['name']}/{worker_id}"
+        try:
+            for entry in workbench.git_worktrees(root):
+                if (entry.get("branch") or "").replace("refs/heads/", "") == branch:
+                    path = Path(entry.get("worktree") or "")
+                    if path.is_dir():
+                        return path.resolve(), {"worktree": str(path.resolve()), "branch": branch}
+            path = gitflow.new_worktree(root, branch)
+            return Path(path), {"worktree": str(path), "branch": branch}
+        except Exception:  # noqa: BLE001 -- git unavailable or refused: the worker works in the shared folder
+            return project, {}
+
     def _worker_session(self, worker_id: str) -> tuple[str, Any]:
         """The worker's own Freehand session (created in the workspace on first use): (session id, controller)."""
         with self.lock:
             workspace = str(self.state["workspace"] or self.hub.cwd)
             known = dict(self.state["workers"].get(worker_id) or {})
+            use_wt = bool(self.state["settings"].get("worktrees", True))
         sid = str(known.get("session") or "")
         if sid and known.get("workspace") == workspace and (session.sessions_dir() / sid / "session.json").is_file():
             return sid, self.hub.controller(sid)
         cwd = Path(workspace)
         if not cwd.is_dir():
             raise ValueError(f"workspace folder does not exist: {workspace}")
-        overrides = self._worker_overrides(str(cwd))
-        d = session.create(cwd, interactive=True, overrides=overrides, web=True)
+        target, wt = self._ensure_worktree(worker_id, cwd) if use_wt else (cwd, {})
+        overrides = self._worker_overrides(str(target))
+        if wt:
+            d = session.create(target, interactive=True, overrides=overrides,
+                               worktree={"project": str(cwd), "branch": wt["branch"], "base": ""}, web=True)
+        else:
+            d = session.create(cwd, interactive=True, overrides=overrides, web=True)
         sid = d.name
         with contextlib.suppress(Exception):
             session.set_title(d, f"工作室 · {worker_id}")
         with self.lock:
-            self.state["workers"][worker_id] = {"session": sid, "workspace": workspace}
+            self.state["workers"][worker_id] = {"session": sid, "workspace": workspace, **wt}
+            self._git_cache = (0.0, None)
             self._save()
         c = self.hub.controller(sid)
         self._attach_listener(sid)
         return sid, c
+
+    def _task_worktree(self, task: dict[str, Any]) -> tuple[Path | None, str]:
+        """The task's worker's worktree and branch, when it has one."""
+        wid = str(task.get("worker") or "")
+        with self.lock:
+            w = dict(self.state["workers"].get(wid) or {})
+        path = str(w.get("worktree") or "")
+        return (Path(path) if path else None), str(w.get("branch") or "")
+
+    # ---- git: worktrees and the commit graph (cached briefly; the board reads it every snapshot) --------------- #
+    def _git_info(self) -> dict[str, Any]:
+        now = time.time()
+        cached = self._git_cache
+        if cached[1] is not None and now - cached[0] < 4.0:
+            return cached[1]
+        info = self._read_git_info()
+        self._git_cache = (now, info)
+        return info
+
+    def _read_git_info(self) -> dict[str, Any]:
+        with self.lock:
+            workspace = str(self.state["workspace"] or self.hub.cwd)
+            workers = copy.deepcopy(self.state["workers"])
+        out: dict[str, Any] = {"repo": False, "root": "", "branch": "", "worktrees": [], "graph": []}
+        try:
+            root = workbench.git_root(Path(workspace))
+        except Exception:  # noqa: BLE001
+            return out
+        out.update({"repo": True, "root": str(root)})
+        with contextlib.suppress(Exception):
+            out["branch"] = workbench.git(root, "branch", "--show-current", timeout=5).strip()
+        try:
+            entries = workbench.git_worktrees(root)
+        except Exception:  # noqa: BLE001
+            entries = []
+        owners: dict[str, tuple[str, str]] = {}
+        for wid, w in workers.items():
+            if w.get("worktree"):
+                owners[str(Path(w["worktree"]).resolve()).lower()] = (str(wid), str(w.get("session") or ""))
+        for entry in entries[:12]:
+            path = str(entry.get("worktree") or "")
+            branch = (entry.get("branch") or "").replace("refs/heads/", "")
+            resolved = str(Path(path).resolve()) if path else ""
+            owner = owners.get(resolved.lower()) if path else None
+            task = self.task_for_session(owner[1]) if owner and owner[1] else None
+            dirty = 0
+            if path and Path(path).is_dir():
+                with contextlib.suppress(Exception):
+                    status = workbench.git(Path(path), "status", "--porcelain", timeout=5)
+                    dirty = len([ln for ln in status.splitlines() if ln.strip()])
+            out["worktrees"].append({"path": path, "branch": branch, "head": str(entry.get("HEAD") or "")[:7],
+                                     "main": bool(resolved and resolved == str(root.resolve())),
+                                     "worker": owner[0] if owner else "", "task_id": (task or {}).get("id") or "",
+                                     "task_title": (task or {}).get("title") or "",
+                                     "task_status": (task or {}).get("status") or "", "dirty": dirty})
+        try:
+            raw = workbench.git(root, "log", "--all", "--topo-order", "-n", "40", "--date=short",
+                                "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ad%x1f%D%x1e", timeout=8)
+            graph = []
+            for rec in raw.split(chr(30)):
+                rec = rec.strip()
+                parts = rec.split(chr(31)) if rec else []
+                if len(parts) < 6:
+                    continue
+                refs = [r.strip().replace("HEAD -> ", "") for r in parts[5].split(",") if r.strip()][:4]
+                graph.append({"hash": parts[0], "short": parts[1], "subject": _clip(parts[2], 160),
+                              "author": parts[3], "when": parts[4], "refs": refs})
+            out["graph"] = graph
+        except Exception:  # noqa: BLE001 -- an empty repository has no commits
+            pass
+        return out
 
     def _attach_listener(self, sid: str) -> None:
         with self._listen_lock:
@@ -564,7 +772,8 @@ class Studio:
             result = self._last_assistant_text(sid)
             task.update({"status": "review", "turn_status": fin.get("status") or "replied", "turn_open": False,
                          "result": result or _clip(fin.get("summary") or "", 1500),
-                         "finished_turn": time.time()})
+                         "finished_turn": time.time(), "review_tries": 0})
+            self._git_cache = (0.0, None)
             self._enqueue_locked(("review", task_id))
             self._activity_locked(f"worker:{wid}" if wid else "studio", "turn_finished",
                                   f"{task_id} 的回合结束（{task.get('turn_status')}），等总负责人验收",
@@ -577,11 +786,11 @@ class Studio:
         return self._activity(actor, kind, text, **extra)
 
     def _enqueue_locked(self, job: tuple[Any, ...]) -> None:
-        prio = {"chat": 0, "review": 1, "brief": 2}
+        prio = {"chat": 0, "group_lead": 0, "secretary": 1, "review": 2, "pm": 3, "brief": 4}
         if job[0] == "review" and any(j[0] == "review" and j[1] == job[1] for j in self.jobs):
             return
-        mine = prio.get(job[0], 3)
-        index = next((i for i, j in enumerate(self.jobs) if prio.get(j[0], 3) > mine), len(self.jobs))
+        mine = prio.get(job[0], 5)
+        index = next((i for i, j in enumerate(self.jobs) if prio.get(j[0], 5) > mine), len(self.jobs))
         self.jobs.insert(index, job)
         self.cond.notify_all()
 
@@ -600,6 +809,7 @@ class Studio:
         self._collect_finished()
         self._worker_states()
         self._dispatch()
+        self._dispatch_subagents()
         with self.lock:
             self._scanned_at = time.time()
 
@@ -755,8 +965,14 @@ class Studio:
             try:
                 if job[0] == "chat":
                     self._run_chat(job[1], job[2])
+                elif job[0] == "group_lead":
+                    self._run_group_lead(job[1], job[2])
                 elif job[0] == "review":
                     self._run_review(job[1])
+                elif job[0] == "secretary":
+                    self._run_secretary("chat", job[1])
+                elif job[0] == "pm":
+                    self._run_pm(job[1])
                 elif job[0] == "brief":
                     self._run_brief()
             except Exception as exc:  # noqa: BLE001 -- one bad job must not stop the worker
@@ -776,9 +992,13 @@ class Studio:
     def _tool(self, job: str, name: str, args: dict[str, Any]) -> str:
         fn = {
             "chat": {"propose_tasks": self._tool_propose, "assign_task": self._tool_assign,
-                     "notify_user": self._tool_notify},
+                     "notify_user": self._tool_notify, "spawn_subagent": self._tool_spawn_subagent},
             "review": {"accept_task": self._tool_accept, "continue_task": self._tool_continue,
-                       "return_task": self._tool_return, "notify_user": self._tool_notify},
+                       "return_task": self._tool_return, "notify_user": self._tool_notify,
+                       "spawn_subagent": self._tool_spawn_subagent},
+            "secretary": {"add_task": self._tool_sec_add, "notify_user": self._tool_notify},
+            "pm": {"commit_worktree": self._tool_commit, "merge_task": self._tool_merge,
+                   "notify_user": self._tool_notify},
         }.get(job, {}).get(name)
         if fn is None:
             return json.dumps({"ok": False, "error": f"unknown tool {name}"}, ensure_ascii=False)
@@ -887,6 +1107,32 @@ class Studio:
             self._save()
             self._bump()
 
+    def _run_group_lead(self, gid: str, text: str) -> None:
+        with self.lock:
+            content = self._lead_content(text)
+            self.current = {"kind": "group_lead", "role": "lead", "since": time.time(), "step": 0, "tools": []}
+            self._cancel_current = cancel = threading.Event()
+            self._bump()
+        status, reply, error = self._llm_run("lead", SYSTEM_LEAD, content, LEAD_TOOLS,
+                                             lambda n, a: self._tool("chat", n, a), "group_lead", cancel)
+        settings = session.load_settings()
+        with self.lock:
+            self.current = None
+            self.last_turn_at = time.time()
+        if status in ("ok", "max_steps"):
+            text_out = (reply or "").strip() or _t(settings, "(no reply)", "（没有回复）")
+            self._group_record("lead", text_out)
+            self._chat_record("lead", text_out, "group")
+        elif status == "cancelled":
+            pass
+        else:
+            self.last_error = error
+            msg = _t(settings, f"The lead's model call failed: {error}", f"总负责人模型调用失败：{error}")
+            self._group_record("studio", msg)
+        with self.lock:
+            self._save()
+            self._bump()
+
     def _run_review(self, task_id: str) -> None:
         with self.lock:
             task = next((t for t in self.state["tasks"] if t.get("id") == task_id), None)
@@ -915,30 +1161,253 @@ class Studio:
             self.last_error = error
             self._activity("lead", "error", f"验收 {task_id} 失败：{error}", task_id=task_id)
         with self.lock:
+            task = next((t for t in self.state["tasks"] if t.get("id") == task_id), None)
+            if task is not None and task.get("status") == "review" and status != "cancelled":
+                limit = _int(self.state["settings"].get("review_retries"), 1, 0, 3)
+                tries = _int(task.get("review_tries"), 0, 0, 9)
+                if tries < limit:
+                    task["review_tries"] = tries + 1
+                    self._enqueue_locked(("review", task_id))
+                    self._activity_locked("studio", "review_retry",
+                                          f"{task_id} 还没结论，自动再验收（第 {tries + 1} 次）", task_id=task_id)
             self._save()
             self._bump()
 
     def _run_brief(self) -> None:
+        self._run_secretary("brief", "")
+
+    def _run_secretary(self, kind: str, text: str) -> None:
+        """The secretary in its three modes: minimal (brief only), chat (talks, no tools), agent (may add tasks)."""
         with self.lock:
+            mode = str(self.state["settings"].get("secretary_mode") or "minimal")
             content = self._board_content()
-            self.current = {"kind": "brief", "role": "secretary", "since": time.time(), "step": 0, "tools": []}
+        settings = session.load_settings()
+        if kind == "chat" and mode == "minimal":
+            self._group_record("secretary", _t(
+                settings, "Secretary is in minimal mode (briefings only). Switch it to chat or agent in Settings.",
+                "秘书模式是 minimal（只做简报）；在设置里切到 chat 或 agent 才能对话。"))
+            return
+        if mode == "agent":
+            system, tools = SYSTEM_SECRETARY_AGENT, SECRETARY_TOOLS
+        elif mode == "chat":
+            system, tools = SYSTEM_SECRETARY_CHAT, []
+        else:
+            system, tools = SYSTEM_SECRETARY, []
+        if kind == "chat":
+            content += chr(10) + chr(10) + "## The person says (in the group chat)" + chr(10) + text
+        with self.lock:
+            self.current = {"kind": "secretary" if kind == "chat" else "brief", "role": "secretary",
+                            "since": time.time(), "step": 0, "tools": []}
             self._cancel_current = cancel = threading.Event()
             self._bump()
-        status, reply, error = self._llm_run("secretary", SYSTEM_SECRETARY, content, [],
-                                             lambda n, a: "{}", "brief", cancel)
-        settings = session.load_settings()
+        status, reply, error = self._llm_run("secretary", system, content, tools,
+                                             lambda n, a: self._tool("secretary", n, a), "secretary", cancel)
         with self.lock:
             self.current = None
             self.last_turn_at = time.time()
-        if status in ("ok", "max_steps") and (reply or "").strip():
-            self._chat_record("secretary", reply.strip(), "brief")
+        reply = (reply or "").strip()
+        if status in ("ok", "max_steps") and reply:
+            if kind == "chat":
+                self._group_record("secretary", reply)
+            else:
+                self._chat_record("secretary", reply, "brief")
         elif status == "error":
             self.last_error = error
-            self._chat_record("secretary", _t(settings, f"Secretary brief failed: {error}",
-                                              f"秘书简报失败：{error}"), "error")
+            msg = _t(settings, f"Secretary failed: {error}", f"秘书调用失败：{error}")
+            if kind == "chat":
+                self._group_record("secretary", msg)
+            else:
+                self._chat_record("secretary", msg, "error")
         with self.lock:
             self._save()
             self._bump()
+
+    def _run_pm(self, goal: str = "") -> None:
+        with self.lock:
+            content = self._board_content()
+            self.current = {"kind": "pm", "role": "pm", "since": time.time(), "step": 0, "tools": []}
+            self._cancel_current = cancel = threading.Event()
+            self._bump()
+        git = self._git_info()
+        lines = ["", "## Git"]
+        if not git.get("repo"):
+            lines.append("The workspace is not a git repository: workers run in the shared folder; nothing to "
+                         "commit or merge.")
+        else:
+            lines.append(f"Main branch: {git.get('branch') or '?'} (root {git.get('root')})")
+            for w in git.get("worktrees") or []:
+                bits = ["main" if w.get("main") else "worktree", w.get("branch") or "?",
+                        f"head {w.get('head')}", f"dirty {w.get('dirty', 0)}"]
+                if w.get("task_id"):
+                    bits.append(f"task {w['task_id']} [{w.get('task_status')}] {w.get('task_title')}")
+                if w.get("worker"):
+                    bits.append(f"worker {w['worker']}")
+                lines.append("- " + " | ".join(bits))
+        if goal:
+            lines += ["", "## The person / lead asks", goal]
+        content += (chr(10) + chr(10)).join(lines)
+        status, reply, error = self._llm_run("pm", SYSTEM_PM, content, PM_TOOLS,
+                                             lambda n, a: self._tool("pm", n, a), "pm", cancel)
+        with self.lock:
+            self.current = None
+            self.last_turn_at = time.time()
+            self._git_cache = (0.0, None)
+        reply = (reply or "").strip()
+        if status in ("ok", "max_steps") and reply:
+            self._activity("pm", "report", f"项目管理：{reply}")
+            if goal:
+                self._group_record("pm", reply)
+        elif status == "error":
+            self.last_error = error
+            self._activity("pm", "error", f"项目管理失败：{error}")
+        with self.lock:
+            self._save()
+            self._bump()
+
+    def _tool_spawn_subagent(self, args: dict[str, Any]) -> str:
+        goal = " ".join(str(args.get("goal") or "").split())[:500]
+        if not goal:
+            raise ValueError("goal is required")
+        task_id = str(args.get("task_id") or "").strip()
+        with self.lock:
+            if task_id and not any(t.get("id") == task_id for t in self.state["tasks"]):
+                task_id = ""
+            n = _int(self.state.get("next_subagent"), 1, 1, 10 ** 9)
+            self.state["next_subagent"] = n + 1
+            sub = {"id": f"S{n}", "at": time.time(), "goal": goal, "task_id": task_id, "status": "queued",
+                   "report": "", "finished": 0.0, "started": 0.0}
+            self.state.setdefault("subagents", []).append(sub)
+            self.state["subagents"] = self.state["subagents"][-SUBAGENTS_KEEP:]
+            self._activity_locked("lead", "subagent", f"派出子智能体 {sub['id']}：{_clip(goal, 140)}",
+                                  task_id=task_id or None)
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        return json.dumps({"ok": True, "id": sub["id"],
+                           "note": "The subagent runs in the background; its report appears in your snapshot "
+                                   "under 'Subagent reports'."}, ensure_ascii=False)
+
+    def _dispatch_subagents(self) -> None:
+        with self.lock:
+            limit = _int(self.state["settings"].get("subagent_limit"), 2, 1, 4)
+            running = sum(1 for s in self.state.get("subagents", []) if s.get("status") == "running")
+            todo = [s["id"] for s in self.state.get("subagents", []) if s.get("status") == "queued"]
+        for sub_id in todo[:max(0, limit - running)]:
+            with self.lock:
+                sub = next((s for s in self.state.get("subagents", []) if s.get("id") == sub_id), None)
+                if sub is None or sub.get("status") != "queued":
+                    continue
+                sub.update({"status": "running", "started": time.time()})
+                self.rev += 1
+            threading.Thread(target=self._run_subagent, args=(sub_id,), name="freehand-subagent",
+                             daemon=True).start()
+
+    def _run_subagent(self, sub_id: str) -> None:
+        with self.lock:
+            sub = next((s for s in self.state.get("subagents", []) if s.get("id") == sub_id), None)
+            if sub is None:
+                return
+            goal, task_id = str(sub.get("goal") or ""), str(sub.get("task_id") or "")
+            workspace = str(self.state["workspace"] or self.hub.cwd)
+            board = (chr(10)).join(self._board_lines_locked())
+        holder: dict[str, Any] = {}
+        content = (f"Workspace folder: {workspace}" + chr(10) + chr(10) + "## Studio board" + chr(10) + board
+                   + chr(10) + chr(10) + "## Your assignment from the lead" + chr(10) + goal + chr(10) + chr(10)
+                   + "Use the read-only tools to find facts, then call finish(report).")
+        status, reply, error = self._llm_run(
+            "subagent", SYSTEM_SUBAGENT, content, SUBAGENT_TOOLS,
+            lambda n, a: self._subagent_tool(workspace, holder, n, a), "subagent", threading.Event())
+        ok = status in ("ok", "max_steps")
+        report = (str(holder.get("report") or "").strip() or (reply or "").strip())
+        report = _clip(report, 3000) if ok else _clip(error or report or "failed", 500)
+        with self.lock:
+            sub = next((s for s in self.state.get("subagents", []) if s.get("id") == sub_id), None)
+            if sub is None:
+                return
+            sub.update({"status": "done" if ok else "failed", "report": report or "(no report)",
+                        "finished": time.time()})
+            task = next((t for t in self.state["tasks"] if t.get("id") == task_id), None) if task_id else None
+            if task is not None and ok:
+                task.setdefault("subagent_reports", [])
+                task["subagent_reports"] = (task["subagent_reports"] + [
+                    {"id": sub_id, "goal": _clip(goal, 200), "report": report}])[-3:]
+            self._activity_locked("subagent", "report",
+                                  f"{sub_id}（{_clip(goal, 80)}）：{_clip(report, 400)}", task_id=task_id or None)
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+
+    def _subagent_tool(self, workspace: str, holder: dict[str, Any], name: str, args: dict[str, Any]) -> str:
+        root = Path(workspace).resolve()
+
+        def inside(rel: str) -> Path:
+            p = (root / str(rel or "")).resolve()
+            if p != root and root not in p.parents:
+                raise ValueError("path is outside the workspace")
+            return p
+
+        skip = (".git", "node_modules", "__pycache__", ".venv", ".pytest_cache")
+        try:
+            if name == "finish":
+                holder["report"] = _clip(str(args.get("report") or "").strip(), 3000)
+                return json.dumps({"ok": True}, ensure_ascii=False)
+            if name == "list_files":
+                pattern = str(args.get("pattern") or "*")
+                hits: list[str] = []
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [d for d in dirnames if d not in skip]
+                    for f in filenames:
+                        rel = (Path(dirpath) / f).relative_to(root).as_posix()
+                        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, f"**/{pattern}"):
+                            hits.append(rel)
+                            if len(hits) >= 120:
+                                break
+                    if len(hits) >= 120:
+                        break
+                return json.dumps({"files": hits}, ensure_ascii=False)
+            if name == "search":
+                query = str(args.get("query") or "")
+                if not query:
+                    raise ValueError("query is required")
+                hits = []
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [d for d in dirnames if d not in skip]
+                    for f in filenames:
+                        full = Path(dirpath) / f
+                        try:
+                            if full.stat().st_size > 1_500_000:
+                                continue
+                            text = full.read_text(encoding="utf-8", errors="replace")
+                        except OSError:
+                            continue
+                        if query.lower() not in text.lower():
+                            continue
+                        for i, line in enumerate(text.splitlines(), 1):
+                            if query.lower() in line.lower():
+                                hits.append(f"{full.relative_to(root).as_posix()}:{i}: {_clip(line.strip(), 160)}")
+                                if len(hits) >= 40:
+                                    break
+                        if len(hits) >= 40:
+                            break
+                    if len(hits) >= 40:
+                        break
+                return json.dumps({"hits": hits}, ensure_ascii=False)
+            if name == "read_file":
+                p = inside(str(args.get("path") or ""))
+                if not p.is_file():
+                    raise ValueError("no such file")
+                if p.stat().st_size > 300_000:
+                    raise ValueError("file is too large; use search")
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                start = _int(args.get("start"), 1, 1, 10 ** 6) - 1
+                count = _int(args.get("lines"), 80, 1, 200)
+                chunk = lines[start:start + count]
+                return json.dumps({"path": p.relative_to(root).as_posix(), "total_lines": len(lines),
+                                   "start": start + 1, "text": (chr(10)).join(_clip(x, 300) for x in chunk)},
+                                  ensure_ascii=False)
+        except ValueError as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": False, "error": f"unknown tool {name}"}, ensure_ascii=False)
 
     # ---- tools: plans, assignments and reviews ------------------------------------------------------------------ #
     def _task_by_id(self, task_id: Any) -> dict[str, Any]:
@@ -1015,6 +1484,53 @@ class Studio:
             self.cond.notify_all()
         return json.dumps({"ok": True, "task_id": task["id"], "assignee": wid}, ensure_ascii=False)
 
+    def _tool_sec_add(self, args: dict[str, Any]) -> str:
+        title = " ".join(str(args.get("title") or "").split())[:120]
+        if not title:
+            raise ValueError("title is required")
+        detail = _clip(str(args.get("detail") or "").strip(), 2000)
+        with self.lock:
+            task = self._new_task_locked({"title": title, "detail": detail})
+            self._activity_locked("secretary", "added", f"新建任务 {task['id']}「{title}」", task_id=task["id"])
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        with contextlib.suppress(Exception):
+            self._tick()
+        return json.dumps({"ok": True, "id": task["id"]}, ensure_ascii=False)
+
+    def _tool_commit(self, args: dict[str, Any]) -> str:
+        task = self._task_by_id(args.get("task_id"))
+        message = " ".join(str(args.get("message") or "").split())[:400]
+        if not message:
+            raise ValueError("message is required")
+        path, branch = self._task_worktree(task)
+        if path is None or not path.is_dir():
+            raise ValueError(f"{task['id']} has no worktree (its worker ran in the shared folder)")
+        if not workbench.git(path, "status", "--porcelain", timeout=10).strip():
+            return json.dumps({"ok": True, "committed": False, "note": "nothing to commit"}, ensure_ascii=False)
+        gitflow.commit_all(path, message)
+        self._activity("pm", "commit", f"提交 {task['id']} 的分支 {branch}：{message}", task_id=task["id"])
+        with self.lock:
+            self._git_cache = (0.0, None)
+            self.rev += 1
+            self.cond.notify_all()
+        return json.dumps({"ok": True, "committed": True, "branch": branch}, ensure_ascii=False)
+
+    def _tool_merge(self, args: dict[str, Any]) -> str:
+        task = self._task_by_id(args.get("task_id"))
+        path, branch = self._task_worktree(task)
+        if path is None or not path.is_dir():
+            raise ValueError(f"{task['id']} has no worktree (its worker ran in the shared folder)")
+        result = gitflow.merge_back(path)
+        self._activity("pm", "merge", f"把 {task['id']} 的分支 {branch} 合并进 {result.get('into') or '?'}",
+                       task_id=task["id"])
+        with self.lock:
+            self._git_cache = (0.0, None)
+            self.rev += 1
+            self.cond.notify_all()
+        return json.dumps({"ok": True, "into": result.get("into"), "branch": branch}, ensure_ascii=False)
+
     def _tool_notify(self, args: dict[str, Any]) -> str:
         text = " ".join(str(args.get("text") or "").split())[:500]
         if not text:
@@ -1033,6 +1549,7 @@ class Studio:
             task.update({"status": "done", "finished": time.time(), "review_note": summary,
                          "turn_open": False,
                          "result": _clip(task.get("result") or summary, 1500)})
+            self._git_cache = (0.0, None)
             self._activity_locked("lead", "accepted", f"验收通过 {task['id']}「{task['title']}」：{summary}",
                                   task_id=task["id"])
             self._save()
@@ -1137,6 +1654,11 @@ class Studio:
                          f"result: {_clip(t.get('review_note') or t.get('result') or '', 200)}")
         if not tasks:
             lines.append("(no tasks yet)")
+        reports = [s for s in self.state.get("subagents", []) if s.get("status") == "done" and s.get("report")][-3:]
+        if reports:
+            lines.append("Subagent reports:")
+            for s in reports:
+                lines.append(f"- {s['id']} ({_clip(s.get('goal') or '', 120)}): {_clip(s.get('report') or '', 500)}")
         return lines
 
     def _board_content(self) -> str:
@@ -1209,9 +1731,11 @@ class Studio:
         tools = cur.get("tools") or []
         if kind == "review":
             return f"reviewing {cur.get('task_id') or ''}".strip()
-        if kind == "brief":
-            return "briefing"
-        if kind == "chat":
+        if kind in ("brief", "secretary"):
+            return "briefing" if kind == "brief" else "replying…"
+        if kind == "pm":
+            return "looking after git…"
+        if kind in ("chat", "group_lead"):
             return ("replying… " + (tools[-1] if tools else "")).strip()
         return ""
 
@@ -1320,9 +1844,14 @@ class Studio:
                     "secretary": {"state": "working" if cur.get("role") == "secretary" else "idle",
                                   "mode": self.state["settings"]["secretary_mode"],
                                   "model": self._model_label("secretary")},
-                    "pm": {"state": "idle", "count": self.state["settings"]["pm_count"]},
+                    "pm": {"state": "working" if cur.get("role") == "pm" else "idle",
+                           "count": self.state["settings"]["pm_count"], "doing": self._role_doing(),
+                           "model": self._model_label("pm")},
                     "groups": groups, "workers": [self._worker_view(w, tasks) for w in ids],
                 },
+                "subagents": [dict(s) for s in self.state.get("subagents", [])[-20:]],
+                "group": [dict(g) for g in self.state.get("group", [])[-80:]],
+                "git": self._git_info(),
                 "iteration": {**self.state["iteration"], "total": total, **counts,
                               "percent": round(100 * counts["done"] / total) if total else 0},
                 "tasks": tasks, "approvals": pending, "decided_approvals": decided,
@@ -1389,7 +1918,94 @@ class Studio:
             return self.review_task(data.get("task_id"))
         if action == "new_iteration":
             return self.new_iteration(data.get("name"))
+        if action == "edit_task":
+            return self.edit_task(data)
+        if action == "group_post":
+            return self.group_post(data.get("text"))
+        if action == "pm_run":
+            return self.pm_run(data.get("goal"))
         raise ValueError("Unknown studio action.")
+
+    def edit_task(self, data: dict[str, Any]) -> dict[str, Any]:
+        task = self._task_by_id(data.get("task_id"))
+        with self.lock:
+            if "title" in data:
+                title = " ".join(str(data.get("title") or "").split())[:120]
+                if not title:
+                    raise ValueError("title cannot be empty")
+                task["title"] = title
+            if "detail" in data:
+                task["detail"] = _clip(str(data.get("detail") or "").strip(), 2000)
+            self._activity_locked("user", "edited", f"编辑了任务 {task['id']}「{task.get('title') or ''}」",
+                                  task_id=task["id"])
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        return {"ok": True}
+
+    def pm_run(self, goal: Any = "") -> dict[str, Any]:
+        """Ask the project manager to look at git now (commit / merge finished worker branches, report blockers)."""
+        self.ensure_started()
+        with self.lock:
+            if not any(j[0] == "pm" for j in self.jobs) and not (self.current or {}).get("role") == "pm":
+                self._enqueue_locked(("pm", str(goal or "")[:500]))
+                self.rev += 1
+                self.cond.notify_all()
+        return {"ok": True}
+
+    def _group_record(self, sender: str, text: str) -> dict[str, Any]:
+        entry = {"id": uuid.uuid4().hex[:12], "at": time.time(), "from": sender, "text": _clip(text, 4000)}
+        with self.lock:
+            self.state.setdefault("group", []).append(entry)
+            self.state["group"] = self.state["group"][-GROUP_KEEP:]
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        return entry
+
+    def group_post(self, text: Any) -> dict[str, Any]:
+        """The group chat (群聊): @mentions route to the worker, the project manager or the secretary; anything
+        else goes to the lead."""
+        text = str(text or "").strip()[:4000]
+        if not text:
+            raise ValueError("Type a message first.")
+        self.ensure_started()
+        self._group_record("user", text)
+        lower = text.lower()
+        worker_targets = [w for w in self._worker_ids() if f"@{w.lower()}" in lower]
+        want_pm = "@pm" in lower or "@项目管理" in text
+        want_sec = "@secretary" in lower or "@秘书" in text
+        want_lead = "@lead" in lower or "@all" in lower or "@总负责人" in text
+        clean = " ".join(re.sub(r"@(?:worker-\d+-\d+|secretary|pm|lead|all|秘书|项目管理|总负责人)", " ", text).split())
+        clean = clean or text
+        if not (worker_targets or want_pm or want_sec or want_lead):
+            want_lead = True
+        with self.lock:
+            if want_lead:
+                gid = self.state["group"][-1]["id"]
+                self.state["chat"].append({"id": gid, "at": time.time(), "role": "user", "text": text,
+                                           "kind": "group"})
+                self._enqueue_locked(("group_lead", gid, clean))
+            if want_pm:
+                self._enqueue_locked(("pm", clean))
+            if want_sec:
+                self._enqueue_locked(("secretary", clean))
+            self.rev += 1
+            self._save()
+            self.cond.notify_all()
+        for wid in worker_targets:
+            self._group_to_worker(wid, clean)
+        return {"ok": True}
+
+    def _group_to_worker(self, wid: str, text: str) -> None:
+        settings = session.load_settings()
+        try:
+            sid, c = self._worker_session(wid)
+            self._send_to(c, text)
+            self._group_record(f"worker:{wid}", _t(settings, f"(message sent to {wid}'s session {sid})",
+                                                   f"（已把消息发给 {wid} 的会话 {sid}）"))
+        except Exception as exc:  # noqa: BLE001
+            self._group_record("studio", _t(settings, f"{wid}: {exc}", f"{wid}：{exc}"))
 
     def add_task(self, data: dict[str, Any]) -> dict[str, Any]:
         title = " ".join(str(data.get("title") or "").split())[:120]
@@ -1481,6 +2097,12 @@ class Studio:
                 s["pm_count"] = _int(data.get("pm_count"), s["pm_count"], 1, 2)
             if isinstance(data.get("plan_approval"), bool):
                 s["plan_approval"] = data["plan_approval"]
+            if isinstance(data.get("worktrees"), bool):
+                s["worktrees"] = data["worktrees"]
+            if "subagent_limit" in data:
+                s["subagent_limit"] = _int(data.get("subagent_limit"), 2, 1, 4)
+            if "review_retries" in data:
+                s["review_retries"] = _int(data.get("review_retries"), 1, 0, 3)
             if isinstance(data.get("groups"), list):
                 cleaned = []
                 for g in data["groups"][:6]:

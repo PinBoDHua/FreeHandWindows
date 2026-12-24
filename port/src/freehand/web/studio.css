@@ -300,3 +300,40 @@ main.stu-open > :not(#studio-view) { display: none !important; }
   border: 1px solid var(--hair); background: var(--raised); }
 .stu-add-detail { resize: vertical; min-height: 46px; line-height: 1.5; }
 .stu-assign { max-width: 128px; padding: 3px 6px; font-size: 12px; }
+
+/* phase 2: board sub-views (worktrees, commits), group chat, inline edit, subagents */
+.stu-board-tabs, .stu-chat-toggle { display: flex; gap: 4px; border-bottom: 1px solid var(--hair); }
+.stu-chat-toggle { margin-bottom: 4px; }
+.stu-gitview[hidden], .stu-gitview { display: block; }
+.stu-gitview[hidden] { display: none; }
+.stu-wt-list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.stu-wt-card { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: 12px;
+  border: 1px solid var(--hair); background: var(--raised); }
+.stu-wt-card.main { background: var(--side); }
+.stu-wt-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.stu-wt-head { font-size: 12px; color: var(--muted); font-family: var(--mono, monospace); }
+.stu-wt-meta { font-size: 12.5px; color: var(--soft); }
+.stu-wt-path { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; font-family: var(--mono, monospace); }
+.stu-graph { display: flex; flex-direction: column; margin-top: 6px; }
+.stu-graph-row { display: flex; align-items: baseline; gap: 9px; padding: 8px 4px; border-bottom: 1px solid var(--hair);
+  font-size: 12.5px; flex-wrap: wrap; }
+.stu-graph-hash { flex: none; font-family: var(--mono, monospace); font-size: 12px; color: var(--violet); }
+.stu-graph-refs { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.stu-graph-ref { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
+  background: color-mix(in srgb, var(--violet) 14%, transparent); color: var(--violet); }
+.stu-graph-subject { flex: 1; min-width: 160px; color: var(--ink); overflow-wrap: anywhere; }
+.stu-graph-meta { flex: none; font-size: 11.5px; color: var(--muted); }
+.stu-group-chat { display: flex; flex-direction: column; gap: 10px; max-height: 340px; overflow-y: auto; padding: 2px; }
+.stu-group-chat[hidden] { display: none; }
+.stu-gmsg { display: flex; flex-direction: column; gap: 2px; max-width: 90%; }
+.stu-gmsg.user { align-self: flex-end; align-items: flex-end; }
+.stu-gmsg.other { align-self: flex-start; }
+.stu-gmsg-from { font-size: 11px; font-weight: 600; color: var(--muted); padding: 0 2px; }
+.stu-gmsg-text { font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
+  padding: 8px 12px; border-radius: 13px; background: var(--raised); border: 1px solid var(--hair); }
+.stu-gmsg.user .stu-gmsg-text { background: var(--selected); border-color: transparent;
+  border-radius: 13px 13px 4px 13px; }
+.stu-gmsg.other .stu-gmsg-text { border-radius: 13px 13px 13px 4px; }
+.stu-edit-form { display: flex; flex-direction: column; gap: 7px; }
+.stu-sub-report { font-size: 12px; line-height: 1.55; color: var(--soft); white-space: pre-wrap;
+  overflow-wrap: anywhere; padding-top: 4px; border-top: 1px dashed var(--hair); }
