@@ -1240,7 +1240,7 @@ def clean_title(reply: str) -> str:
 
 
 def export_markdown(d: Path, max_output_lines: int = 60) -> str:
-    """The whole session as Markdown, from its journal: every message, command, output, patch and context edit,
+    """The conversation after rewinds as Markdown: every message, command, output, patch and context edit,
     including what the model later removed from its own context."""
     return "\n".join(markdown_lines(d, max_output_lines))
 
@@ -1260,7 +1260,7 @@ def markdown_lines(d: Path, max_output_lines: int = 60) -> Iterator[str]:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
-    for ev in export.journal(d):
+    for ev in export.after_rewinds(export.journal(d)):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
             yield from (fence, "")
