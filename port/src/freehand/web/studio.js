@@ -1482,7 +1482,7 @@
       const effort = el("select", "stu-select stu-effort");
       effort.dataset.role = role;
       effort.setAttribute("aria-label", `${tr(en, cn)} ${tr("effort", "思考强度")}`);
-      for (const e of ["low", "medium", "high"]) {
+      for (const e of ["low", "medium", "high", "xhigh", "max"]) {
         const o = el("option", "", e);
         o.value = e;
         effort.append(o);
@@ -1510,8 +1510,9 @@
       models.append(box);
     }
     models.append(el("div", "stu-muted", tr(
-      "Each role uses its own strategy; the supervisor keeps its own setting in the Supervisor tab.",
-      "每个角色用自己的模型策略；监工的模型在「监工」页单独设置。")));
+      "Each role uses its own strategy; the supervisor keeps its own setting in the Supervisor tab. Effort levels "
+      + "a model does not support are mapped to the nearest one it does.",
+      "每个角色用自己的模型策略；监工的模型在「监工」页单独设置。模型不支持的思考强度会自动映射到最接近的支持档位。")));
     p.append(models);
 
     const u = data.usage || {};

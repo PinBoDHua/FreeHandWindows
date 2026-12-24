@@ -270,3 +270,86 @@ def test_check_upstream_detects_new_commits_with_a_real_local_repository(client,
     assert second["ok"] is True and second["new"] is True
     assert second["baseline"] == base and second["head"] == new_head
     assert any("Add an upstream feature" in line for line in second["commits"]), second
+
+
+def test_autopilot_follows_up_after_subagent_reports(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    monkeypatch.setattr(studio, "AUTOPILOT_POLL_S", 0.05)
+    lead_calls, sub_calls, review_seen = [], [], {}
+
+    def route(body):
+        text = request_text(body)
+        ins = str(body.get("instructions") or "")
+        if "decide whether the task is done" in ins:
+            match = re.search(r"The task to review\s*- (T\d+)", text)
+            tid = match.group(1) if match else "?"
+            review_seen[tid] = review_seen.get(tid, 0) + 1
+            if review_seen[tid] == 1:
+                return [call("accept_task", 1, task_id=tid, summary="improved automatically"), say("accepted")]
+            return [say("review finished")]
+        if "You are a subagent" in ins:
+            sub_calls.append(text)
+            if len(sub_calls) == 1:
+                return [call("finish", 1, report="The Studio board is empty and tests live under tests/."),
+                        say("done")]
+            return [say("report delivered")]
+        if "The person tells you" in ins:
+            lead_calls.append(text)
+            if len(lead_calls) == 1:
+                return [call("spawn_subagent", 1, goal="read the studio and tests"), say("我先派子智能体读代码。")]
+            if len(lead_calls) == 2:
+                return [say("等报告回来后我再提计划。")]
+            if len(lead_calls) == 3:
+                return [call("propose_tasks", 1, tasks=[{"title": "Small Studio improvement", "detail": "do it"}],
+                             note="based on the reports"), say("根据子智能体报告提议一个任务。")]
+            return [say("计划已自动执行。")]
+        if re.findall(r"\[工作室任务 (T\d+)\]", text):
+            return [say("T1 improved.")]
+        return [say("unexpected request")]
+
+    srv = FakeResponses([route] * 20)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        assert sup.act({"action": "prefs", "plan_approval": True, "concurrency": 1,
+                        "groups": [{"name": "work-group-1", "workers": 1}],
+                        "autopilot": {"enabled": True, "upstream_enabled": False, "self_enabled": True,
+                                      "self_interval_min": 60, "auto_approve": True, "auto_merge": False,
+                                      "auto_iteration": False, "goals_per_day": 3, "tasks_per_day": 16}})["ok"] is True
+
+        def done():
+            tasks = state_of(client)["tasks"]
+            return bool(tasks) and all(t["status"] == "done" for t in tasks)
+
+        wait_until(done, what="the followed-up autopilot task done")
+        wait_until(lambda: len(srv.requests) >= 9, what="all model turns finished")
+        state = state_of(client)
+        auto = state["autopilot"]
+        assert auto["goals_today"] == 1 and auto["tasks_today"] == 1
+        assert auto["awaiting"] == "" and auto["awaiting_rounds"] == 0
+        kinds = [a["kind"] for a in state["activity"] if a.get("actor") == "autopilot"]
+        for kind in ("goal", "followup", "auto_approved"):
+            assert kind in kinds, kinds
+        msgs = [m for m in state["chat"] if m.get("role") == "autopilot"]
+        assert any(m.get("followup") for m in msgs)
+        assert any("子智能体报告" in m["text"] for m in msgs if m.get("followup"))
+        assert len(sub_calls) == 2 and len(lead_calls) == 4
+        assert "Subagent reports" in lead_calls[2] and "The Studio board is empty" in lead_calls[2]
+        assert state["tasks"][0]["title"] == "Small Studio improvement"
+        assert state["tasks"][0]["status"] == "done"
+    finally:
+        srv.close()
+
+
+def test_recover_requeues_a_subagent_interrupted_by_a_restart(client):
+    sup = client.hub.studio
+    with sup.lock:
+        sup.state["subagents"] = [{"id": "S1", "at": time.time(), "goal": "read the studio", "task_id": "",
+                                   "status": "running", "report": "", "finished": 0.0, "started": time.time()}]
+        sup._save()
+    fresh = studio.Studio(client.hub)
+    fresh._recover()
+    restored = fresh.state["subagents"][0]
+    assert restored["status"] == "queued" and restored["started"] == 0.0

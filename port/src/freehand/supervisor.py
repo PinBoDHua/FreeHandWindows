@@ -404,7 +404,7 @@ class Supervisor:
         for key in ("connection", "model"):
             if isinstance(prefs.get(key), str):
                 state["prefs"][key] = prefs[key][:200]
-        if prefs.get("effort") in ("low", "medium", "high"):
+        if prefs.get("effort") in ("low", "medium", "high", "xhigh", "max"):
             state["prefs"]["effort"] = prefs["effort"]
         try:
             state["prefs"]["budget_usd"] = max(0.0, min(10000.0, float(prefs.get("budget_usd") or 0.0)))
@@ -475,7 +475,7 @@ class Supervisor:
             prefs = self.state["prefs"]
             prefs["connection"] = str(connection or "")[:200]
             prefs["model"] = str(model or "")[:200]
-            if effort in ("low", "medium", "high"):
+            if effort in ("low", "medium", "high", "xhigh", "max"):
                 prefs["effort"] = effort
             self._model_cache = (0.0, "")
             self._bump()
@@ -1729,7 +1729,7 @@ class Supervisor:
                 if key in data:
                     prefs[key] = str(data.get(key) or "")[:200]
                     self._model_cache = (0.0, "")
-            if data.get("effort") in ("low", "medium", "high"):
+            if data.get("effort") in ("low", "medium", "high", "xhigh", "max"):
                 prefs["effort"] = data["effort"]
             if "budget_usd" in data:
                 try:

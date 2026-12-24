@@ -189,14 +189,15 @@ def test_role_model_strategies_are_configured_per_role(client, tmp_path):
             "api_key_env": "OTHER_KEY"}}}
     sup = client.hub.studio
     assert sup._role_config("lead", "/tmp/x")["model"] == session.DEFAULT_MODEL
-    assert sup._worker_overrides(str(tmp_path)) == {}
+    defaults = sup._worker_overrides(str(tmp_path))
+    assert defaults["model"] == session.DEFAULT_MODEL and defaults["reasoning_effort"] == "high"
     assert sup.act({"action": "prefs", "models": {
         "lead": {"connection": "other", "model": "m-other", "effort": "high"},
         "worker": {"connection": "other", "model": "m-worker"}}})["ok"] is True
     lead = sup._role_config("lead", "/tmp/x")
     assert lead["model"] == "m-other" and lead["api_base"] == "http://127.0.0.1:9/v1"
     assert lead["api_key_env"] == "OTHER_KEY"
-    assert lead["reasoning_effort"] in ("low", "medium", "high")
+    assert lead["reasoning_effort"] == "high"
     overrides = sup._worker_overrides(str(tmp_path))
     assert overrides["model"] == "m-worker" and overrides["api_base"] == "http://127.0.0.1:9/v1"
     state = client.request("/api/studio/state")[1]
@@ -206,8 +207,10 @@ def test_role_model_strategies_are_configured_per_role(client, tmp_path):
     assert sup.act({"action": "prefs", "models": {
         "lead": {"connection": "", "model": "", "effort": "low"},
         "worker": {"connection": "", "model": ""}}})["ok"] is True
-    assert sup._role_config("lead", "/tmp/x")["model"] == session.DEFAULT_MODEL
-    assert sup._worker_overrides(str(tmp_path)) == {}
+    lead = sup._role_config("lead", "/tmp/x")
+    assert lead["model"] == session.DEFAULT_MODEL and lead["reasoning_effort"] == "low"
+    overrides = sup._worker_overrides(str(tmp_path))
+    assert overrides["model"] == session.DEFAULT_MODEL and overrides["reasoning_effort"] == "high"
 
 
 def test_secretary_brief_and_studio_settings(client, tmp_path, monkeypatch):
@@ -237,7 +240,8 @@ def test_secretary_brief_and_studio_settings(client, tmp_path, monkeypatch):
         assert len(srv.requests) == 1 and srv.requests[0]["tools"] == []
         assert client.request("/api/studio/act", {"action": "prefs", "workspace": str(tmp_path / "nope")})[0] == 400
         assert client.request("/api/studio/act", {"action": "prefs", "workspace": str(tmp_path)})[0] == 200
-        assert state_of(client)["settings"]["models"]["lead"]["effort"] == "low"
+        assert state_of(client)["settings"]["models"]["lead"]["effort"] == "max"
+        assert state_of(client)["settings"]["models"]["worker"]["effort"] == "high"
     finally:
         srv.close()
 

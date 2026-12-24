@@ -116,6 +116,10 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         page.eval("document.querySelector('.stu-tab[data-tab=\"settings\"]').click()")
         page.wait_for("document.querySelectorAll('.stu-role-row').length === 7")
         assert page.eval("document.querySelector('.stu-role-row select[data-role=\"supervisor\"]') !== null")
+        assert page.eval("document.querySelector('.stu-role-row select.stu-effort[data-role=\"lead\"]').value"
+                         " === 'max'")
+        assert page.eval("[...document.querySelector('.stu-role-row select.stu-effort[data-role=\"lead\"]')"
+                         ".options].some(o => o.value === 'max')")
         assert page.eval("document.querySelector('.stu-seg[aria-label=\"Supervisor permission mode\"]') !== null")
         page.wait_for("document.querySelector('.stu-role-row select[data-role=\"lead\"]').options.length >= 2")
         assert page.eval("document.querySelector('.stu-role-row select[data-role=\"lead\"]').value") == ""

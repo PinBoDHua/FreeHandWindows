@@ -45,6 +45,9 @@ APPROVALS_KEEP = 60
 APPROVAL_TTL_S = 6 * 3600.0
 MIN_CONCURRENCY, MAX_CONCURRENCY = 1, 6
 ROLES = ("supervisor", "lead", "secretary", "pm", "worker", "group_lead", "subagent")
+EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+ROLE_DEFAULT_EFFORTS = {"supervisor": "low", "lead": "max", "secretary": "low", "pm": "low",
+                        "worker": "high", "group_lead": "high", "subagent": "low"}
 SECRETARY_MODES = ("chat", "minimal", "agent")
 SID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 MAX_TOOL_RESULT = 10000
@@ -87,6 +90,8 @@ AUTOPILOT_DEFAULTS: dict[str, Any] = {
     "last_result": "",
     "last_result_kind": "",
     "last_result_at": 0.0,
+    "awaiting": "",
+    "awaiting_rounds": 0,
 }
 
 SYSTEM_LEAD = """You are the lead (总负责人) of a small studio inside Freehand. The person tells you what they want
@@ -407,7 +412,8 @@ def _clean_autopilot(raw: Any, base: dict[str, Any] | None = None, *, strict: bo
             fail("upstream_proxy must be an http(s):// URL or empty")
     if isinstance(raw.get("self_prompt"), str):
         out["self_prompt"] = raw["self_prompt"].strip()[:2000]
-    for key in ("upstream_head", "upstream_seen", "upstream_error", "day", "last_result", "last_result_kind"):
+    for key in ("upstream_head", "upstream_seen", "upstream_error", "day", "last_result", "last_result_kind",
+                "awaiting"):
         if isinstance(raw.get(key), str):
             out[key] = raw[key][:400]
     baseline = raw.get("upstream_baseline")
@@ -419,7 +425,7 @@ def _clean_autopilot(raw: Any, base: dict[str, Any] | None = None, *, strict: bo
                 out[key] = max(0.0, float(raw[key]))
             except (TypeError, ValueError):
                 pass
-    for key in ("goals_today", "tasks_today"):
+    for key in ("goals_today", "tasks_today", "awaiting_rounds"):
         if key in raw:
             out[key] = _int(raw.get(key), _int(out.get(key), 0, 0, 10 ** 6), 0, 10 ** 6)
     if isinstance(raw.get("upstream_commits"), list):
@@ -478,14 +484,16 @@ class Studio:
     # ---- state file --------------------------------------------------------------------------------------------- #
     def _default_state(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "name": "studio-" + uuid.uuid4().hex[:5],
             "workspace": "",
             "settings": {"concurrency": 2, "pm_count": 1, "secretary_mode": "minimal", "plan_approval": True,
                          "worktrees": True, "subagent_limit": 2, "review_retries": 1,
                          "groups": [{"name": "work-group-1", "workers": 1}, {"name": "work-group-2", "workers": 1}],
                          "autopilot": copy.deepcopy(AUTOPILOT_DEFAULTS),
-                         "models": {role: {"connection": "", "model": "", "effort": "low"} for role in ROLES}},
+                         "models": {role: {"connection": "", "model": "",
+                                           "effort": ROLE_DEFAULT_EFFORTS.get(role, "low")}
+                                    for role in ROLES}},
             "iteration": {"id": "iter-1", "name": "迭代 1", "created": 0.0, "closed": 0},
             "tasks": [], "approvals": [], "activity": [], "chat": [], "group": [], "subagents": [],
             "workers": {},
@@ -501,6 +509,7 @@ class Studio:
             return base
         if not isinstance(data, dict):
             return base
+        saved_version = _int(data.get("version"), 1, 1, 1000)
         for key in ("name", "workspace"):
             if isinstance(data.get(key), str):
                 base[key] = data[key][:400]
@@ -532,8 +541,16 @@ class Studio:
                 if isinstance(m, dict):
                     s["models"][role] = {"connection": str(m.get("connection") or "")[:200],
                                          "model": str(m.get("model") or "")[:200],
-                                         "effort": m.get("effort") if m.get("effort") in ("low", "medium", "high")
-                                         else "low"}
+                                         "effort": m.get("effort") if m.get("effort") in EFFORT_LEVELS
+                                         else ROLE_DEFAULT_EFFORTS.get(role, "low")}
+            if saved_version < 2:
+                # Older states stored the old "low everywhere" default without saying the person chose it:
+                # move roles that still follow the active connection to their tuned default effort.
+                for role in ROLES:
+                    m = s["models"].get(role)
+                    if (isinstance(m, dict) and m.get("effort") in ("", "low")
+                            and not m.get("connection") and not m.get("model")):
+                        m["effort"] = ROLE_DEFAULT_EFFORTS.get(role, "low")
         it = data.get("iteration")
         if isinstance(it, dict) and isinstance(it.get("id"), str):
             base["iteration"] = {"id": it["id"][:40], "name": str(it.get("name") or "迭代 1")[:80],
@@ -720,6 +737,10 @@ class Studio:
                    "summary": str(outcome.get("summary") or "")}
             self._task_turn_finished(tid, fin)
         with self.lock:
+            for sub in self.state.get("subagents", []):
+                if sub.get("status") == "running":          # its thread died with the old process: run it again
+                    sub["status"] = "queued"
+                    sub["started"] = 0.0
             for task in self.state["tasks"]:
                 if task.get("status") == "review" and task.get("review_pending"):
                     self._enqueue_locked(("review", str(task.get("id") or "")))
@@ -816,6 +837,9 @@ class Studio:
             auto = self._autopilot_day_locked()
             if not auto.get("enabled") or not self._autopilot_idle_locked():
                 return
+            if auto.get("awaiting"):
+                self._autopilot_followup_locked(auto)
+                return
             goals_cap = _int(auto.get("goals_per_day"), 4, 0, 50)
             if goals_cap and _int(auto.get("goals_today"), 0, 0, 10 ** 6) >= goals_cap:
                 return
@@ -839,6 +863,8 @@ class Studio:
                 return
             if auto.get("auto_iteration"):
                 self._autopilot_rotate_if_done_locked()
+            auto["awaiting"] = ""
+            auto["awaiting_rounds"] = 0
             auto["goals_today"] = _int(auto.get("goals_today"), 0, 0, 10 ** 6) + 1
             auto["last_result"] = f"已启动自动目标（{source}）"
             auto["last_result_kind"] = "goal"
@@ -854,6 +880,51 @@ class Studio:
             self._save()
             self.rev += 1
             self.cond.notify_all()
+
+    def _autopilot_followup_locked(self, auto: dict[str, Any]) -> None:
+        """The lead ended an Autopilot turn after spawning subagents: resume it once their reports are back."""
+        source = str(auto.get("awaiting") or "self")
+        rounds = _int(auto.get("awaiting_rounds"), 0, 0, 10)
+        if rounds >= 2:
+            auto["awaiting"] = ""
+            auto["awaiting_rounds"] = 0
+            self._autopilot_record_locked("empty", f"自动目标（{source}）多次派子智能体后仍未提出计划，已停止")
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+            return
+        auto["awaiting_rounds"] = rounds + 1
+        text = ("[Autopilot · 继续] 你上次自动目标派出的子智能体报告已经全部回来（见快照里的 Subagent reports）。"
+                "请根据这些事实为当前自动目标提出明确的计划（propose_tasks）；如果无法继续，用 notify_user 说明原因。")
+        msg = {"id": uuid.uuid4().hex[:12], "at": time.time(), "role": "autopilot", "text": text,
+               "kind": "autopilot", "source": source, "followup": True}
+        self.state["chat"].append(msg)
+        self.state["chat"] = self.state["chat"][-CHAT_KEEP:]
+        self._enqueue_locked(("chat", msg["id"], text, source))
+        self._autopilot_record_locked("followup",
+                                      f"子智能体报告已回来，继续自动目标（{source}，第 {rounds + 1} 次跟进）",
+                                      source=source)
+        self._save()
+        self.rev += 1
+        self.cond.notify_all()
+
+    def _autopilot_after_lead_turn_locked(self, auto_source: str, tools: list[str]) -> None:
+        if not auto_source:
+            return
+        auto = self.state["settings"].setdefault("autopilot", copy.deepcopy(AUTOPILOT_DEFAULTS))
+        if "propose_tasks" in tools:
+            auto["awaiting"] = ""
+            auto["awaiting_rounds"] = 0
+            return
+        if "spawn_subagent" in tools:
+            auto["awaiting"] = auto_source
+            return
+        if auto.get("awaiting") == auto_source:
+            auto["awaiting"] = ""
+            auto["awaiting_rounds"] = 0
+            auto["last_result"] = f"自动目标（{auto_source}）没有提出计划"
+            auto["last_result_kind"] = "empty"
+            auto["last_result_at"] = time.time()
 
     def _check_upstream(self) -> dict[str, Any]:
         """Read the configured upstream branch head; when it moved past the local baseline, list the new commits."""
@@ -1044,7 +1115,7 @@ class Studio:
         if model:
             cfg["model"] = model
             cfg.update(session.model_changes(cfg, model))
-        effort = str(prefs.get("effort") or "low")
+        effort = str(prefs.get("effort") or ROLE_DEFAULT_EFFORTS.get(role, "low"))
         efforts = session.model_efforts(cfg)
         cfg.update({"workdir": workdir, "status_line": False, "progress_updates": False, "request_extra": {},
                     "parallel_tool_calls": True, "reasoning_effort": session.fit_effort(effort, efforts),
@@ -1054,11 +1125,8 @@ class Studio:
         return cfg
 
     def _worker_overrides(self, workdir: str) -> dict[str, Any]:
-        """The worker role's model strategy as overrides for session.create (empty when it follows the default)."""
-        with self.lock:
-            prefs = dict(self.state["settings"]["models"].get("worker") or {})
-        if not prefs.get("connection") and not prefs.get("model") and (prefs.get("effort") or "low") == "low":
-            return {}
+        """The worker role's model strategy as overrides for session.create: follows the active connection unless
+        one is chosen, and always applies the role's reasoning effort."""
         cfg = self._role_config("worker", workdir)
         keys = ("provider", "model", "api_base", "auth", "api_key_env", "reasoning_effort", "context_window",
                 "connection_id", "gateway")
@@ -1673,8 +1741,11 @@ class Studio:
                                              lambda n, a: self._tool("chat", n, a), "chat", cancel)
         settings = session.load_settings()
         with self.lock:
+            cur = self.current or {}
+            used_tools = [str(t) for t in (cur.get("tools") or [])]
             self.current = None
             self.last_turn_at = time.time()
+            self._autopilot_after_lead_turn_locked(auto, used_tools)
         if status in ("ok", "max_steps"):
             reply = (reply or "").strip()
             self._chat_record("lead", reply or _t(settings, "(no reply)", "（没有回复）"), "chat")
@@ -2925,7 +2996,7 @@ class Studio:
                     if "connection" in cfg or "model" in cfg:
                         cur["connection"] = str(cfg.get("connection") or "")[:200]
                         cur["model"] = str(cfg.get("model") or "")[:200]
-                    if cfg.get("effort") in ("low", "medium", "high"):
+                    if cfg.get("effort") in EFFORT_LEVELS:
                         cur["effort"] = cfg["effort"]
                     if role == "supervisor":
                         sup = getattr(self.hub, "supervisor", None)
