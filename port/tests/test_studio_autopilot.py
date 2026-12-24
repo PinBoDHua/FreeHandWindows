@@ -296,7 +296,9 @@ def test_autopilot_follows_up_after_subagent_reports(client, tmp_path, monkeypat
         if "The person tells you" in ins:
             lead_calls.append(text)
             if len(lead_calls) == 1:
-                return [call("spawn_subagent", 1, goal="read the studio and tests"), say("我先派子智能体读代码。")]
+                # A failed propose_tasks in the same turn must not cancel the follow-up after the subagent reports.
+                return [call("propose_tasks", 1), call("spawn_subagent", 1, goal="read the studio and tests"),
+                        say("我先派子智能体读代码。")]
             if len(lead_calls) == 2:
                 return [say("等报告回来后我再提计划。")]
             if len(lead_calls) == 3:

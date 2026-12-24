@@ -66,6 +66,30 @@ def test_subagent_reads_the_workspace_and_reports_to_the_lead(client, tmp_path, 
         srv.close()
 
 
+def test_subagent_tools_skip_ignored_and_heavy_folders(client, tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    git_setup(ws)
+    nl = chr(10)
+    (ws / ".gitignore").write_text("dist/" + nl + ".tools/" + nl, encoding="utf-8")
+    (ws / "dist").mkdir()
+    (ws / "dist" / "bundle.txt").write_text("needle in dist" + nl, encoding="utf-8")
+    (ws / ".tools").mkdir()
+    (ws / ".tools" / "cache.txt").write_text("needle in tools" + nl, encoding="utf-8")
+    sup = client.hub.studio
+    listing = json.loads(sup._subagent_tool(str(ws), {}, "list_files", {"pattern": "*.txt"}))
+    assert "notes.txt" in listing["files"]
+    assert not any(f.startswith(("dist/", ".tools/")) for f in listing["files"])
+    found = json.loads(sup._subagent_tool(str(ws), {}, "search", {"query": "needle"}))
+    assert any(h.startswith("notes.txt:2:") for h in found["hits"])
+    assert not any(h.startswith(("dist/", ".tools/")) for h in found["hits"])
+    plain = tmp_path / "plain"
+    (plain / "dist").mkdir(parents=True)
+    (plain / "keep.txt").write_text("needle keep" + nl, encoding="utf-8")
+    (plain / "dist" / "bundle.txt").write_text("needle dist" + nl, encoding="utf-8")
+    assert [rel for rel, _ in studio._workspace_entries(plain)] == ["keep.txt"]
+
+
 def test_group_chat_routes_mentions_and_the_secretary_modes(client, tmp_path, monkeypatch):
     monkeypatch.setattr(studio, "POLL_S", 0.05)
     srv = FakeResponses([

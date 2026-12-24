@@ -58,6 +58,13 @@ TASK_STATUSES = ("todo", "doing", "review", "done")
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 MAX_TASK_DEPS = 8
 TASK_EVENTS_KEEP = 40
+WORKSPACE_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tools", ".uvtools", ".uvbin", "chrome-for-testing", "electron-cache", "electron-dist", ".pyinstaller",
+    "dist", "build", "runtime",
+})
+WORKSPACE_FILE_LIMIT = 5000
+WORKSPACE_SEARCH_SECONDS = 10.0
 AUTOPILOT_POLL_S = 5.0
 AUTOPILOT_MAX_PLAN_TASKS = 8
 AUTOPILOT_DEFAULTS: dict[str, Any] = {
@@ -431,6 +438,38 @@ def _clean_autopilot(raw: Any, base: dict[str, Any] | None = None, *, strict: bo
     if isinstance(raw.get("upstream_commits"), list):
         out["upstream_commits"] = [str(x)[:200] for x in raw["upstream_commits"][:20] if isinstance(x, str)]
     return out
+
+
+def _workspace_entries(root: Path, limit: int = WORKSPACE_FILE_LIMIT) -> list[tuple[str, Path]]:
+    """Workspace files a read-only subagent may look at: git-visible files first, else a pruned walk.
+
+    A real workspace can hold gigabytes of ignored build output and tool caches; walking and reading all of it
+    takes minutes per tool call, so prefer the repository's non-ignored files and cap the rest.
+    """
+    try:
+        raw = workbench.git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", timeout=10)
+    except Exception:  # noqa: BLE001 -- not a git repository, or git is not installed
+        raw = None
+    if raw is not None:
+        entries: list[tuple[str, Path]] = []
+        for rel in raw.split(chr(0)):
+            if not rel:
+                continue
+            path = root / rel
+            if path.is_file():
+                entries.append((rel.replace("\\", "/"), path))
+                if len(entries) >= limit:
+                    break
+        return entries
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in WORKSPACE_SKIP_DIRS)
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            entries.append((path.relative_to(root).as_posix(), path))
+            if len(entries) >= limit:
+                return entries
+    return entries
 
 
 def _doing_text(doing: Any) -> str:
@@ -908,15 +947,17 @@ class Studio:
         self.rev += 1
         self.cond.notify_all()
 
-    def _autopilot_after_lead_turn_locked(self, auto_source: str, tools: list[str]) -> None:
+    def _autopilot_after_lead_turn_locked(self, auto_source: str, tools: list[str],
+                                          planned: bool = False) -> None:
         if not auto_source:
             return
         auto = self.state["settings"].setdefault("autopilot", copy.deepcopy(AUTOPILOT_DEFAULTS))
-        if "propose_tasks" in tools:
+        if planned:
             auto["awaiting"] = ""
             auto["awaiting_rounds"] = 0
             return
-        if "spawn_subagent" in tools:
+        waiting = any(s.get("status") in ("queued", "running") for s in self.state.get("subagents", []))
+        if waiting or "spawn_subagent" in tools:
             auto["awaiting"] = auto_source
             return
         if auto.get("awaiting") == auto_source:
@@ -1743,9 +1784,10 @@ class Studio:
         with self.lock:
             cur = self.current or {}
             used_tools = [str(t) for t in (cur.get("tools") or [])]
+            planned = bool(cur.get("planned"))
             self.current = None
             self.last_turn_at = time.time()
-            self._autopilot_after_lead_turn_locked(auto, used_tools)
+            self._autopilot_after_lead_turn_locked(auto, used_tools, planned)
         if status in ("ok", "max_steps"):
             reply = (reply or "").strip()
             self._chat_record("lead", reply or _t(settings, "(no reply)", "（没有回复）"), "chat")
@@ -2004,7 +2046,6 @@ class Studio:
                 raise ValueError("path is outside the workspace")
             return p
 
-        skip = (".git", "node_modules", "__pycache__", ".venv", ".pytest_cache")
         try:
             if name == "finish":
                 holder["report"] = _clip(str(args.get("report") or "").strip(), 3000)
@@ -2012,41 +2053,35 @@ class Studio:
             if name == "list_files":
                 pattern = str(args.get("pattern") or "*")
                 hits: list[str] = []
-                for dirpath, dirnames, filenames in os.walk(root):
-                    dirnames[:] = [d for d in dirnames if d not in skip]
-                    for f in filenames:
-                        rel = (Path(dirpath) / f).relative_to(root).as_posix()
-                        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, f"**/{pattern}"):
-                            hits.append(rel)
-                            if len(hits) >= 120:
-                                break
-                    if len(hits) >= 120:
-                        break
+                for rel, _ in _workspace_entries(root):
+                    if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, f"**/{pattern}"):
+                        hits.append(rel)
+                        if len(hits) >= 120:
+                            break
                 return json.dumps({"files": hits}, ensure_ascii=False)
             if name == "search":
                 query = str(args.get("query") or "")
                 if not query:
                     raise ValueError("query is required")
+                needle = query.lower()
                 hits = []
-                for dirpath, dirnames, filenames in os.walk(root):
-                    dirnames[:] = [d for d in dirnames if d not in skip]
-                    for f in filenames:
-                        full = Path(dirpath) / f
-                        try:
-                            if full.stat().st_size > 1_500_000:
-                                continue
-                            text = full.read_text(encoding="utf-8", errors="replace")
-                        except OSError:
+                deadline = time.monotonic() + WORKSPACE_SEARCH_SECONDS
+                for rel, full in _workspace_entries(root):
+                    if time.monotonic() > deadline:
+                        break
+                    try:
+                        if full.stat().st_size > 1_500_000:
                             continue
-                        if query.lower() not in text.lower():
-                            continue
-                        for i, line in enumerate(text.splitlines(), 1):
-                            if query.lower() in line.lower():
-                                hits.append(f"{full.relative_to(root).as_posix()}:{i}: {_clip(line.strip(), 160)}")
-                                if len(hits) >= 40:
-                                    break
-                        if len(hits) >= 40:
-                            break
+                        text = full.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if needle not in text.lower():
+                        continue
+                    for i, line in enumerate(text.splitlines(), 1):
+                        if needle in line.lower():
+                            hits.append(f"{rel}:{i}: {_clip(line.strip(), 160)}")
+                            if len(hits) >= 40:
+                                break
                     if len(hits) >= 40:
                         break
                 return json.dumps({"hits": hits}, ensure_ascii=False)
@@ -2165,6 +2200,8 @@ class Studio:
             if auto_source:
                 auto_created, auto_deferred = self._autopilot_auto_approve_locked(tasks)
                 if auto_created is not None:
+                    if self.current is not None:
+                        self.current["planned"] = True
                     self._save()
                     self.rev += 1
                     self.cond.notify_all()
@@ -2182,6 +2219,8 @@ class Studio:
                 self._activity_locked("lead", "plan", _t(
                     settings, f"Created {len(created)} tasks: " + "; ".join(c["title"] for c in created[:4]),
                     f"新建 {len(created)} 个任务：" + "；".join(c["title"] for c in created[:4])))
+                if self.current is not None:
+                    self.current["planned"] = True
                 self._save()
                 self.rev += 1
                 self.cond.notify_all()
@@ -2194,6 +2233,8 @@ class Studio:
             self._activity_locked("lead", "proposed", _t(
                 settings, f"Proposed {len(tasks)} tasks for approval: " + "; ".join(t["title"] for t in tasks[:5]),
                 f"提议新建 {len(tasks)} 个任务，等你审批：" + "；".join(t["title"] for t in tasks[:5])))
+            if self.current is not None:
+                self.current["planned"] = True
             self._save()
             self.rev += 1
             self.cond.notify_all()
