@@ -652,8 +652,11 @@
   const attributes = ["placeholder", "aria-label", "title"];
   const labeled = "[placeholder],[aria-label],[title]";
   function update(regions) {
+    const drawer = document.getElementById("drawer");
     for (const root of regions) {
       if (!root.isConnected || skip(root)) continue;
+      // A closed drawer keeps its previews mounted. Opening it updates the header and schedules another pass.
+      if (drawer?.hidden && root.closest?.("#drawer")) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
@@ -706,7 +709,9 @@
       requestAnimationFrame(() => { scheduled = false; update(pending); pending.clear(); });
     }
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: attributes });
+  // Showing a container (such as reopening the closed drawer) schedules a pass over its whole subtree.
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true,
+    attributeFilter: [...attributes, "hidden"] });
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
