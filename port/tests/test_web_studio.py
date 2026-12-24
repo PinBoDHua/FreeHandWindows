@@ -32,7 +32,8 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         assert "Supervisor" in team and "Lead" in team and "Secretary" in team
         assert "Project management" in team
         assert "work-group-1" in team and "worker-1-1" in team and "worker-2-1" in team
-        # the composer is pinned to the side panel and visible on the default tab
+        # the empty board shows its hint; the composer is pinned to the side panel on the default tab
+        assert page.eval("Boolean(document.querySelector('.stu-hint')) && !document.querySelector('.stu-hint').hidden")
         assert page.eval("document.querySelectorAll('.stu-composer').length === 1")
         assert page.eval("document.querySelector('.stu-chat-input') !== null")
         assert page.eval("document.querySelector('.stu-tab[data-tab=\"feed\"]').getAttribute('aria-selected')"
@@ -61,6 +62,22 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         assert (tmp_path / "hello.txt").read_text().strip() == "hi"
         task = hub.studio.state["tasks"][0]
         assert task["status"] == "done" and task["worker"] == "worker-1-1"
+        assert page.eval("document.querySelector('.stu-hint').hidden") is True
+        assert page.eval("document.querySelector('.stu-new-iter') !== null")
+
+        # a task added by hand through the inline form lands on the board
+        page.eval("document.querySelector('.stu-add-task').click()")
+        page.wait_for("!document.querySelector('.stu-add-form').hidden")
+        page.eval("(() => { const i = document.querySelector('.stu-add-form .stu-input');"
+                  " i.value = 'Manual task'; i.dispatchEvent(new Event('input', {bubbles: true})); })()")
+        page.eval("document.querySelector('.stu-add-form .btn.ink').click()")
+        page.wait_for("document.querySelector('.stu-add-form').hidden")
+        deadline = 0
+        while deadline < 100 and len(hub.studio.state["tasks"]) < 2:
+            page.eval("new Promise(r => setTimeout(r, 50))")
+            deadline += 1
+        assert len(hub.studio.state["tasks"]) == 2
+        assert hub.studio.state["tasks"][1]["title"] == "Manual task"
 
         # monitor tab: live cards for the lead, the secretary and both workers
         page.eval("document.querySelector('.stu-tab[data-tab=\"monitor\"]').click()")

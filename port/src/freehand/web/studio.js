@@ -89,7 +89,10 @@
     ui.chipReview = el("span", "stu-chip");
     ui.chipAppr = el("span", "stu-chip");
     ui.chipSec = el("span", "stu-chip");
-    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec);
+    ui.chipErr = el("span", "stu-chip warn");
+    ui.chipErr.hidden = true;
+    ui.chipErr.textContent = tr("error", "有错误");
+    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipErr);
     const tools = el("div", "stu-tools");
     ui.refresh = button("btn", tr("Refresh", "刷新"), () => act({ action: "refresh" }));
     ui.stop = button("btn danger", tr("Stop", "停止"), () => act({ action: "stop_job" }),
@@ -117,15 +120,48 @@
     ui.progress = el("div", "stu-progress");
     ui.progressBar = el("span");
     ui.progress.append(ui.progressBar);
+    bl.append(el("span", "stu-spacer"));
+    ui.addTaskBtn = button("btn stu-mini stu-add-task", tr("New task", "新建任务"), () => toggleAddForm(),
+      tr("Add a task to this iteration by hand", "手动往当前迭代加一个任务"));
+    ui.newIterBtn = button("quiet stu-mini stu-new-iter", tr("New iteration", "新迭代"), () => void startIteration(),
+      tr("Archive the completed tasks and start a new iteration", "归档已完成任务，开始新迭代"));
+    bl.append(ui.addTaskBtn, ui.newIterBtn);
     const prow = el("div", "stu-progress-row");
     prow.append(ui.progress, ui.percent);
     bh.append(bl, prow);
+    ui.addForm = el("form", "stu-add-form");
+    ui.addForm.hidden = true;
+    ui.addTitle = el("input", "stu-input");
+    ui.addTitle.type = "text";
+    ui.addTitle.placeholder = tr("Task title", "任务标题");
+    ui.addTitle.setAttribute("aria-label", ui.addTitle.placeholder);
+    ui.addDetail = el("textarea", "stu-input stu-add-detail");
+    ui.addDetail.rows = 2;
+    ui.addDetail.placeholder = tr("Details: what to do, where, how to verify (optional)",
+      "说明：做什么、在哪、怎么验证（可选）");
+    ui.addDetail.setAttribute("aria-label", ui.addDetail.placeholder);
+    const addActs = el("div", "stu-field-row");
+    addActs.append(button("btn ink stu-mini", tr("Add", "添加"), (event) => {
+      event.preventDefault();
+      void submitAddTask();
+    }, tr("Add this task to the queue", "把这个任务加到待办")),
+      button("quiet stu-mini", tr("Cancel", "取消"), () => toggleAddForm(false)));
+    const addFields = el("div", "stu-add-fields");
+    addFields.append(ui.addTitle, ui.addDetail, addActs);
+    ui.addForm.append(addFields);
+    ui.addForm.addEventListener("submit", (event) => { event.preventDefault(); void submitAddTask(); });
+    ui.boardHint = el("div", "stu-hint");
+    ui.boardHint.hidden = true;
+    ui.boardHint.textContent = tr(
+      "No tasks yet. Tell the lead in Messages what you want done (it proposes a plan you approve), "
+      + "or add a task by hand.",
+      "还没有任务：在右侧「消息」里告诉总负责人你想做什么（它会拆成计划等你批准），或者点「新建任务」手动加一个。");
     ui.colTodo = column("todo", tr("To do", "待办"));
     ui.colDoing = column("doing", tr("In progress", "进行中"));
     ui.colDone = column("done", tr("Done", "已完成"));
     ui.cols = el("div", "stu-cols");
     ui.cols.append(ui.colTodo.root, ui.colDoing.root, ui.colDone.root);
-    board.append(bh, ui.cols);
+    board.append(bh, ui.boardHint, ui.addForm, ui.cols);
     mainCol.append(team, board);
 
     const side = el("aside", "stu-side");
@@ -174,6 +210,9 @@
     ui.chipAppr.textContent = tr(`approvals ${(data.approvals || []).length}`, `待审批 ${(data.approvals || []).length}`);
     ui.chipAppr.classList.toggle("warn", (data.approvals || []).length > 0);
     ui.chipSec.textContent = tr(`secretary ${data.settings.secretary_mode}`, `秘书 ${data.settings.secretary_mode}`);
+    ui.chipErr.hidden = !data.last_error;
+    if (data.last_error) ui.chipErr.title = data.last_error;
+    else ui.chipErr.removeAttribute("title");
     ui.state.replaceChildren();
     ui.state.classList.toggle("live", Boolean(data.busy));
     if (data.busy) {
@@ -267,6 +306,42 @@
   }
 
   // ---- drawing: the task board ------------------------------------------------------------------------------- //
+  function toggleAddForm(show) {
+    const next = show === undefined ? ui.addForm.hidden : Boolean(show);
+    ui.addForm.hidden = !next;
+    if (next) ui.addTitle.focus();
+  }
+
+  async function submitAddTask() {
+    const title = ui.addTitle.value.trim();
+    if (!title) {
+      toast(tr("Give the task a title first.", "先给任务起个标题。"));
+      ui.addTitle.focus();
+      return;
+    }
+    try {
+      await api("/api/studio/act", { action: "add_task", title, detail: ui.addDetail.value.trim() });
+      ui.addTitle.value = "";
+      ui.addDetail.value = "";
+      toggleAddForm(false);
+      pollNow();
+    } catch (err) {
+      toast(err.message || String(err));
+    }
+  }
+
+  async function startIteration() {
+    let ok = false;
+    try {
+      ok = await confirmDialog(tr("Start a new iteration?", "开始新迭代？"),
+        tr("Completed tasks stay in the history; tasks in To do carry over to the new iteration.",
+          "已完成的任务留在历史里；待办任务顺延到新迭代。"), tr("Start", "开始"));
+    } catch {
+      ok = false;
+    }
+    if (ok) void act({ action: "new_iteration" });
+  }
+
   function drawBoard() {
     const it = data.iteration || {};
     ui.iterName.textContent = it.name || it.id || "";
@@ -276,15 +351,16 @@
       `总任务 ${it.total || 0} · 待办 ${it.todo || 0} · 进行中 ${(it.doing || 0) + (it.review || 0)} · 完成 ${it.done || 0}`);
     ui.percent.textContent = `${it.percent || 0}%`;
     ui.progressBar.style.width = `${it.percent || 0}%`;
-    const tasks = data.tasks || [];
+    const tasks = (data.tasks || []).filter((t) => (t.iteration || it.id) === it.id);
+    ui.boardHint.hidden = tasks.length > 0;
     const todo = tasks.filter((t) => t.status === "todo");
     const doing = [...tasks.filter((t) => t.status === "doing"), ...tasks.filter((t) => t.status === "review")];
     const done = tasks.filter((t) => t.status === "done").reverse();
     ui.colTodo.count.textContent = String(todo.length);
     ui.colDoing.count.textContent = String(doing.length);
     ui.colDone.count.textContent = String(done.length);
-    const key = JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker, t.assignee, t.title, t.result,
-      t.review_note, t.session, t.created, t.started, t.finished, t.supervisor]));
+    const key = it.id + "|" + JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker, t.assignee, t.title,
+      t.result, t.review_note, t.session, t.created, t.started, t.finished, t.supervisor]));
     if (key === keys.board) return;
     keys.board = key;
     fillColumn(ui.colTodo.list, todo, tr("Nothing queued.", "没有待办任务。"));
@@ -338,19 +414,52 @@
         tr("Open this worker's session", "打开这个组员的会话")));
     }
     if (t.status === "todo") {
+      const who = el("select", "stu-select stu-assign");
+      who.setAttribute("aria-label", tr("Assign this task", "指派这个任务的组员"));
+      const auto = el("option", "", tr("any worker", "自动分配"));
+      auto.value = "";
+      who.append(auto);
+      for (const w of (data.team && data.team.workers) || []) {
+        const o = el("option", "", w.id);
+        o.value = w.id;
+        who.append(o);
+      }
+      who.value = t.assignee || "";
+      who.addEventListener("change", () => act({ action: "assign", task_id: t.id, worker_id: who.value }));
+      acts.append(who);
       acts.append(button("quiet", tr("Done", "完成"), () => act({ action: "done_task", task_id: t.id }),
         tr("Mark this task done by hand", "手动把这个任务标记完成")));
     }
-    if (t.status === "doing" || t.status === "review") {
+    if (t.status === "doing") {
       acts.append(button("quiet", tr("Stop", "停止"), () => act({ action: "stop_task", task_id: t.id }),
         tr("Stop the worker's turn", "停止组员正在跑的回合")));
+    }
+    if (t.status === "review") {
+      acts.append(button("quiet", tr("Review again", "再验收"), () => act({ action: "review_task", task_id: t.id }),
+        tr("Ask the lead to review this task again", "让总负责人重新验收这个任务")));
     }
     if (t.status !== "todo") {
       acts.append(button("quiet", tr("Back to queue", "放回待办"), () => act({ action: "retry_task", task_id: t.id }),
         tr("Put this task back to the queue", "把这个任务放回待办")));
     }
+    if (t.status === "todo" || t.status === "done") {
+      acts.append(button("quiet", tr("Delete", "删除"), () => void deleteTask(t),
+        tr("Remove this task", "删除这个任务")));
+    }
     card.append(acts);
     return card;
+  }
+
+  async function deleteTask(t) {
+    let ok = false;
+    try {
+      ok = await confirmDialog(tr("Delete this task?", "删除这个任务？"),
+        tr(`“${t.title || t.id}” will be removed from the board.`, `“${t.title || t.id}” 会从看板上移除。`),
+        tr("Delete", "删除"), { danger: true });
+    } catch {
+      ok = false;
+    }
+    if (ok) void act({ action: "delete_task", task_id: t.id });
   }
 
   // ---- side panel: the supervisor (monitoring, alerts, its own conversation) --------------------------------- //
@@ -948,6 +1057,11 @@
       row.append(button("quiet stu-mini", tr("Clear", "清除"), () =>
         act({ action: "prefs", models: { [role]: { connection: "", model: "", effort: "low" } } })));
       box.append(row);
+      if (role === "worker") {
+        box.append(el("div", "stu-field-hint", tr(
+          "Takes effect for new worker sessions; existing ones keep the model they started with.",
+          "新建的组员会话生效；已有组员会话沿用创建时的模型。")));
+      }
       models.append(box);
     }
     models.append(el("div", "stu-muted", tr(
@@ -1060,9 +1174,13 @@
     if (ui.feedChat) return;
     const p = ui.panelFeed;
     ui.feedChat = el("div", "stu-chat");
+    ui.feedHint = el("div", "stu-muted", tr(
+      "Tell the lead what you want done, e.g. “create hello.txt in this folder with hi in it”. "
+      + "It proposes a plan here for you to approve.",
+      "告诉总负责人你想完成什么，比如「在当前目录创建 hello.txt，内容是 hi」。它会在这里给出任务计划，等你批准。"));
     ui.feedActivity = el("div", "stu-activity");
     p.append(el("h3", "stu-sec-head", tr("Conversation with the lead", "与总负责人的对话")),
-      ui.feedChat, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")), ui.feedActivity);
+      ui.feedHint, ui.feedChat, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")), ui.feedActivity);
   }
 
   function drawFeed() {
@@ -1072,6 +1190,7 @@
     const busy = data.busy && (data.busy.kind === "chat" || data.busy.kind === "brief")
       ? `${data.busy.kind}:${data.busy.step || 0}:${(data.busy.tools || []).join(",")}` : "";
     const ckey = `${chat.length}:${last ? last.id : ""}:${zh() ? 1 : 0}:${busy}`;
+    ui.feedHint.hidden = chat.length > 0 || Boolean(busy);
     if (ckey !== keys.chat) {
       keys.chat = ckey;
       ui.feedChat.replaceChildren();
@@ -1129,7 +1248,7 @@
   function drawHistory() {
     const done = (data.tasks || []).filter((t) => t.status === "done").reverse();
     const decided = data.decided_approvals || [];
-    const key = JSON.stringify([done.map((t) => [t.id, t.finished, t.review_note]),
+    const key = JSON.stringify([done.map((t) => [t.id, t.finished, t.review_note, t.iteration_name]),
       decided.map((a) => [a.id, a.status])]);
     if (key === keys.history) return;
     keys.history = key;
@@ -1141,8 +1260,9 @@
       const row = el("div", "stu-hist");
       const top = el("div", "stu-hist-top");
       top.append(el("b", "", `${t.id} · ${t.title || ""}`), el("time", "", t.finished ? ago(t.finished) : ""));
+      const iter = t.iteration_name ? `${t.iteration_name} · ` : "";
       row.append(top, el("div", "stu-hist-text",
-        `${tr("worker", "组员")} ${t.worker || "?"} · ${t.review_note || t.result || ""}`));
+        `${iter}${tr("worker", "组员")} ${t.worker || "?"} · ${t.review_note || t.result || ""}`));
       p.append(row);
     }
     if (decided.length) {

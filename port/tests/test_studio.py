@@ -343,3 +343,72 @@ def test_studio_merges_supervisor_approvals_activity_and_model_strategy(client, 
         assert sup_sup._config("/tmp/x")["model"] == session.DEFAULT_MODEL
     finally:
         srv.close()
+
+
+def test_manual_task_actions_review_retry_and_new_iteration(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    srv = FakeResponses([
+        [say("did it.")],                                                   # worker T1
+        [say("再看看")],                                                     # review #1: no tool -> stays in review
+        [call("accept_task", 1, task_id="T1", summary="ok"), say("完成")],     # review #2 (asked again)
+        [say("done.")],                                                     # review #2 closing note
+        [say("T5 step")],                                                   # worker T5
+        [say("T5 review")],                                                 # review T5: no tool -> stays review
+    ])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        client.request("/api/studio/state")
+        assert client.request("/api/studio/act", {"action": "prefs", "plan_approval": False,
+                                                  "concurrency": 1})[0] == 200
+        added = client.request("/api/studio/act", {"action": "add_task", "title": "T1 manual", "detail": "do it",
+                                                   "assignee": "worker-2-1"})[1]
+        assert added["ok"] is True and added["id"] == "T1"
+        assert state_of(client)["tasks"][0]["assignee"] == "worker-2-1"
+
+        def first_review_over():
+            state = state_of(client)
+            return state["tasks"][0]["status"] == "review" and any(
+                a["kind"] == "review_note" for a in state["activity"])
+        wait_until(first_review_over, what="the first review")
+        state = state_of(client)
+        assert state["tasks"][0]["worker"] == "worker-2-1"                   # the pinned worker ran it
+        assert state["tasks"][0]["status"] == "review"                       # no verdict: still waiting
+        assert client.request("/api/studio/act", {"action": "review_task", "task_id": "T1"})[0] == 200
+
+        def done():
+            tasks = state_of(client)["tasks"]
+            return bool(tasks) and tasks[0]["status"] == "done"
+        wait_until(done, what="T1 done after asking the lead again")
+        assert state_of(client)["tasks"][0]["review_note"] == "ok"
+
+        # a new iteration archives what is done
+        assert client.request("/api/studio/act", {"action": "new_iteration", "name": "迭代 2"})[0] == 200
+        state = state_of(client)
+        assert state["iteration"]["name"] == "迭代 2" and state["iteration"]["id"] == "iter-2"
+        assert state["iteration"]["total"] == 0 and state["iteration"]["done"] == 0
+        assert state["tasks"][0]["iteration"] == "iter-1" and state["tasks"][0]["iteration_name"] == "迭代 1"
+
+        # while a task runs a new iteration is refused; with the slot full a new task stays in 待办: pin it, delete it
+        t5 = client.request("/api/studio/act", {"action": "add_task", "title": "T5 running"})[1]["id"]
+        wait_until(lambda: any(t["id"] == t5 and t["status"] == "doing" for t in state_of(client)["tasks"]),
+                   what="T5 dispatched")
+        assert client.request("/api/studio/act", {"action": "new_iteration"})[0] == 400
+        t2 = client.request("/api/studio/act", {"action": "add_task", "title": "T2 queued"})[1]["id"]
+        assert state_of(client)["tasks"][-1]["status"] == "todo"
+        assert client.request("/api/studio/act", {"action": "assign", "task_id": t2,
+                                                  "worker_id": "worker-2-1"})[0] == 200
+        assert state_of(client)["tasks"][-1]["assignee"] == "worker-2-1"
+        assert client.request("/api/studio/act", {"action": "delete_task", "task_id": t2})[0] == 200
+        assert all(t["id"] != t2 for t in state_of(client)["tasks"])
+        assert client.request("/api/studio/act", {"action": "add_task", "title": "  "})[0] == 400
+
+        assert client.request("/api/studio/act", {"action": "stop_task", "task_id": t5})[0] == 200
+        wait_until(lambda: any(t["id"] == t5 and t["status"] == "review" for t in state_of(client)["tasks"]),
+                   what="T5 in review")
+        assert client.request("/api/studio/act", {"action": "new_iteration"})[0] == 400
+        assert client.request("/api/studio/act", {"action": "done_task", "task_id": t5})[0] == 200
+        assert client.request("/api/studio/act", {"action": "new_iteration"})[0] == 200
+        assert state_of(client)["iteration"]["id"] == "iter-3"
+    finally:
+        srv.close()

@@ -714,7 +714,8 @@ class Studio:
         parts = [f"[工作室任务 {task.get('id')}] {task.get('title') or ''}"]
         if task.get("detail"):
             parts += ["", str(task["detail"])]
-        parts += ["", "请在当前工作目录完成这个任务。完成后用几句话汇报：做了什么、改了哪些文件、如何验证。"]
+        parts += ["", "请在当前工作目录完成这个任务。完成后用几句话汇报：做了什么、改了哪些文件、如何验证。",
+                  "如果遇到需要人决定的事，不要向用户提问；直接在回复里说明问题并停下，让总负责人判断。"]
         return "\n".join(parts)
 
     # ---- jobs and the lead's model turns ------------------------------------------------------------------------ #
@@ -955,7 +956,8 @@ class Studio:
                 "detail": _clip(str(spec.get("detail") or "").strip(), 2000), "status": status,
                 "assignee": str(spec.get("assignee") or ""), "worker": "", "session": "",
                 "created": time.time(), "started": 0.0, "finished": 0.0, "turn_open": False, "dispatched_at": 0.0,
-                "result": "", "review_note": "", "turn_status": "", "iteration": self.state["iteration"]["id"]}
+                "result": "", "review_note": "", "turn_status": "", "iteration": self.state["iteration"]["id"],
+                "iteration_name": self.state["iteration"].get("name") or self.state["iteration"]["id"]}
         self.state["tasks"].append(task)
         return task
 
@@ -1002,7 +1004,7 @@ class Studio:
     def _tool_assign(self, args: dict[str, Any]) -> str:
         task = self._task_by_id(args.get("task_id"))
         wid = str(args.get("worker_id") or "").strip()
-        if wid not in self._worker_ids():
+        if wid and wid not in self._worker_ids():
             raise ValueError(f"unknown worker {wid}; workers: {', '.join(self._worker_ids())}")
         with self.lock:
             if task.get("status") != "todo":
@@ -1273,11 +1275,14 @@ class Studio:
                                           "at": brief.get("health_at") or 0.0,
                                           "stale": bool(brief.get("health_stale"))}
                 tasks.append(item)
+            cur_iter = self.state["iteration"]["id"]
             counts = {s: 0 for s in TASK_STATUSES}
             for t in tasks:
+                if t.get("iteration") != cur_iter:
+                    continue
                 key = t.get("status") or "todo"
                 counts[key] = counts.get(key, 0) + 1
-            total = len(tasks)
+            total = sum(counts.values())
             pending = [dict(a, source="studio") for a in self.state["approvals"] if a.get("status") == "pending"]
             pending += [dict(a, source="supervisor") for a in sv.get("approvals") or []]
             decided = [dict(a, source="studio") for a in self.state["approvals"] if a.get("status") != "pending"]
@@ -1376,7 +1381,81 @@ class Studio:
             return self.done_task(data.get("task_id"))
         if action == "assign":
             return {"ok": True, **json.loads(self._tool_assign(data))}
+        if action == "add_task":
+            return self.add_task(data)
+        if action == "delete_task":
+            return self.delete_task(data.get("task_id"))
+        if action == "review_task":
+            return self.review_task(data.get("task_id"))
+        if action == "new_iteration":
+            return self.new_iteration(data.get("name"))
         raise ValueError("Unknown studio action.")
+
+    def add_task(self, data: dict[str, Any]) -> dict[str, Any]:
+        title = " ".join(str(data.get("title") or "").split())[:120]
+        if not title:
+            raise ValueError("title is required")
+        detail = _clip(str(data.get("detail") or "").strip(), 2000)
+        with self.lock:
+            task = self._new_task_locked({"title": title, "detail": detail,
+                                          "assignee": str(data.get("assignee") or "")})
+            self._activity_locked("user", "added", f"新建任务 {task['id']}「{title}」", task_id=task["id"])
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        with contextlib.suppress(Exception):
+            self._tick()
+        return {"ok": True, "id": task["id"]}
+
+    def delete_task(self, task_id: Any) -> dict[str, Any]:
+        task = self._task_by_id(task_id)
+        with self.lock:
+            if task.get("status") not in ("todo", "done"):
+                raise ValueError(f"{task['id']} is {task.get('status')}; stop it or put it back to the queue first")
+            self.state["tasks"] = [t for t in self.state["tasks"] if t.get("id") != task["id"]]
+            self._activity_locked("user", "deleted", f"删除任务 {task['id']}「{task.get('title') or ''}」",
+                                  task_id=task["id"])
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        return {"ok": True}
+
+    def review_task(self, task_id: Any) -> dict[str, Any]:
+        task = self._task_by_id(task_id)
+        with self.lock:
+            if task.get("status") != "review":
+                raise ValueError(f"{task['id']} is {task.get('status')}, not waiting for review")
+            self._enqueue_locked(("review", task["id"]))
+            self._activity_locked("user", "review_again", f"让总负责人再验收一次 {task['id']}", task_id=task["id"])
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        return {"ok": True}
+
+    def new_iteration(self, name: Any = "") -> dict[str, Any]:
+        with self.lock:
+            tasks = self.state["tasks"]
+            if any(t.get("status") in ("doing", "review") for t in tasks):
+                raise ValueError("Finish or stop the tasks in progress / waiting for review first")
+            n = _int(self.state.get("iter_seq"), 1, 1, 10 ** 9) + 1
+            label = " ".join(str(name or "").split())[:60] or f"迭代 {n}"
+            self.state["iteration"] = {"id": f"iter-{n}", "name": label, "created": time.time(), "closed": 0}
+            self.state["iter_seq"] = n
+            carried = 0
+            for t in tasks:
+                if t.get("status") == "todo":
+                    t["iteration"] = self.state["iteration"]["id"]
+                    t["iteration_name"] = self.state["iteration"]["name"]
+                    carried += 1
+            done = sum(1 for t in tasks if t.get("status") == "done")
+            self._activity_locked("user", "iteration",
+                                  f"开始 {label}：{done} 个已完成任务归档，{carried} 个待办顺延")
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        with contextlib.suppress(Exception):
+            self._tick()
+        return {"ok": True, "iteration": dict(self.state["iteration"])}
 
     def stop_current(self) -> dict[str, Any]:
         settings = session.load_settings()

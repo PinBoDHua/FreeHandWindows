@@ -288,3 +288,15 @@ main.stu-open > :not(#studio-view) { display: none !important; }
   background: color-mix(in srgb, var(--violet) 6%, var(--raised)); }
 .stu-act.assess b { color: var(--violet); }
 .stu-act.alert b { color: var(--amber); }
+
+/* board extras: empty hint, inline new-task form, assignment select */
+.stu-board-title .stu-spacer { flex: 1; }
+.stu-hint { padding: 12px 14px; border-radius: 12px; border: 1px dashed var(--hair); background: var(--side);
+  font-size: 12.5px; line-height: 1.6; color: var(--muted); }
+.stu-hint[hidden] { display: none; }
+.stu-add-form { display: block; }
+.stu-add-form[hidden] { display: none; }
+.stu-add-fields { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px;
+  border: 1px solid var(--hair); background: var(--raised); }
+.stu-add-detail { resize: vertical; min-height: 46px; line-height: 1.5; }
+.stu-assign { max-width: 128px; padding: 3px 6px; font-size: 12px; }
