@@ -54,6 +54,7 @@ def test_subagent_reads_the_workspace_and_reports_to_the_lead(client, tmp_path, 
         state = state_of(client)
         sub = state["subagents"][0]
         assert "beta needle" in sub["report"] and sub["goal"] == "where is the needle?"
+        assert sub.get("step", 0) >= 2 and "search" in (sub.get("tools") or [])
         assert any(a["actor"] == "subagent" and a["kind"] == "report" and "needle" in a["text"]
                    for a in state["activity"])
         # what the subagent read really came from the workspace tools

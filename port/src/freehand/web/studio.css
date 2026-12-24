@@ -133,6 +133,11 @@ main.stu-open > :not(#studio-view) { display: none !important; }
 .stu-mon-text { font-size: 12.5px; line-height: 1.55; color: var(--soft); overflow-wrap: anywhere; }
 .stu-mon-acts { display: flex; gap: 6px; margin-top: 2px; }
 .stu-mon-acts .quiet { font-size: 12px; padding: 3px 8px; }
+.stu-mon-summary { margin: 0 0 4px; font-size: 12px; line-height: 1.5; color: var(--muted);
+  overflow-wrap: anywhere; }
+.stu-mon-warn { font-size: 12px; line-height: 1.5; color: var(--amber); }
+.stu-sub-details summary { font-size: 12px; color: var(--muted); cursor: pointer; }
+.stu-sub-details .stu-sub-report { max-height: 220px; overflow-y: auto; }
 
 /* side panel: settings */
 .stu-set-card { display: flex; flex-direction: column; gap: 16px; padding: 16px 16px 18px; border-radius: 14px;

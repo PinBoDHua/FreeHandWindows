@@ -781,6 +781,8 @@ class Studio:
                 if sub.get("status") == "running":          # its thread died with the old process: run it again
                     sub["status"] = "queued"
                     sub["started"] = 0.0
+                    sub["step"] = 0
+                    sub["tools"] = []
             for task in self.state["tasks"]:
                 if task.get("status") == "review" and task.get("review_pending"):
                     self._enqueue_locked(("review", str(task.get("id") or "")))
@@ -1700,7 +1702,8 @@ class Studio:
             return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
 
     def _llm_run(self, role: str, system: str, content: str, tools: list[dict[str, Any]],
-                 handler: Any, kind: str, cancel: threading.Event) -> tuple[str, str, str]:
+                 handler: Any, kind: str, cancel: threading.Event,
+                 on_progress: Any = None) -> tuple[str, str, str]:
         """One model turn for a studio role (lead/secretary), through the person's own providers and credentials."""
         agent: Agent | None = None
         try:
@@ -1728,6 +1731,9 @@ class Studio:
                     if cancel.is_set() or self._stop.is_set():
                         return "cancelled", "", ""
                     self._progress(step=step + 1, tools=list(called))
+                    if on_progress is not None:
+                        with contextlib.suppress(Exception):
+                            on_progress(step + 1, list(called))
                     token, cred = agent.credentials()
                     agent._summary_request = request
                     resp = agent._send_once(token, cred)
@@ -1743,6 +1749,9 @@ class Studio:
                         name = str(call.get("name") or "")
                         called.append(name)
                         self._progress(tools=list(called))
+                        if on_progress is not None:
+                            with contextlib.suppress(Exception):
+                                on_progress(step + 1, list(called))
                         try:
                             args = json.loads(call.get("arguments") or "{}")
                         except (TypeError, ValueError) as exc:
@@ -1977,7 +1986,7 @@ class Studio:
             n = _int(self.state.get("next_subagent"), 1, 1, 10 ** 9)
             self.state["next_subagent"] = n + 1
             sub = {"id": f"S{n}", "at": time.time(), "goal": goal, "task_id": task_id, "status": "queued",
-                   "report": "", "finished": 0.0, "started": 0.0}
+                   "report": "", "finished": 0.0, "started": 0.0, "step": 0, "tools": []}
             self.state.setdefault("subagents", []).append(sub)
             self.state["subagents"] = self.state["subagents"][-SUBAGENTS_KEEP:]
             self._activity_locked("lead", "subagent", f"派出子智能体 {sub['id']}：{_clip(goal, 140)}",
@@ -1999,7 +2008,7 @@ class Studio:
                 sub = next((s for s in self.state.get("subagents", []) if s.get("id") == sub_id), None)
                 if sub is None or sub.get("status") != "queued":
                     continue
-                sub.update({"status": "running", "started": time.time()})
+                sub.update({"status": "running", "started": time.time(), "step": 0, "tools": []})
                 self.rev += 1
             threading.Thread(target=self._run_subagent, args=(sub_id,), name="freehand-subagent",
                              daemon=True).start()
@@ -2016,9 +2025,18 @@ class Studio:
         content = (f"Workspace folder: {workspace}" + chr(10) + chr(10) + "## Studio board" + chr(10) + board
                    + chr(10) + chr(10) + "## Your assignment from the lead" + chr(10) + goal + chr(10) + chr(10)
                    + "Use the read-only tools to find facts, then call finish(report).")
+        def progress(step: int, tools: list[str]) -> None:
+            with self.lock:
+                cur = next((s for s in self.state.get("subagents", []) if s.get("id") == sub_id), None)
+                if cur is not None:
+                    cur["step"] = step
+                    cur["tools"] = tools[-4:]
+                    self.rev += 1
+                    self.cond.notify_all()
+
         status, reply, error = self._llm_run(
             "subagent", SYSTEM_SUBAGENT, content, SUBAGENT_TOOLS,
-            lambda n, a: self._subagent_tool(workspace, holder, n, a), "subagent", threading.Event())
+            lambda n, a: self._subagent_tool(workspace, holder, n, a), "subagent", threading.Event(), progress)
         ok = status in ("ok", "max_steps")
         report = (str(holder.get("report") or "").strip() or (reply or "").strip())
         report = _clip(report, 3000) if ok else _clip(error or report or "failed", 500)

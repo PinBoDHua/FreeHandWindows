@@ -97,10 +97,17 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         assert hub.studio.state["tasks"][1]["priority"] == "high"
         page.wait_for("document.querySelector('.stu-pill.prio-high') !== null")
 
-        # monitor tab: live cards for the lead, the secretary and both workers
+        # monitor tab: live work cards for every role, both workers and subagents, with standby reasons
+        assert page.eval("document.querySelector('.stu-work-panel') !== null")
         page.eval("document.querySelector('.stu-tab[data-tab=\"monitor\"]').click()")
         page.wait_for("document.querySelectorAll('.stu-mon-card').length >= 4")
         page.wait_for("document.querySelectorAll('.stu-reset-worker').length >= 1")
+        page.wait_for("document.querySelector('.stu-mon-summary') !== null")
+        mon_text = page.eval("document.querySelector('.stu-mon-summary').parentElement.innerText")
+        assert "实时干活面板" in mon_text or "Live work panel" in mon_text
+        assert "监工" in mon_text or "Supervisor" in mon_text
+        assert "项目管理" in mon_text or "Project management" in mon_text
+        assert "待命" in mon_text or "standby" in mon_text
 
         # settings tab: roomy form cards, the workspace field has the path (not an element), selects filled
         assert "object HTMLInputElement" not in page.eval("document.body.innerText")

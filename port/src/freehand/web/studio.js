@@ -105,6 +105,8 @@
     chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipSub, ui.chipAuto,
       ui.chipErr);
     const tools = el("div", "stu-tools");
+    ui.workPanel = button("btn stu-work-panel", tr("Work panel", "干活面板"), () => showTab("monitor"),
+      tr("See what every role and subagent is doing right now", "查看每个角色和子智能体现在在做什么"));
     ui.refresh = button("btn", tr("Refresh", "刷新"), () => act({ action: "refresh" }));
     ui.stop = button("btn danger", tr("Stop", "停止"), () => act({ action: "stop_job" }),
       tr("Stop what the lead is doing now", "停止总负责人当前的动作"));
@@ -112,7 +114,7 @@
     const close = button("icon stu-close", "", closeStudio, tr("Close", "关闭"));
     close.setAttribute("aria-label", tr("Close", "关闭"));
     close.append(icon("close"));
-    tools.append(ui.refresh, ui.stop, close);
+    tools.append(ui.workPanel, ui.refresh, ui.stop, close);
     bar.append(title, chips, tools);
 
     const body = el("div", "stu-body");
@@ -293,6 +295,38 @@
     return card;
   }
 
+  const roleName = (role) => {
+    const hit = ROLE_LABELS.find((x) => x[0] === role);
+    return hit ? tr(hit[1], hit[2]) : role || "";
+  };
+
+  function secretaryIdle(mode) {
+    if (mode === "chat") return tr("idle · talks when @secretary is mentioned", "空闲 · 待命（群聊 @秘书 时回复）");
+    if (mode === "agent") return tr("idle · @secretary in group chat; may add tasks",
+      "空闲 · 待命（群聊 @秘书 时回复，可建任务）");
+    return tr("idle · minimal: runs when you click Brief", "空闲 · 待命（点「简报」时才运行）");
+  }
+
+  function roleElapsed(start, end) {
+    if (!start) return "";
+    const sec = Math.max(0, Math.round((end || data.now || Date.now() / 1000) - start));
+    if (sec < 60) return tr(`${sec}s`, `${sec} 秒`);
+    const m = Math.floor(sec / 60);
+    if (m < 60) return tr(`${m}m ${sec % 60}s`, `${m} 分 ${sec % 60} 秒`);
+    return tr(`${Math.floor(m / 60)}h ${m % 60}m`, `${Math.floor(m / 60)} 小时 ${m % 60} 分`);
+  }
+
+  function busyDetail(busy, base) {
+    if (!busy) return base || "";
+    const bits = [];
+    if (base) bits.push(base);
+    if (busy.step) bits.push(tr(`step ${busy.step}`, `第 ${busy.step} 步`));
+    const tools = busy.tools || [];
+    if (tools.length) bits.push(tr(`last tool: ${tools[tools.length - 1]}`, `最近工具：${tools[tools.length - 1]}`));
+    if (busy.since) bits.push(tr(`running ${roleElapsed(busy.since)}`, `已运行 ${roleElapsed(busy.since)}`));
+    return bits.join(" · ");
+  }
+
   function drawTeam() {
     const t = data.team || {};
     const key = JSON.stringify([t.supervisor, t.lead, t.secretary, t.pm, t.groups]);
@@ -323,12 +357,16 @@
     ui.team.append(svCard);
     const lead = t.lead || {};
     ui.team.append(personCard(tr("Lead", "总负责人"), lead.model || "",
-      lead.state === "working" ? lead.doing || tr("working…", "处理中…") : tr("idle", "空闲"),
+      lead.state === "working" ? busyDetail((data.busy && data.busy.role === "lead") ? data.busy : null,
+        lead.doing || tr("working…", "处理中…"))
+        : tr("idle · waiting for a message or autopilot goal", "空闲 · 待命（等待消息或自动目标）"),
       lead.state === "working", null, "lead"));
     const sec = t.secretary || {};
+    const secBusy = (data.busy && data.busy.role === "secretary") ? data.busy : null;
     ui.team.append(personCard(tr("Secretary", "秘书"), sec.model || "",
-      sec.state === "working" ? tr("writing a brief…", "正在写简报…")
-        : `${tr("idle", "空闲")} · ${tr("mode", "模式")} ${sec.mode || "minimal"}`,
+      sec.state === "working" ? busyDetail(secBusy, secBusy && secBusy.kind === "brief"
+        ? tr("writing a brief…", "正在写简报…") : tr("replying in group chat…", "正在回复群聊…"))
+        : secretaryIdle(sec.mode),
       sec.state === "working",
       button("btn stu-mini", tr("Brief", "简报"), () => act({ action: "brief" }),
         tr("Ask the secretary for a short briefing", "让秘书写一份当前简报")), "secretary"));
@@ -353,8 +391,11 @@
       ui.team.append(card);
     }
     const pm = t.pm || {};
+    const pmBusy = (data.busy && data.busy.role === "pm") ? data.busy : null;
     ui.team.append(personCard(tr("Project management", "项目管理"), pm.model || "",
-      pm.state === "working" ? pm.doing || tr("working…", "处理中…") : tr("idle", "空闲"), pm.state === "working",
+      pm.state === "working" ? busyDetail(pmBusy, pm.doing || tr("working…", "处理中…"))
+        : tr("idle · waits for accepted tasks or Tidy git", "空闲 · 待命（验收通过后收尾或点「收尾 git」）"),
+      pm.state === "working",
       button("btn stu-mini stu-pm-run", tr("Tidy git", "收尾 git"), () => act({ action: "pm_run" }),
         tr("Commit and merge finished worker branches, report blockers",
           "提交并合并已完成任务的分支，报告阻塞")), "pm"));
@@ -1025,23 +1066,47 @@
   }
 
   function drawMonitor() {
-    const key = JSON.stringify([data.team.workers, data.team.lead, data.team.secretary, data.subagents]);
+    const key = JSON.stringify([data.team.supervisor, data.team.lead, data.team.secretary, data.team.pm,
+      data.team.workers, data.subagents, data.busy, data.queued, Math.floor((data.now || 0) / 5)]);
     if (key === keys.monitor) return;
     keys.monitor = key;
     const p = ui.panelMonitor;
     p.replaceChildren();
-    p.append(el("h3", "stu-sec-head", tr("Live monitor (read-only)", "实时监控（只读）")));
+    p.append(el("h3", "stu-sec-head", tr("Live work panel (read-only)", "实时干活面板（只读）")));
+    const busy = data.busy || null;
+    const queued = data.queued || [];
+    const headBits = [busy
+      ? tr(`Running: ${roleName(busy.role)} · ${busyDetail(busy, "")}`,
+        `正在运行：${roleName(busy.role)} · ${busyDetail(busy, "")}`)
+      : tr("No role is running a model turn right now.", "当前没有角色在运行模型回合。")];
+    if (queued.length) headBits.push(tr(`Queued jobs: ${queued.join(", ")}`, `排队任务：${queued.join(", ")}`));
+    p.append(el("div", "stu-mon-summary", headBits.join(" · ")));
+    const svc = data.team.supervisor || {};
     const lead = data.team.lead || {};
     const sec = data.team.secretary || {};
+    const pm = data.team.pm || {};
+    const leadBusy = (busy && busy.role === "lead") ? busy : null;
+    const secBusy = (busy && busy.role === "secretary") ? busy : null;
+    const pmBusy = (busy && busy.role === "pm") ? busy : null;
     const top = el("div", "stu-mon-list");
     top.append(
-      monitorRow(tr("Lead", "总负责人"),
-        lead.state === "working" ? lead.doing || tr("working…", "处理中…") : tr("idle", "空闲"),
+      monitorRow(tr("Supervisor", "监工"), svc.state === "working"
+        ? svc.doing || tr("checking…", "巡检中…")
+        : tr("standby · waits for the next periodic check or event", "待命 · 等待下次定时巡检或事件"),
+        svc.model || "", svc.state === "working"),
+      monitorRow(tr("Lead", "总负责人"), lead.state === "working"
+        ? busyDetail(leadBusy, lead.doing || tr("working…", "处理中…"))
+        : tr("standby · waits for a message, review or autopilot goal", "待命 · 等待消息、验收或自动运行目标"),
         lead.model || "", lead.state === "working"),
-      monitorRow(tr("Secretary", "秘书"),
-        sec.state === "working" ? tr("writing a brief…", "正在写简报…")
-          : `${tr("idle", "空闲")} · ${tr("mode", "模式")} ${sec.mode || "minimal"}`,
-        sec.model || "", sec.state === "working"));
+      monitorRow(tr("Secretary", "秘书"), sec.state === "working"
+        ? busyDetail(secBusy, secBusy && secBusy.kind === "brief"
+          ? tr("writing a brief…", "正在写简报…") : tr("replying in group chat…", "正在回复群聊…"))
+        : secretaryIdle(sec.mode),
+        sec.model || "", sec.state === "working"),
+      monitorRow(tr("Project management", "项目管理"), pm.state === "working"
+        ? busyDetail(pmBusy, pm.doing || tr("looking after git…", "处理 git…"))
+        : tr("standby · waits for accepted tasks or Tidy git", "待命 · 验收通过后收尾或点「收尾 git」"),
+        pm.model || "", pm.state === "working"));
     p.append(top);
     p.append(el("h3", "stu-sec-head stu-gap", tr("Workers", "组员")));
     const list = el("div", "stu-mon-list");
@@ -1055,7 +1120,11 @@
       if (w.steps) bits.push(tr(`${w.steps} steps`, `${w.steps} 步`));
       if (w.cost) bits.push(`$${Number(w.cost).toFixed(2)}`);
       if (w.doing) bits.push(w.doing);
-      card.append(head, el("div", "stu-mon-text", bits.join(" · ") || tr("nothing running", "没有在跑的任务")));
+      let summary = bits.join(" · ");
+      if (!summary && (w.state || "idle") === "idle") {
+        summary = tr("standby · waiting for a todo task to be dispatched", "待命 · 等待待办任务派工");
+      }
+      card.append(head, el("div", "stu-mon-text", summary || tr("nothing running", "没有在跑的任务")));
       const acts = el("div", "stu-mon-acts");
       if (w.session) {
         acts.append(button("quiet", tr("Open session", "打开会话"), () => openSessionFromPanel(w.session)));
@@ -1072,7 +1141,7 @@
     if (!(data.team.workers || []).length) list.append(el("div", "stu-muted", tr("No workers.", "没有组员。")));
     p.append(list);
     p.append(el("h3", "stu-sec-head stu-gap", tr("Subagents", "子智能体")));
-    const subs = [...(data.subagents || [])].reverse().slice(0, 8);
+    const subs = [...(data.subagents || [])].reverse().slice(0, 12);
     const slist = el("div", "stu-mon-list");
     if (!subs.length) {
       slist.append(el("div", "stu-muted", tr("None yet: the lead can spawn one to investigate read-only.",
@@ -1086,8 +1155,34 @@
       top.append(el("span", "stu-dot " + dot), el("span", "stu-mon-name", sub.id),
         el("span", "stu-pill", stateLabel(AGENT_STATES, sub.status)));
       if (sub.task_id) top.append(el("span", "stu-pill h-warn", sub.task_id));
+      const meta = [];
+      if (sub.status === "running") {
+        meta.push(tr("read-only investigation", "只读调查中"));
+        if (sub.step) meta.push(tr(`step ${sub.step}`, `第 ${sub.step} 步`));
+        const tools = sub.tools || [];
+        if (tools.length) {
+          meta.push(tr(`tools: ${tools.slice(-4).join(" → ")}`, `最近工具：${tools.slice(-4).join(" → ")}`));
+        }
+        if (sub.started) meta.push(tr(`running ${roleElapsed(sub.started)}`, `已运行 ${roleElapsed(sub.started)}`));
+      } else if (sub.status === "queued") {
+        if (sub.at) meta.push(tr(`queued ${roleElapsed(sub.at)}`, `已排队 ${roleElapsed(sub.at)}`));
+      } else if (sub.started && sub.finished) {
+        meta.push(tr(`took ${roleElapsed(sub.started, sub.finished)}`,
+          `用时 ${roleElapsed(sub.started, sub.finished)}`));
+        if (sub.step) meta.push(tr(`${sub.step} steps`, `${sub.step} 步`));
+      }
+      if (meta.length) top.append(el("span", "stu-mon-sub", meta.join(" · ")));
       card.append(top, el("div", "stu-mon-text", sub.goal || ""));
-      if (sub.report) card.append(el("div", "stu-sub-report", sub.report));
+      if (sub.report === "(no report)") {
+        card.append(el("div", "stu-mon-warn", tr("No report: the subagent did not call finish(report).",
+          "没有报告：子智能体没有调用 finish(report)。")));
+      } else if (sub.report) {
+        const det = el("details", "stu-sub-details");
+        if (sub === subs[0]) det.open = true;
+        det.append(el("summary", "", tr(`report (${sub.report.length} chars)`, `查看报告（${sub.report.length} 字）`)),
+          el("div", "stu-sub-report", sub.report));
+        card.append(det);
+      }
       slist.append(card);
     }
     p.append(slist);
