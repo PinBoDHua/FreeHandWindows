@@ -2016,3 +2016,70 @@ def test_refused_body_cleanup_is_bounded_even_if_input_keeps_arriving(monkeypatc
     server.Handler._drain_body(Mock(headers=handler.headers, _body_read=False, rfile=handler.rfile, connection=handler.connection))
     handler.rfile.read1.assert_called_once_with(64 * 1024)
     handler.connection.settimeout.assert_called_once_with(pytest.approx(0.24))
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_failed_turn_does_not_append_an_old_steer_to_the_next_prompt(project, monkeypatch, with_image):
+    from freehand.runtime.agent import ModelError
+
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid = project.request("/api/sessions", {})[1]["id"]
+        c = project.hub.controller(sid)
+        png = b"\x89PNG\r\n\x1a\nqueued"
+
+        def fail_first_call():
+            c.send("pending correction", [("shot.png", png)] if with_image else [])
+            raise ModelError(400, "invalid request")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(c.agent, "call_model", fail_first_call)
+            assert c.send("start") == "started"
+            c.worker.join(10)
+        assert not c.busy and not c.state()["queued_messages"]
+        assert [e["status"] for e in c.buffer if e["type"] == "turn_end"] == ["error"]
+        returned = [e for e in c.buffer if e["type"] == "returned"]
+        assert c.send("new prompt") == "started"
+        c.worker.join(10)
+        assert not c.busy and len(srv.requests) == 1
+        sent = json.dumps(srv.requests[0]["input"])
+        assert "new prompt" in sent and "pending correction" not in sent and "input_image" not in sent
+        assert [e["texts"] for e in returned] == [["pending correction"]]
+        images = [(im["name"], base64.b64decode(im["data"])) for im in returned[0]["images"]]
+        assert images == ([("shot.png", png)] if with_image else [])
+    finally:
+        srv.close()
+
+
+def test_failed_turn_returns_only_waiting_messages_in_composer_order(project, monkeypatch):
+    session.set_trust(project.hub.cwd, True)
+    sid = project.request("/api/sessions", {})[1]["id"]
+    c = project.hub.controller(sid)
+    monkeypatch.setattr(c, "turn", lambda text, images: False)
+    c.busy = True
+    c.send("delivered")
+    c.agent.steered(["delivered"])
+    c.send("withdrawn")
+    c.unqueue("withdrawn")
+    c.agent.queue_message("shared command output")
+    c.send("same", [("first.png", b"\x89PNG\r\n\x1a\nfirst")])
+    c.send("later", mode="queue")
+    c.send("same", [("second.png", b"\x89PNG\r\n\x1a\nsecond")])
+    c.work("start", [])
+    returned = [e for e in c.buffer if e["type"] == "returned"]
+    assert [e["texts"] for e in returned] == [["same", "later", "same"]]
+    images = [(im["name"], base64.b64decode(im["data"])) for im in returned[0]["images"]]
+    assert images == [("first.png", b"\x89PNG\r\n\x1a\nfirst"),
+                      ("second.png", b"\x89PNG\r\n\x1a\nsecond")]
+    assert c.agent.take_pending() == [("shared command output", [])]
+
+
+def test_returned_image_builds_the_composer_payload():
+    png = b"\x89PNG\r\n\x1a\nshot"
+    image = control.returned_image("shot.png", png)
+    assert image["name"] == "shot.png"
+    assert base64.b64decode(image["data"]) == png
+    assert image["url"].startswith("data:image/png;base64,")
+    assert base64.b64decode(image["url"].split(",", 1)[1]) == png

@@ -4478,8 +4478,14 @@ function stopListening() {
 // Tabs can edit different drafts. Merge only local edits into the latest storage value, including on pagehide.
 const drafts = recall("freehand.drafts", {});
 const draftImages = recall("freehand.draftImages", {}), draftFiles = recall("freehand.draftFiles", {});
+function restoreImageURLs(images) {
+  for (const image of images) {
+    const type = image.type || image.mime || (/\.png$/i.test(image.name) ? "image/png" : "image/jpeg");
+    image.url ||= `data:${type};base64,${image.data}`;
+  }
+}
 const draftKey = () => view.session || `new:${(view.folderTarget ? view.folderTarget.folder : view.cwd) || ""}`;
-let draftTimer = 0;
+let draftTimer = 0, draftReady = false;
 const draftsTouched = new Set(), imagesTouched = new Set(), filesTouched = new Set();
 const draftFields = [
   ["freehand.drafts", drafts, draftsTouched],
@@ -4491,6 +4497,8 @@ function rememberAttachments() {
   shownImages = [...view.images];
   shownFiles = [...view.files];
 }
+const sameAttachments = (a = [], b = []) => a.length === b.length
+  && a.every((item, i) => Object.keys({ ...item, ...b[i] }).every((k) => item[k] === b[i][k]));
 function saveDrafts() {
   clearTimeout(draftTimer);
   for (const [field, values, touched] of draftFields) {
@@ -4511,16 +4519,38 @@ function saveDrafts() {
     } catch { /* retry on next save */ }
   }
 }
+function syncAttachments(name, before, stored) {
+  const field = draftFields.find(([key]) => key === name);
+  if (!field) return;
+  const [, all, touched] = field;
+  // Only apply changes from this event. Large images can be saved on the server but absent from localStorage.
+  for (const key of new Set([...Object.keys(before), ...Object.keys(stored)])) {
+    if (key === draftKey() || sameAttachments(before[key], stored[key])) continue;
+    // A slow read still owns its arrays, and a local edit may be waiting for the save timer.
+    if (touched.has(key) || attachmentReads.some((r) => r.key === key && !r.error)) continue;
+    const list = stored[key];
+    if (Array.isArray(list) && list.length) {
+      if (all === draftImages) restoreImageURLs(list);
+      all[key] = list;
+    } else {
+      delete all[key];
+    }
+  }
+}
 addEventListener("storage", (event) => {
   const name = window.freehandStorage?.localKey?.(event.key || "") ?? event.key;
   const field = draftFields.find(([key]) => key === name);
   if (!field) return;
-  const [, values, touched] = field;
   try {
     const stored = JSON.parse(event.newValue || "{}");
-    for (const key of new Set([...Object.keys(values), ...Object.keys(stored)])) {
-      if (touched.has(key) || key === draftKey()) continue;
-      if (key in stored) values[key] = stored[key]; else delete values[key];
+    if (name === "freehand.drafts") {
+      const [, values, touched] = field;
+      for (const key of new Set([...Object.keys(values), ...Object.keys(stored)])) {
+        if (touched.has(key) || key === draftKey()) continue;
+        if (key in stored) values[key] = stored[key]; else delete values[key];
+      }
+    } else {
+      syncAttachments(name, JSON.parse(event.oldValue || "{}"), stored);
     }
     if (view.overview) drawSessions();               // a pen may have come or gone
   } catch { /* not ours to read */ }
@@ -4528,6 +4558,10 @@ addEventListener("storage", (event) => {
 // a reload or a closed window within the wait would lose the last words typed
 addEventListener("pagehide", saveDrafts);
 function keepDraft() {
+  // Opening a session on page load leaves an empty composer behind, not a cleared new conversation draft.
+  // Keep edits made while the session is still loading.
+  if (!draftReady && !input.value && !view.images.length && !view.files.length) return;
+  draftReady = true;
   window.freehandSuggestions?.draftChanged();
   const key = draftKey(), had = hasDraft(key);
   const changed = (a, b) => a.length !== b.length || a.some((item, i) => item !== b[i]);
@@ -4546,16 +4580,14 @@ function keepDraft() {
   if (view.session && view.overview && had !== hasDraft(key)) drawSessions();
 }
 function bringDraft() {
+  draftReady = true;
   hidePopup();
   const key = draftKey();
   backlog.at = -1;
   input.value = drafts[key] || "";
   view.images = draftImages[key] || [];
   view.files = draftFiles[key] || [];
-  for (const image of view.images) {
-    const type = image.type || image.mime || (/\.png$/i.test(image.name) ? "image/png" : "image/jpeg");
-    image.url ||= `data:${type};base64,${image.data}`;
-  }
+  restoreImageURLs(view.images);
   rememberAttachments();
   drawThumbs();
   grow();
