@@ -357,6 +357,8 @@ class Controller:
         self._sequence = sequence if sequence is not None else count()
         self.seq = self._replay_floor = next(self._sequence)
         self.buffer: deque[dict[str, Any]] = deque(maxlen=500)   # recent events for SSE Last-Event-ID replay
+        # A tab can leave before a follow-up is returned. Keep it until the draft save succeeds.
+        self.pending_returns: dict[str, dict[str, Any]] = {}
         self.titling = False
         self.title_worker: threading.Thread | None = None   # running only; titling also latches the one try
         self.asked_at = 0.0                               # when the person last sent a message that started a turn
@@ -417,6 +419,9 @@ class Controller:
                 self._said = ""
             self.seq = next(self._sequence)
             event = {**event, "seq": self.seq}
+            if kind == "returned":
+                event["return_id"] = uuid.uuid4().hex
+                self.pending_returns[event["return_id"]] = event
             if len(self.buffer) == self.buffer.maxlen:
                 self._replay_floor = self.buffer[0]["seq"]
             self.buffer.append(event)
@@ -454,10 +459,11 @@ class Controller:
                 return None
             with self.lock:
                 said, start, seq = self._said, self._reply_start, self.seq
+                returned = list(self.pending_returns.values())
             if said and self._reply_written(start, size):
                 said = ""
             if size == self._journal_size():
-                return {**page, "said": said, "seq": seq}
+                return {**page, "said": said, "seq": seq, "returned": returned}
         return None
 
     def replay_after(self, last_seq: int) -> list[dict[str, Any]] | None:

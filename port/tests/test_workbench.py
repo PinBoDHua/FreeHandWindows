@@ -1012,3 +1012,35 @@ def test_discard_retargeted_link_preserves_edit_to_its_new_target(client):
     assert post(client, "git", sid, action="discard", paths=[link.name], confirm=True)[0] == 200
     assert target.read_text() == "independent edit\n"
     assert link.readlink() == Path("first.txt")
+
+
+def test_failed_background_turn_restores_only_undelivered_followups_until_draft_saves(client, monkeypatch):
+    sid = create(client)
+    c = client.hub.controller(sid)
+    path = f"/api/sessions/{sid}?history=recent"
+    c.busy = True
+    for text in ("delivered", "first", "second"):
+        assert c.send(text, mode="queue") == "queued"
+    turns = []
+    monkeypatch.setattr(c, "turn", lambda text, images: turns.append(text) or len(turns) < 2)
+    c.work("initial request", [])
+    assert turns == ["initial request", "delivered"]
+    opened = client.request(path)[1]
+    returned, = opened["returned"]
+    assert returned["texts"] == ["first", "second"]
+    assert returned["return_id"]
+    assert "delivered" not in returned["texts"]
+    assert c.state()["queued_messages"] == []
+    receipt = {returned["return_id"]: sid}
+    # The snapshot is not a destructive read, even after the SSE replay window expires.
+    for _ in range(c.buffer.maxlen):
+        c.emit({"type": "text", "delta": "x"})
+    assert post(client, "state", changes={"invalid": "value"}, returns=receipt)[0] == 400
+    assert client.request(path)[1]["returned"] == [returned]
+    c.emit({"type": "returned", "texts": ["third"]})
+    assert post(client, "state", changes={"freehand.drafts": {sid: "first\n\nsecond"}}, returns=receipt)[0] == 200
+    remaining, = client.request(path)[1]["returned"]
+    assert remaining["texts"] == ["third"]
+    assert post(client, "state", changes={"freehand.drafts": {sid: "first\n\nsecond\n\nthird"}},
+                returns={remaining["return_id"]: sid})[0] == 200
+    assert client.request(path)[1]["returned"] == []

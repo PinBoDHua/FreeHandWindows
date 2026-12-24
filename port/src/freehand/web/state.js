@@ -20,6 +20,8 @@
   const backupWrites = new Set();
   let unacknowledged = null, cleanupRetry = null;
   const client = crypto.randomUUID();
+  const returns = new Map();  // return ID -> session, retained across failed draft saves
+  const imported = new Set(), received = new Set();
   const storageError = () => lastError || backupError;
   const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: storageError() }));
   const enqueue = (key, value, old) => {
@@ -88,11 +90,12 @@
     if (flight && leaving !== true) { const ok = await flight; return ok ? flush() : false; }
     // Unloading cannot wait for an older request. Its higher revision covers that request too, in case it dies.
     if (flight && leaving === true) pending = merge(sending, pending);
-    if (!Object.keys(pending).length) return !lastError;
+    if (!Object.keys(pending).length && !returns.size) return !lastError;
     const changes = pending;
     sending = changes;
     pending = {};
     const sent = ++seq;
+    const receipts = returns.size ? Object.fromEntries(returns) : undefined;
     const sync = async (batch) => {
       const abort = new AbortController();
       const timeout = setTimeout(() => abort.abort(), 15000);
@@ -101,13 +104,17 @@
         if (attachments.includes(field) && new Blob([JSON.stringify(batch[field])]).size > 48_000_000) {
           throw new Error("Draft attachments exceed 48 MB. Remove some attachments to save the rest.");
         }
-        const body = JSON.stringify({ changes: batch, client, seq: sent, scope });
+        const body = JSON.stringify({ changes: batch, client, seq: sent, scope, returns: receipts });
         const response = await fetch("/api/workbench/state", { method: "POST",
           headers: { "Content-Type": "application/json", ...window.freehandAuthHeaders() }, body,
           signal: abort.signal,
           // keepalive has a shared byte quota, not a JavaScript character limit (notably for Chinese drafts).
           keepalive: leaving === true && new Blob([body]).size < 50000 });
         if (!response.ok) throw new Error((await response.json()).error || "Draft storage unavailable");
+        for (const id of Object.keys(receipts || {})) {
+          returns.delete(id);
+          try { localStorage.removeItem(`draftReturn:${id}`); } catch { /* storage disabled */ }
+        }
         return batch;
       } catch (error) {
         // A pagehide save supersedes the older one; its late failure must not resurrect stale drafts or warnings.
@@ -122,7 +129,9 @@
     const request = (async () => {
       lastError = "";
       // pagehide cannot wait for the first response before submitting the remaining keepalive requests.
-      const saved = (await Promise.all(batches(changes).map(sync))).filter(Boolean).reduce(merge, {});
+      const parts = batches(changes);
+      if (!parts.length && receipts) parts.push({});   // only receipts to confirm: still send them
+      const saved = (await Promise.all(parts.map(sync))).filter(Boolean).reduce(merge, {});
       if (Object.keys(saved).length) await acknowledge(saved, sent);
       if (sent === seq) report();
       return !lastError;
@@ -154,6 +163,7 @@
     for (let i = 0; i < localStorage.length; i++) {
       const key = localKey(localStorage.key(i) || "");
       if (known(key) && !(key in saved)) {
+        imported.add(key);
         values[key] = nativeGet.call(localStorage, storageKey(key));
         enqueue(key, values[key], null);
       }
@@ -182,6 +192,8 @@
   addEventListener("storage", (event) => {
     const key = localKey(event.key || "");
     if (known(key)) {
+      imported.delete(key);
+      if (dictionary.has(key)) received.add(key);
       if (event.newValue === null) delete values[key]; else values[key] = event.newValue;
     }
   });
@@ -194,7 +206,39 @@
       cleanupRetry = acknowledge(unacknowledged, seq).finally(() => { cleanupRetry = null; report(); });
     }
   }, 5000);
+  // On reload after a failed save, text and images can come from different stores. Only skip the parts
+  // actually imported from this browser's copy. Equal text in an unrelated draft is not a receipt.
+  function importedReturn(id, key, sid, current) {
+    if (!id) return false;
+    try {
+      if (!JSON.parse(localStorage.getItem(`draftReturn:${id}`) || "[]").includes(key)) return false;
+      if (imported.has(key)) return true;
+      if (!sid || !received.has(key)) return false;
+      const value = JSON.parse(values[key] || "{}")[sid];
+      // Stored draft images omit their tab-local URL; live composer images have it restored on display.
+      const currentValue = key === "freehand.draftImages" && Array.isArray(current)
+        ? current.map(({ url, ...rest }) => rest) : current;
+      return value !== undefined && JSON.stringify(value) === JSON.stringify(currentValue);
+    } catch { return false; }
+  }
+  function ackReturns(sid, ids, draft) {
+    // A storage event can make the restored draft look unchanged while the other tab's save is
+    // still in flight. Persist our copy with the receipt even if the other tab never finishes.
+    for (const [key, value] of Object.entries(draft)) {
+      if (value.length && received.has(key) && !Object.hasOwn(pending[key] || {}, sid)) {
+        enqueue(key, JSON.stringify({ [sid]: value }), null);
+      }
+    }
+    for (const id of ids) returns.set(id, sid);
+    try {
+      const keys = ["freehand.drafts", "freehand.draftImages"].filter((key) =>
+        values[key] && nativeGet.call(localStorage, storageKey(key)) === values[key]);
+      for (const id of ids) localStorage.setItem(`draftReturn:${id}`, JSON.stringify(keys));
+    } catch { /* The service still holds the return if browser storage is disabled. */ }
+    void flush();
+  }
   window.freehandStorage = {
-    flush, ensureSaved, localKey, backupReady: () => Promise.all(backupWrites), get error() { return storageError(); },
+    flush, ensureSaved, localKey, ackReturns, importedReturn,
+    backupReady: () => Promise.all(backupWrites), get error() { return storageError(); },
   };
 })();
