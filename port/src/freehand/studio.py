@@ -39,6 +39,7 @@ from freehand.runtime.compaction import SummaryRequest
 POLL_S = 1.5
 DEBOUNCE_S = 1.0
 MAX_STEPS = 8
+SUBAGENT_MAX_STEPS = 24
 ACTIVITY_KEEP = 300
 CHAT_KEEP = 120
 APPROVALS_KEEP = 60
@@ -1722,7 +1723,8 @@ class Studio:
                 request.prompt = system
                 request.items = [agent.provider.user([{"type": "input_text", "text": content}])]
                 called: list[str] = []
-                for step in range(MAX_STEPS):
+                steps = SUBAGENT_MAX_STEPS if role == "subagent" else MAX_STEPS
+                for step in range(steps):
                     if cancel.is_set() or self._stop.is_set():
                         return "cancelled", "", ""
                     self._progress(step=step + 1, tools=list(called))

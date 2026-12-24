@@ -66,6 +66,26 @@ def test_subagent_reads_the_workspace_and_reports_to_the_lead(client, tmp_path, 
         srv.close()
 
 
+def test_subagent_can_finish_after_more_than_lead_step_budget(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    git_setup(tmp_path)
+    responses = [[call("list_files", i, pattern="*.txt")] for i in range(1, 9)]
+    responses.append([call("finish", 9, report="finished after nine steps"), say("done")])
+    srv = FakeResponses(responses)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        spawned = json.loads(sup._tool("chat", "spawn_subagent", {"goal": "look around thoroughly"}))
+        assert spawned["ok"] is True
+        wait_until(lambda: state_of(client)["subagents"][0]["status"] == "done", what="the long subagent report")
+        sub = state_of(client)["subagents"][0]
+        assert sub["report"] == "finished after nine steps", sub["report"]
+    finally:
+        srv.close()
+
+
 def test_subagent_tools_skip_ignored_and_heavy_folders(client, tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
