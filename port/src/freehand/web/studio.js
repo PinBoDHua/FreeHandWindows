@@ -30,7 +30,7 @@
     done: ["done", "已完成"] };
   const ACTOR = { lead: ["Lead", "总负责人"], secretary: ["Secretary", "秘书"], user: ["You", "你"],
     studio: ["Studio", "工作室"], supervisor: ["Supervisor", "监工"], pm: ["Project manager", "项目管理"],
-    subagent: ["Subagent", "子智能体"] };
+    subagent: ["Subagent", "子智能体"], autopilot: ["Autopilot", "自动运行"] };
   const AGENT_STATES = { queued: ["queued", "排队"], running: ["working", "运行中"], done: ["done", "完成"],
     failed: ["failed", "失败"] };
   const PRIORITIES = { high: ["high", "高"], normal: ["normal", "普通"], low: ["low", "低"] };
@@ -97,10 +97,13 @@
     ui.chipSec = el("span", "stu-chip");
     ui.chipSub = el("span", "stu-chip");
     ui.chipSub.hidden = true;
+    ui.chipAuto = el("span", "stu-chip auto");
+    ui.chipAuto.hidden = true;
     ui.chipErr = el("span", "stu-chip warn");
     ui.chipErr.hidden = true;
     ui.chipErr.textContent = tr("error", "有错误");
-    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipSub, ui.chipErr);
+    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipSub, ui.chipAuto,
+      ui.chipErr);
     const tools = el("div", "stu-tools");
     ui.refresh = button("btn", tr("Refresh", "刷新"), () => act({ action: "refresh" }));
     ui.stop = button("btn danger", tr("Stop", "停止"), () => act({ action: "stop_job" }),
@@ -202,8 +205,8 @@
     tabs.setAttribute("role", "tablist");
     ui.tabs = {};
     for (const [id, en, cn] of [["feed", "Messages", "消息"], ["approvals", "Approvals", "审批"],
-      ["monitor", "Monitor", "监控"], ["supervisor", "Supervisor", "监工"], ["settings", "Settings", "设置"],
-      ["history", "History", "历史"]]) {
+      ["monitor", "Monitor", "监控"], ["auto", "Autopilot", "自动运行"], ["supervisor", "Supervisor", "监工"],
+      ["settings", "Settings", "设置"], ["history", "History", "历史"]]) {
       const b = button("stu-tab", tr(en, cn), () => {
         tab = id;
         keys.tab = "";
@@ -219,11 +222,12 @@
     ui.panelFeed = el("div", "stu-panel");
     ui.panelApprovals = el("div", "stu-panel");
     ui.panelMonitor = el("div", "stu-panel");
+    ui.panelAuto = el("div", "stu-panel");
     ui.panelSupervisor = el("div", "stu-panel");
     ui.panelSettings = el("div", "stu-panel");
     ui.panelHistory = el("div", "stu-panel");
-    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelSupervisor, ui.panelSettings,
-      ui.panelHistory);
+    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelAuto, ui.panelSupervisor,
+      ui.panelSettings, ui.panelHistory);
     side.append(tabs, panels, buildComposer());
     body.append(mainCol, side);
     root.append(bar, body);
@@ -250,11 +254,21 @@
     ui.chipErr.hidden = !data.last_error;
     if (data.last_error) ui.chipErr.title = data.last_error;
     else ui.chipErr.removeAttribute("title");
+    const ap = data.autopilot || {};
+    ui.chipAuto.hidden = !ap.enabled;
+    if (ap.enabled) {
+      ui.chipAuto.textContent = tr("autopilot on", "自动运行中");
+      ui.chipAuto.title = ap.idle
+        ? tr("Autopilot is idle: waiting for the next upstream check or idea",
+          "自动运行空闲：等待下次上游检查或自主目标")
+        : tr("Autopilot is working", "自动运行正在工作");
+    }
     ui.state.replaceChildren();
     ui.state.classList.toggle("live", Boolean(data.busy));
     if (data.busy) {
-      const who = data.busy.role === "secretary" ? tr("secretary", "秘书")
-        : data.busy.role === "pm" ? tr("project manager", "项目管理") : tr("lead", "总负责人");
+      const who = data.busy.auto ? tr("autopilot", "自动运行")
+        : data.busy.role === "secretary" ? tr("secretary", "秘书")
+          : data.busy.role === "pm" ? tr("project manager", "项目管理") : tr("lead", "总负责人");
       const what = data.busy.kind === "review"
         ? tr(`reviewing ${data.busy.task_id || ""}`, `验收 ${data.busy.task_id || ""}`)
         : data.busy.kind === "brief" ? tr("briefing", "写简报")
@@ -1079,6 +1093,199 @@
     p.append(slist);
   }
 
+  // ---- side panel: autopilot (upstream watch, self iteration, unattended behaviour) -------------------------- //
+  function drawAutopilot() {
+    const ap = data.autopilot || {};
+    const key = JSON.stringify([ap, zh() ? 1 : 0]);
+    if (key === keys.autopilot) return;
+    keys.autopilot = key;
+    const p = ui.panelAuto;
+    p.replaceChildren();
+    const status = card("");
+    const head = el("div", "stu-auto-head");
+    const onLabel = el("label", "stu-toggle stu-auto-on");
+    const onBox = el("input");
+    onBox.type = "checkbox";
+    onBox.checked = Boolean(ap.enabled);
+    onBox.addEventListener("change", () => act({ action: "prefs", autopilot: { enabled: onBox.checked } }));
+    onLabel.append(onBox, el("span", "", tr("Autopilot", "自动运行")));
+    const pill = el("span", `stu-pill ${ap.enabled ? (ap.idle ? "lead" : "h-warn") : ""}`,
+      ap.enabled ? (ap.idle ? tr("idle · watching", "空闲 · 待命") : tr("working", "运行中"))
+        : tr("off", "已关闭"));
+    head.append(onLabel, pill);
+    status.append(head);
+    const goalsCap = ap.goals_per_day ? `/${ap.goals_per_day}` : tr("/∞", "/不限");
+    const tasksCap = ap.tasks_per_day ? `/${ap.tasks_per_day}` : tr("/∞", "/不限");
+    status.append(el("div", "stu-usage", tr(
+      `Today: ${ap.goals_today || 0}${goalsCap} goals · ${ap.tasks_today || 0}${tasksCap} tasks`,
+      `今日：${ap.goals_today || 0}${goalsCap} 个目标 · ${ap.tasks_today || 0}${tasksCap} 个任务`)));
+    if (ap.last_result) {
+      status.append(el("div", "stu-auto-last" + (ap.last_result_kind === "error" ? " error" : ""),
+        `${ap.last_result_at ? `${clock(ap.last_result_at)} · ` : ""}${ap.last_result}`));
+    } else {
+      status.append(el("div", "stu-muted", tr("No Autopilot activity yet.", "自动运行还没有动作。")));
+    }
+    status.append(el("div", "stu-muted", tr(
+      "Autopilot works locally (branches, commits, merges) and never pushes or deploys.",
+      "自动运行只在本地工作（分支、提交、合并），不会推送远端或部署到本机。")));
+    p.append(status);
+
+    const until = (ts) => {
+      if (!ts) return tr("not checked yet", "尚未检查");
+      const left = Math.round((ts - (data.now || Date.now() / 1000)) / 60);
+      return left <= 0 ? tr("soon", "即将") : tr(`in ${left}m`, `${left} 分钟后`);
+    };
+    const textInput = (value, aria, onCommit) => {
+      const i = el("input", "stu-input");
+      i.type = "text";
+      i.value = value || "";
+      i.setAttribute("aria-label", aria);
+      i.addEventListener("change", () => onCommit(i.value));
+      return i;
+    };
+    const up = card(tr("Upstream watch", "上游监听"));
+    const upLabel = el("label", "stu-toggle");
+    const upBox = el("input");
+    upBox.type = "checkbox";
+    upBox.checked = ap.upstream_enabled !== false;
+    upBox.addEventListener("change", () => act({ action: "prefs", autopilot: { upstream_enabled: upBox.checked } }));
+    upLabel.append(upBox, el("span", "", tr("Watch upstream for new commits", "监听上游新提交")));
+    up.append(field(tr("Upstream", "上游"), upLabel, tr(
+      "When the upstream branch moves past the local sync baseline, the lead plans the port and the team runs it.",
+      "上游分支超过本地同步基线时，总负责人会拆解移植计划，团队自动执行。")));
+    const urlRow = el("div", "stu-field-row");
+    urlRow.append(textInput(ap.upstream_url, tr("Upstream repository URL", "上游仓库地址"),
+      (v) => act({ action: "prefs", autopilot: { upstream_url: v } })));
+    up.append(field(tr("Repository", "仓库地址"), urlRow));
+    const brRow = el("div", "stu-field-row");
+    brRow.append(textInput(ap.upstream_branch || "main", tr("Upstream branch", "上游分支"),
+      (v) => act({ action: "prefs", autopilot: { upstream_branch: v } })));
+    up.append(field(tr("Branch", "分支"), brRow));
+    const pxRow = el("div", "stu-field-row");
+    pxRow.append(textInput(ap.upstream_proxy, tr("Proxy for git (e.g. http://127.0.0.1:7897)",
+      "git 代理（例如 http://127.0.0.1:7897）"),
+      (v) => act({ action: "prefs", autopilot: { upstream_proxy: v } })));
+    up.append(field(tr("Proxy", "代理"), pxRow, tr(
+      "Needed when GitHub is reachable only through a local proxy; empty = git's own setting.",
+      "只有通过本机代理才能访问 GitHub 时需要；留空 = 使用 git 自己的配置。")));
+    const upRow = el("div", "stu-field-row");
+    const upInt = el("select", "stu-select stu-effort");
+    upInt.setAttribute("aria-label", tr("Upstream check interval", "上游检查间隔"));
+    for (const n of [5, 15, 30, 60, 120, 240, 480]) {
+      const o = el("option", "", tr(`${n} min`, `${n} 分钟`));
+      o.value = String(n);
+      upInt.append(o);
+    }
+    const curUp = Math.round(Number(ap.upstream_interval_min) || 30);
+    if (![...upInt.options].some((o) => Number(o.value) === curUp)) {
+      const o = el("option", "", tr(`${curUp} min`, `${curUp} 分钟`));
+      o.value = String(curUp);
+      upInt.append(o);
+    }
+    upInt.value = String(curUp);
+    upInt.addEventListener("change", () =>
+      act({ action: "prefs", autopilot: { upstream_interval_min: Number(upInt.value) } }));
+    upRow.append(upInt, button("btn stu-mini stu-auto-check", tr("Check now", "立即检查"),
+      () => act({ action: "autopilot_check" })));
+    up.append(field(tr("Check every", "检查间隔"), upRow));
+    const upBits = [];
+    if (ap.upstream_head) upBits.push(tr(`upstream ${String(ap.upstream_head).slice(0, 10)}`,
+      `上游 ${String(ap.upstream_head).slice(0, 10)}`));
+    if (ap.upstream_baseline) upBits.push(tr(`baseline ${String(ap.upstream_baseline).slice(0, 10)}`,
+      `基线 ${String(ap.upstream_baseline).slice(0, 10)}`));
+    if (ap.upstream_checked_at) upBits.push(tr(`checked ${ago(ap.upstream_checked_at)}`,
+      `上次检查 ${ago(ap.upstream_checked_at)}`));
+    if (ap.upstream_new) upBits.push(tr("new commits found", "发现新提交"));
+    upBits.push(tr(`next check ${until(ap.next_upstream_at)}`, `下次检查 ${until(ap.next_upstream_at)}`));
+    if (ap.upstream_error) upBits.push(tr(`error: ${ap.upstream_error}`, `出错：${ap.upstream_error}`));
+    up.append(el("div", "stu-auto-meta" + (ap.upstream_error ? " error" : ""), upBits.join(" · ")));
+    p.append(up);
+
+    const self = card(tr("Self iteration", "自主迭代"));
+    const selfLabel = el("label", "stu-toggle");
+    const selfBox = el("input");
+    selfBox.type = "checkbox";
+    selfBox.checked = ap.self_enabled !== false;
+    selfBox.addEventListener("change", () => act({ action: "prefs", autopilot: { self_enabled: selfBox.checked } }));
+    selfLabel.append(selfBox, el("span", "", tr("Let the team iterate the Studio itself when idle",
+      "空闲时让团队自主迭代工作室")));
+    self.append(field(tr("Self iteration", "自主迭代"), selfLabel, tr(
+      "When no tasks are running and the interval passed, the lead gets a self-improvement goal.",
+      "没有任务在跑且间隔已到时，总负责人会收到一个自主改进目标。")));
+    const selfRow = el("div", "stu-field-row");
+    const selfInt = el("select", "stu-select stu-effort");
+    selfInt.setAttribute("aria-label", tr("Self-iteration interval", "自主迭代间隔"));
+    for (const n of [15, 30, 60, 120, 240, 480]) {
+      const o = el("option", "", tr(`${n} min`, `${n} 分钟`));
+      o.value = String(n);
+      selfInt.append(o);
+    }
+    const curSelf = Math.round(Number(ap.self_interval_min) || 60);
+    if (![...selfInt.options].some((o) => Number(o.value) === curSelf)) {
+      const o = el("option", "", tr(`${curSelf} min`, `${curSelf} 分钟`));
+      o.value = String(curSelf);
+      selfInt.append(o);
+    }
+    selfInt.value = String(curSelf);
+    selfInt.addEventListener("change", () =>
+      act({ action: "prefs", autopilot: { self_interval_min: Number(selfInt.value) } }));
+    selfRow.append(selfInt, button("btn stu-mini stu-auto-iterate", tr("Iterate now", "立即迭代"),
+      () => act({ action: "autopilot_iterate" })));
+    self.append(field(tr("Every", "间隔"), selfRow));
+    const prompt = el("textarea", "stu-input");
+    prompt.rows = 4;
+    prompt.value = ap.self_prompt || "";
+    prompt.setAttribute("aria-label", tr("Self-iteration prompt", "自主迭代提示词"));
+    prompt.addEventListener("change", () => act({ action: "prefs", autopilot: { self_prompt: prompt.value } }));
+    self.append(field(tr("Prompt", "提示词"), prompt));
+    self.append(el("div", "stu-auto-meta", tr(`next goal ${until(ap.next_self_at)}`,
+      `下次目标 ${until(ap.next_self_at)}`)));
+    p.append(self);
+
+    const rules = card(tr("Unattended behaviour", "无人值守行为"));
+    const toggle = (label, key, checked, hint) => {
+      const row = el("label", "stu-toggle");
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = checked;
+      box.dataset.auto = key;
+      box.addEventListener("change", () => act({ action: "prefs", autopilot: { [key]: box.checked } }));
+      row.append(box, el("span", "", label));
+      return field("", row, hint);
+    };
+    rules.append(toggle(tr("Auto-approve Autopilot plans", "自动批准自动运行的计划"),
+      "auto_approve", ap.auto_approve !== false, tr(
+        "Plans from Autopilot turns become tasks directly (max 8 tasks, daily cap below); over a limit they wait for you.",
+        "自动运行回合提出的计划会直接变成任务（单次最多 8 个，受每日上限限制）；超过时留给你审批。")));
+    rules.append(toggle(tr("Auto commit & merge accepted branches", "自动提交并合并已验收分支"),
+      "auto_merge", ap.auto_merge !== false, tr(
+        "After the lead accepts a task in a worktree, the project manager commits and merges its branch.",
+        "总负责人验收通过带 worktree 的任务后，项目管理会自动提交并合并该分支。")));
+    rules.append(toggle(tr("Start a new iteration before each automatic goal", "每个自动目标前自动开始新迭代"),
+      "auto_iteration", ap.auto_iteration !== false, tr(
+        "Completed tasks are archived in history; anything left to do carries over.",
+        "已完成任务归档到历史；待办任务顺延到新迭代。")));
+    const caps = el("div", "stu-field-row");
+    const num = (value, aria, key) => {
+      const i = el("input", "stu-input stu-auto-num");
+      i.type = "number";
+      i.min = "0";
+      i.step = "1";
+      i.value = String(value ?? 0);
+      i.setAttribute("aria-label", aria);
+      i.addEventListener("change", () => act({ action: "prefs", autopilot: { [key]: Number(i.value) || 0 } }));
+      return i;
+    };
+    caps.append(num(ap.goals_per_day, tr("Automatic goals per day", "每日自动目标数"), "goals_per_day"),
+      el("span", "stu-muted", tr("goals / day", "目标 / 天")),
+      num(ap.tasks_per_day, tr("Automatic tasks per day", "每日自动任务数"), "tasks_per_day"),
+      el("span", "stu-muted", tr("tasks / day", "任务 / 天")));
+    rules.append(field(tr("Daily limits", "每日上限"), caps,
+      tr("0 = no limit. Reaching a limit stops new automatic goals until the next day.",
+        "0 = 不限。达到上限后当天不再启动新的自动目标。")));
+    p.append(rules);
+  }
+
   // ---- side panel: settings (roomy cards, labels above their controls) --------------------------------------- //
   function field(label, control, hint = "") {
     const box = el("div", "stu-field");
@@ -1511,7 +1718,14 @@
       ui.feedChat.replaceChildren();
       for (const m of chat) {
         if (m.role === "user") ui.feedChat.append(el("div", "stu-msg user", m.text));
-        else if (m.role === "secretary") {
+        else if (m.role === "autopilot") {
+          const row = el("div", "stu-msg auto");
+          const label = m.source === "upstream"
+            ? tr("Autopilot · upstream", "自动运行 · 上游更新")
+            : tr("Autopilot · self iteration", "自动运行 · 自主迭代");
+          row.append(el("b", "", label), el("div", "", m.text));
+          ui.feedChat.append(row);
+        } else if (m.role === "secretary") {
           const row = el("div", "stu-msg secretary");
           row.append(el("b", "", tr("Secretary brief", "秘书简报")), el("div", "", m.text));
           ui.feedChat.append(row);
@@ -1692,7 +1906,7 @@
   function render() {
     if (!data || !ui.team) return;
     const panels = { feed: ui.panelFeed, approvals: ui.panelApprovals, monitor: ui.panelMonitor,
-      supervisor: ui.panelSupervisor, settings: ui.panelSettings, history: ui.panelHistory };
+      auto: ui.panelAuto, supervisor: ui.panelSupervisor, settings: ui.panelSettings, history: ui.panelHistory };
     for (const [id, node] of Object.entries(panels)) {
       node.hidden = id !== tab;
       ui.tabs[id].setAttribute("aria-selected", String(id === tab));
@@ -1705,6 +1919,7 @@
     if (tab === "feed") drawFeed();
     else if (tab === "approvals") drawApprovals();
     else if (tab === "monitor") drawMonitor();
+    else if (tab === "auto") drawAutopilot();
     else if (tab === "supervisor") drawSupervisor();
     else if (tab === "settings") {
       drawSettings();

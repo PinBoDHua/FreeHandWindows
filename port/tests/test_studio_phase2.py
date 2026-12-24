@@ -111,7 +111,8 @@ def test_group_chat_routes_mentions_and_the_secretary_modes(client, tmp_path, mo
 
         assert sup.act({"action": "prefs", "secretary_mode": "agent"})["ok"] is True
         assert client.request("/api/studio/act", {"action": "group_post", "text": "@secretary 提醒我一下"})[0] == 200
-        wait_until(lambda: len(srv.requests) == 6, what="the agent-mode secretary turn")
+        wait_until(lambda: len(srv.requests) == 6 and any("好了" in m["text"] for m in group()),
+                   what="the agent-mode secretary turn")
         said = "".join(m["text"] for m in group() if m["from"] == "secretary")
         assert "好了" in said
         assert any(a["kind"] == "notify" and a["text"] == "秘书提醒" for a in state_of(client)["activity"])

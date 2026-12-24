@@ -173,6 +173,8 @@ def test_studio_board_shows_priority_blocked_dependency_history_and_reset(tmp_pa
                  "depends_on": ["T1"], "review_pending": False,
                  "events": [{"at": now - 30, "kind": "created", "text": "created T2"}]},
             ]
+            hub.studio.state["settings"]["autopilot"].update({"upstream_enabled": False,
+                                                              "self_enabled": False})
             hub.studio.rev += 1
         page.wait_for("Boolean(document.querySelector('#studio .i'))")
         page.eval("$('studio').click()")
@@ -187,6 +189,19 @@ def test_studio_board_shows_priority_blocked_dependency_history_and_reset(tmp_pa
         page.wait_for("document.querySelector('.stu-task-event') !== null")
         page.eval("document.querySelector('.stu-tab[data-tab=\"monitor\"]').click()")
         page.wait_for("document.querySelectorAll('.stu-reset-worker').length >= 1")
+        page.eval("document.querySelector('.stu-tab[data-tab=\"auto\"]').click()")
+        page.wait_for("document.querySelector('.stu-auto-check') !== null"
+                      " && document.querySelector('.stu-auto-iterate') !== null")
+        auto_head = page.eval("document.querySelector('.stu-auto-head').innerText")
+        assert "Autopilot" in auto_head or "自动运行" in auto_head
+        assert page.eval("document.querySelectorAll('.stu-auto-num').length") == 2
+        page.eval("document.querySelector('.stu-auto-on input').click()")
+        deadline = 0
+        while deadline < 100 and not hub.studio.state["settings"]["autopilot"].get("enabled"):
+            page.eval("new Promise(r => setTimeout(r, 50))")
+            deadline += 1
+        assert hub.studio.state["settings"]["autopilot"]["enabled"] is True
+        page.wait_for("!document.querySelector('.stu-chip.auto').hidden")
         assert not page.exceptions, page.exceptions
     finally:
         httpd.shutdown()
