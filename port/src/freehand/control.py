@@ -39,6 +39,12 @@ WATCH_EVERY_S = 0.5           # how often the journal is looked at for what anot
 IMAGES_MAX = attachments.IMAGES_MAX
 
 
+def returned_image(name: str, data: bytes) -> dict[str, Any]:
+    """One recovered image as the composer takes it back: its base64 and a data URL to show at once."""
+    return {"name": name, "data": base64.b64encode(data).decode("ascii"),
+            "url": (image_part(data) or {}).get("image_url")}
+
+
 
 def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] | None:
     """What a turn is at after *event*: thinking, writing, running a command (its first line) or another tool,
@@ -888,6 +894,28 @@ class Controller:
                 with self.lock:
                     self._finish_work()
 
+    def return_waiting(self) -> None:
+        """Return unsent browser messages to the composer in order; shared `!` output stays for the next call."""
+        # Withdrawal takes the newest match, so walk backwards and restore the original order in the draft.
+        unsent: deque[tuple[str, list[dict[str, Any]]]] = deque()
+        for entry in reversed(self.waiting):
+            if entry["mode"] == "queue":
+                if not self.deferred:  # Stop already returned the follow-ups.
+                    continue
+                text, files = self.deferred.pop()
+                images = [returned_image(name, data) for name, data in files]
+            else:
+                text = entry["text"]
+                parts = self.agent.withdraw_pending(text)
+                if parts is None:
+                    continue
+                images = [{"name": im["name"], "data": part["image_url"].split(",", 1)[1], "url": part["image_url"]}
+                          for im, part in zip(entry["images"], parts)]
+            unsent.appendleft((text, images))
+        if unsent:
+            self.emit({"type": "returned", "texts": [text for text, _ in unsent],
+                       "images": [im for _, images in unsent for im in images]})
+
     def _finish_work(self) -> None:
         if self.tail:
             self.tail.set()
@@ -896,20 +924,19 @@ class Controller:
         self.mine()
         self.busy = False
         self.stopping = False
-        # Drain both inboxes in the same critical section as the transition to idle.
-        pending = [text for text, _ in self.agent.take_pending()]
-        pending.extend(text for text, _ in self.deferred)
         final = self._final_event
-        if self.waiting or pending:
-            pictures = [{"name": name, "data": base64.b64encode(data).decode("ascii"),
-                         "url": (image_part(data) or {}).get("image_url")}
-                        for e in self.waiting for name, data in self._pending_images.get(e["id"], [])]
-            if final and final["status"] == "interrupted":
+        if final and final["status"] == "interrupted":
+            # Drain both inboxes in the same critical section as the transition to idle.
+            pending = [text for text, _ in self.agent.take_pending()]
+            pending.extend(text for text, _ in self.deferred)
+            if self.waiting or pending:
+                pictures = [returned_image(name, data)
+                            for e in self.waiting for name, data in self._pending_images.get(e["id"], [])]
                 final.setdefault("not_sent", []).extend(pending)
                 final.setdefault("give_back", []).extend(self.queued)
                 final.setdefault("returned_images", []).extend(pictures)
-            elif self.queued:
-                self.emit({"type": "returned", "texts": list(self.queued), "images": pictures})
+        else:
+            self.return_waiting()
         self._pending_images.clear()
         self._message_id = ""
         self.queued.clear()
@@ -979,9 +1006,8 @@ class Controller:
         def unsent() -> dict[str, Any]:
             if turn.started:
                 return {}
-            return {"not_sent": [asked], "give_back": [asked], "returned_images": [
-                {"name": name, "data": base64.b64encode(data).decode("ascii"),
-                 "url": (image_part(data) or {}).get("image_url")} for name, data in images]}
+            return {"not_sent": [asked], "give_back": [asked],
+                    "returned_images": [returned_image(name, data) for name, data in images]}
 
         try:
             status, summary = self.agent.submit(text, parts, clear_cancel=False, on_cancel=stopped, on_accept=turn,

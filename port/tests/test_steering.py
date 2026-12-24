@@ -102,3 +102,17 @@ def test_image_messages_wait_whole_and_later_text_does_not_overtake_them(tmp_pat
     agent.queue_message("withdraw", [image])
     assert agent.unqueue("withdraw")  # an image was never handed to the live transport
     assert agent.take_pending() == []
+
+
+def test_withdraw_pending_returns_image_parts_and_keeps_other_messages(tmp_path):
+    from freehand.runtime.agent import image_part
+
+    h = make_session(tmp_path, "http://unused.invalid/v1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    image = image_part(b"\x89PNG\r\n\x1a\nqueued")
+    agent.queue_message("shared command output")
+    agent.queue_message("same", [image])
+    assert agent.withdraw_pending("same") == [image]
+    assert agent.withdraw_pending("same") is None
+    assert agent.take_pending() == [("shared command output", [])]
