@@ -75,6 +75,8 @@ COMMAND_GROUPS = [
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
+        "/add-dir": "add a folder to @ file completion",
+        "/remove-dir": "remove an additional folder from @ file completion",
         "/theme": "dark or light colours, or auto (the terminal's)",
         "/vim": "vim keys in the input, or back to the usual ones",
         "/mouse": "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
@@ -1392,7 +1394,8 @@ class Interactive:
         if Path(agent.cfg["workdir"]) != cwd:
             raise ValueError("The session folder changed while opening. Open the session again.")
         if self.prompt is not None and self.cwd != cwd:
-            self.prompt.files = inputs.FileIndex(cwd)
+            project = session.project_path(session.info(session_dir))
+            self.prompt.files = inputs.FileIndex(cwd, project=Path(project) if project else None)
             history = self.prompt.buffer.history
             if isinstance(history, inputs.ProjectHistory):
                 self.prompt.buffer.history = inputs.ProjectHistory(history.filename, cwd)
@@ -1657,10 +1660,14 @@ class Interactive:
             self.prompt.flash(text)
 
     # ---- loop -------------------------------------------------------------------------------------------------- #
+    def file_project(self) -> Path | None:
+        project = session.project_path(session.info(self.dir))
+        return Path(project) if project else None
+
     def make_prompt(self) -> tui.InputArea:
         auth.home().mkdir(parents=True, exist_ok=True)
         settings = session.load_settings()
-        area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd),
+        area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd, project=self.file_project()),
                              history=inputs.ProjectHistory(str(auth.home() / "history"), self.cwd), style=self.style,
                              needs_arg=NEEDS_ARG, input=self.pt_input, output=self.pt_output, log=self.log,
                              vim=settings.get("editor_mode") == "vim")
@@ -2517,6 +2524,33 @@ class Interactive:
         grid.add_row("Session", short_path(self.dir))
         self.renderer.info(grid)
 
+    def additional_directory(self, arg: str, *, remove: bool) -> None:
+        project = self.file_project()
+        if project is None:
+            self.say("Open a project to manage additional folders.", "dim")
+            return
+        if not arg:
+            paths = session.additional_directories(project)
+            if remove:
+                if not paths:
+                    self.say("No additional folders.", "dim")
+                    return
+                pick = self.select("Remove a folder from @ completion", [(str(p), "") for p in paths])
+                if not isinstance(pick, int):
+                    return
+                arg = str(paths[pick])
+            else:
+                arg = self.ask("Add a folder to @ completion", default=str(self.cwd)) or ""
+                if not arg:
+                    return
+        try:
+            paths = session.set_additional_directory(project, self.cwd, arg, remove=remove)
+        except ValueError as exc:
+            self.say(str(exc), "err")
+            return
+        self.say("Additional folders for @ completion:\n" + "\n".join(map(str, paths)) if paths
+                 else "No additional folders.", "dim")
+
     def command(self, text: str) -> str | None:
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
@@ -2526,6 +2560,8 @@ class Interactive:
             self.undo()
         elif cmd == "/help":
             self.help()
+        elif cmd in ("/add-dir", "/remove-dir"):
+            self.additional_directory(arg, remove=cmd == "/remove-dir")
         elif cmd == "/model":
             if not arg:
                 models = self.models()
@@ -3055,6 +3091,8 @@ class Interactive:
         and, when it has one, its conversation. Inline (no full screen) the terminal keeps what it printed, so a
         rule sets the new one apart."""
         r = self.renderer
+        if self.prompt is not None:
+            self.prompt.files = inputs.FileIndex(self.cwd, project=self.file_project())
         r.close_line()
         r.end_group()
         r.in_turn = r.in_reply = False

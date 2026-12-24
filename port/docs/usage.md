@@ -98,6 +98,8 @@ sharing.
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
+| `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
+| `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
 | `/copy` | copy the model's last reply as Markdown; `/copy N` the Nth from the end, `/copy code` a code block |
@@ -111,6 +113,11 @@ sharing.
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
+
+Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
+absolute paths for their files. Other projects have their own lists; the working directory and file preview and
+undo boundaries stay the same. In web and desktop, the project picker's **Additional folders…** menu also manages
+these folders.
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
 startup; run `/theme auto` again to request a fresh background reading. Explicit `light` and `dark` selections stay

@@ -641,6 +641,34 @@ def test_mcp_servers_are_added_asked_and_removed_from_the_page(tmp_path, client)
     assert [m["name"] for m in shown["mcp"]] == ["docs"]
 
 
+def test_additional_directories_are_scoped_to_the_project_and_used_for_file_mentions(project, tmp_path):
+    cwd = project.hub.cwd
+    reference, other, worktree = (tmp_path / name for name in ("reference folder", "other", "worktree"))
+    for path in (reference, other, worktree):
+        path.mkdir()
+    (cwd / "notes.md").write_text("")
+    (reference / "notes.md").write_text("")
+    (worktree / "tree.md").write_text("")
+    endpoint = "/api/additional-directories"
+    assert project.request("/api/files?q=notes")[1]["files"] == ["notes.md"]
+    assert project.request(endpoint, {"path": "missing"})[0] == 400
+    assert project.request(endpoint, {"path": "notes.md"})[0] == 400
+    assert project.request(endpoint, {"path": "."})[0] == 400
+    assert project.request(endpoint, {"path": "../reference folder"}) == (200, {"directories": [str(reference)]})
+    assert project.request(endpoint) == (200, {"directories": [str(reference)]})
+    assert project.request(endpoint, {"path": str(reference)})[1]["directories"] == [str(reference)]
+    expected = ["notes.md", (reference / "notes.md").as_posix()]
+    assert project.request("/api/files?q=notes")[1]["files"] == expected
+    assert project.request(f"/api/files?cwd={urllib.parse.quote(str(other))}&q=notes")[1]["files"] == []
+    assert project.request(endpoint, {"project": None, "path": str(reference)})[0] == 400
+    d = session.create(worktree, interactive=True, web=True, worktree={"project": cwd, "branch": "test"})
+    assert project.request(f"/api/files?session={d.name}&q=notes")[1]["files"] == [expected[1]]
+    assert project.request(f"/api/files?session={d.name}&q=tree")[1]["files"] == ["tree.md"]
+    assert project.request(endpoint, {"session": d.name, "path": str(reference), "remove": True}) == (
+        200, {"directories": []})
+    assert project.request("/api/files?q=notes")[1]["files"] == ["notes.md"]
+
+
 def test_a_session_is_exported_and_deleted_and_files_are_found_for_a_mention(project):
     cwd = project.hub.cwd
     (cwd / "src").mkdir()

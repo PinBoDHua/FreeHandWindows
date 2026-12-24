@@ -80,7 +80,7 @@ CONTROLLER_CACHE_MAX = 32
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive")
+                 "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
             "next_question": (None, False, True), "computer_preview": (None, False, True),
@@ -323,28 +323,43 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
 
 
 class _MentionIndex:
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, project: Path | None = None) -> None:
         self.cwd = cwd
+        self.project = project
         self._lock = threading.Lock()
+        self._roots: list[Path] = []
         self._cached: tuple[float, PathMatches] | None = None
 
     def _entries(self) -> PathMatches:
         # Overlapping keystrokes in this folder can share a scan without holding up other folders.
+        roots = session.file_search_roots(self.cwd, self.project)
         with self._lock:
-            if self._cached is not None and time.monotonic() < self._cached[0]:
+            if self._cached is not None and roots == self._roots and time.monotonic() < self._cached[0]:
                 return self._cached[1]
-            entries = PathMatches(n.replace(os.sep, "/") for n in self._scan())
+            names: dict[Path, tuple[str, str]] = {}
+            for root in roots:
+                prefix = "" if root == self.cwd else root.name + "/"
+                for name in self._scan() if root == self.cwd else self._scan_in(root):
+                    name = name.replace(os.sep, "/")
+                    shown = name if root == self.cwd else (root / name).as_posix()
+                    names.setdefault(root / name, (shown, prefix + name))
+            entries = PathMatches(names.values())
+            self._roots = roots
             self._cached = time.monotonic() + FILES_TTL, entries
             return entries
 
     def _scan(self) -> list[str]:
-        files = git_files(self.cwd, FILES_MAX, timeout=10)
+        return self._scan_in(self.cwd)
+
+    @staticmethod
+    def _scan_in(root: Path) -> list[str]:
+        files = git_files(root, FILES_MAX, timeout=10)
         if files is not None:
             return files
         names: list[str] = []
-        for root, dirs, found in os.walk(self.cwd):
+        for dirpath, dirs, found in os.walk(root):
             dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__")]
-            relative = os.path.relpath(root, self.cwd)
+            relative = os.path.relpath(dirpath, root)
             for name in found[:FILES_MAX - len(names)]:
                 names.append(name if relative == "." else os.path.join(relative, name))
             if len(names) >= FILES_MAX:
@@ -353,7 +368,6 @@ class _MentionIndex:
 
     def matches(self, q: str) -> list[str]:
         return self._entries().matches(q)
-
 
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
@@ -449,6 +463,16 @@ class Hub:
         if data.get("no_project") in (True, "1") or ("project" in data and data["project"] is None):
             return None
         return self.folder(data.get("cwd"))
+
+    def file_search_location(self, data: dict[str, Any]) -> tuple[Path | None, Path | None]:
+        """A worktree searches its own files but shares the extra folders selected for its project."""
+        sid = data.get("session")
+        if sid:
+            c = self.controller(str(sid))
+            project = session.project_path(session.info(c.dir))
+            return c.cwd, Path(project) if project else None
+        cwd = self.location(data)
+        return cwd, cwd
 
     @contextlib.contextmanager
     def request(self) -> Iterator[None]:
@@ -963,10 +987,10 @@ class Hub:
             terminal.close()
             self.workbench.terminals.pop(terminal.id, None)
 
-    def files(self, cwd: Path, q: str) -> list[str]:
-        """Paths in *cwd* that match what was typed after an @, best first: git's own list where there is one."""
+    def files(self, cwd: Path, q: str, project: Path | None = None) -> list[str]:
+        """Paths matching what was typed after an @, best first: git's own list where there is one."""
         with self.lock:
-            index = self._mentions(cwd)
+            index = self._mentions(cwd, project)
         return index.matches(q)
 
     def commands(self, cwd: Path | None, c: Controller | None) -> list[dict[str, str]]:
@@ -1311,8 +1335,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"hits": hub.search(q, found=found),
                        "projects": hub.found_projects(q, hub.location(query), found=found)})
         elif parts == ["api", "files"]:
-            cwd = hub.location(query)
-            self.json({"files": hub.files(cwd, query.get("q", "")) if cwd else []})
+            cwd, project = hub.file_search_location(query)
+            self.json({"files": hub.files(cwd, query.get("q", ""), project) if cwd else []})
+        elif parts == ["api", "additional-directories"]:
+            _, project = hub.file_search_location(query)
+            self.json({"directories": [str(p) for p in session.additional_directories(project)] if project else []})
         elif len(parts) == 4 and parts[:2] == ["api", "mcp"] and parts[3] == "tools":
             spec = mcp.servers(session.load_settings()).get(parts[2])
             if spec is None:
@@ -1507,6 +1534,18 @@ class Handler(BaseHTTPRequestHandler):
             return {"id": hub.create(hub.location(data), data.get("worktree")).dir.name}
         if parts == ["api", "projects"]:
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
+        if parts == ["api", "additional-directories"]:
+            cwd, project = hub.file_search_location(data)
+            if cwd is None or project is None:
+                raise ApiError(400, "Open a project to manage additional folders.")
+            raw, remove = data.get("path"), data.get("remove", False)
+            if not isinstance(raw, str) or not isinstance(remove, bool):
+                raise ApiError(400, "Which folder?")
+            try:
+                directories = session.set_additional_directory(project, cwd, raw, remove=remove)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
+            return {"directories": [str(p) for p in directories]}
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
             boolean_keys = ("progress_updates", "next_question", "computer_preview", "computer_animations",

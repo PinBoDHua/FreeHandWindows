@@ -18,7 +18,7 @@ from typing import Any, Iterable
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
-from freehand import attachments
+from freehand import attachments, session
 from freehand.file_index import PathMatches, git_files
 from freehand.runtime import host
 from freehand.runtime.agent import truncate_middle
@@ -96,31 +96,49 @@ def _image_file(raw: str, cwd: Path, *, shell_escaped: bool) -> Path | None:
 
 class FileIndex:
     """The project's files for @ completion: `git ls-files` (tracked and untracked, not ignored) in a repository,
-    otherwise a walk that skips hidden and dependency directories. Refreshed at most every 15 seconds."""
+    otherwise a walk that skips hidden and dependency directories. Refreshed on folder changes or after 15 seconds."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, project: Path | None = None) -> None:
         self.root = root
+        self.project = project
+        self.roots: list[Path] = []
         self.files: list[str] = []
+        self.dirs: list[str] = []
         self._paths = PathMatches((), terminal=True)
         self._expires = 0.0
 
     def list(self) -> list[str]:
-        if time.monotonic() >= self._expires:
-            self.files = self._scan()
-            # the folders the files are in, as "src/" ("look at @src/" is asked as often as about one file)
-            dirs = {f.rsplit("/", i)[0] + "/" for f in self.files for i in range(1, f.count("/") + 1)}
-            self._paths = PathMatches([*self.files, *dirs], terminal=True)
-            self._expires = time.monotonic() + 15
+        roots = session.file_search_roots(self.root, self.project)
+        if roots != self.roots or time.monotonic() >= self._expires:
+            files, dirs = {}, {}
+            for root in roots:
+                prefix = "" if root == self.root else root.name + "/"
+                for name in self._scan() if root == self.root else self._scan_in(root):
+                    path = root / name
+                    files.setdefault(path, (name if root == self.root else path.as_posix(), prefix + name))
+                    # Only offer parents within this search root, even for an absolute path in an added folder.
+                    for i in range(1, name.count("/") + 1):
+                        parent = name.rsplit("/", i)[0]
+                        folder = root / parent
+                        shown = (parent if root == self.root else folder.as_posix()) + "/"
+                        dirs.setdefault(folder, (shown, prefix + parent + "/"))
+                if root != self.root:
+                    dirs.setdefault(root, (root.as_posix().rstrip("/") + "/", prefix))
+            self.files = [shown for shown, _ in files.values()]
+            self.dirs = sorted(shown for shown, _ in dirs.values())
+            self._paths = PathMatches([*files.values(), *dirs.values()], terminal=True)
+            self.roots, self._expires = roots, time.monotonic() + 15
         return self.files
 
-    def _scan(self) -> list[str]:
-        names = git_files(self.root, MAX_FILES, timeout=5, skip=GENERATED)
+    @staticmethod
+    def _scan_in(root: Path) -> list[str]:
+        names = git_files(root, MAX_FILES, timeout=5, skip=GENERATED)
         if names is not None:
             return names
         found: list[str] = []
-        for dirpath, dirnames, filenames in os.walk(self.root):
+        for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
-            rel = os.path.relpath(dirpath, self.root).replace(os.sep, "/")
+            rel = os.path.relpath(dirpath, root).replace(os.sep, "/")
             for name in filenames:
                 path = name if rel == "." else f"{rel}/{name}"
                 if not GENERATED.search(path):
@@ -128,6 +146,9 @@ class FileIndex:
                     if len(found) >= MAX_FILES:
                         return found
         return found
+
+    def _scan(self) -> list[str]:
+        return self._scan_in(self.root)
 
     def matches(self, query: str, limit: int = 30) -> list[str]:
         self.list()

@@ -54,23 +54,31 @@ def git_files(root: Path, limit: int, timeout: int, skip: re.Pattern[str] | None
 class PathMatches:
     """Keep the tie order fixed for one scan. Each keystroke only needs the first few hits of each rank."""
 
-    def __init__(self, names: Iterable[str], *, terminal: bool = False) -> None:
+    def __init__(self, names: Iterable[str | tuple[str, str]], *, terminal: bool = False) -> None:
         # In the terminal, ties are alphabetical and folders have a trailing slash. Web ties follow scan order.
+        # A name is what is shown and inserted; a (shown, searched) pair searches another spelling of it: a folder
+        # added to @ completion is found by its folder name and inserted as an absolute path. An absolute query
+        # matches the path that is shown.
         self.terminal = terminal
-        ordered = sorted(names, key=lambda p: (len(p), p)) if terminal else sorted(names, key=len)
+        pairs = [name if isinstance(name, tuple) else (name, name) for name in names]
+        ordered = (sorted(pairs, key=lambda p: (len(p[1]), p[0])) if terminal
+                   else sorted(pairs, key=lambda p: len(p[1])))
         self.entries = []
-        for name in ordered:
-            path = name.rstrip("/").lower()
-            self.entries.append((name, path, path.rpartition("/")[2]))
+        for shown, searched in ordered:
+            search = searched.rstrip("/").lower()
+            path = shown.rstrip("/").lower()
+            self.entries.append((shown, search, search.rpartition("/")[2], path, path.rpartition("/")[2]))
 
     def matches(self, query: str, limit: int = 30) -> list[str]:
         if limit <= 0:
             return []
         q = query.replace(os.sep, "/").removeprefix("./").lower()
         if not q:
-            return [name for name, _, _ in self.entries[:limit]]
+            return [shown for shown, _, _, _, _ in self.entries[:limit]]
+        absolute = Path(query).is_absolute()
         best, prefix, inside, other = [], [], [], []
-        for name, path, base in self.entries:
+        for shown, search, search_base, shown_path, shown_base in self.entries:
+            path, base = (shown_path, shown_base) if absolute else (search, search_base)
             if q not in path:
                 continue
             if self.terminal and path.startswith(q):
@@ -82,18 +90,19 @@ class PathMatches:
             else:
                 bucket = other
             if len(bucket) < limit:
-                bucket.append(name)
+                bucket.append(shown)
             if len(best) == limit:
                 return best
         hits = (best + prefix + inside + other)[:limit]
         if self.terminal and len(hits) < limit:
             # Only look for letters in order if there is still space after the literal matches.
-            for name, path, _ in self.entries:
+            for shown, search, _, shown_path, _ in self.entries:
+                path = shown_path if absolute else search
                 if q[0] not in path or q[-1] not in path or q in path:
                     continue
                 it = iter(path)
                 if all(ch in it for ch in q):
-                    hits.append(name)
+                    hits.append(shown)
                     if len(hits) == limit:
                         break
         return hits
