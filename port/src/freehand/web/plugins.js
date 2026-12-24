@@ -316,6 +316,19 @@
     return label;
   }
 
+  function readFileBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || "");
+        const comma = text.indexOf(",");
+        resolve(comma >= 0 ? text.slice(comma + 1) : "");
+      };
+      reader.onerror = () => reject(reader.error || new Error("Could not read the file."));
+      reader.readAsDataURL(file);
+    });
+  }
+
   function pluginCard(entry, redraw) {
     const card = node("section", "plugin-card");
     card.dataset.plugin = entry.id;
@@ -368,6 +381,31 @@
         catch { toast(entry.path); }
       });
       pathRow.append(copy);
+      if (entry.scope === "user") {
+        const remove = node("button", "btn danger", "Remove");
+        remove.type = "button";
+        let armed = false;
+        let timer = 0;
+        remove.addEventListener("click", async () => {
+          if (!armed) {
+            armed = true;
+            remove.textContent = "Confirm remove";
+            timer = setTimeout(() => { armed = false; remove.textContent = "Remove"; }, 4000);
+            return;
+          }
+          clearTimeout(timer);
+          try {
+            await api("/api/plugins/remove", { id: entry.id });
+            toast("Removed. Reload the page to unload its interface.");
+            await redraw();
+          } catch (err) {
+            armed = false;
+            remove.textContent = "Remove";
+            toast(String(err.message || err));
+          }
+        });
+        pathRow.append(remove);
+      }
       card.append(pathRow);
     }
     const schema = entry.settings?.schema || [];
@@ -429,6 +467,38 @@
       reload.addEventListener("click", () => location.reload());
       head.append(about, refresh, reload);
       box.append(head);
+      const install = node("form", "plugin-install");
+      const archive = node("input");
+      archive.type = "file";
+      archive.accept = ".zip,application/zip";
+      archive.setAttribute("aria-label", "Install plugin from a .zip file");
+      const installButton = node("button", "btn ink", "Install .zip");
+      installButton.type = "submit";
+      install.append(archive, installButton);
+      install.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const chosen = archive.files && archive.files[0];
+        if (!chosen) {
+          toast("Choose a .zip plugin archive first.");
+          return;
+        }
+        if (chosen.size > 32 * 1024 * 1024) {
+          toast("Plugin archives are limited to 32 MB.");
+          return;
+        }
+        try {
+          const upload = await readFileBase64(chosen);
+          const result = await api("/api/plugins/install", { upload, filename: chosen.name });
+          archive.value = "";
+          toast(result.replaced
+            ? "Replaced the plugin. Reload the page to apply interface changes."
+            : "Installed. Reload the page to apply interface changes.");
+          await redraw();
+        } catch (err) {
+          toast(String(err.message || err));
+        }
+      });
+      box.append(install);
       const create = node("form", "plugin-create");
       const input = node("input");
       input.type = "text";

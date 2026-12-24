@@ -1593,6 +1593,17 @@ class Handler(BaseHTTPRequestHandler):
                 if parts[2] == "new":
                     folder = plugins.create(str(data.get("name") or ""))
                     return {"id": folder.name, "path": str(folder)}
+                if parts[2] == "install":
+                    raw_upload = data.get("upload")
+                    if isinstance(raw_upload, str) and raw_upload.strip():
+                        return plugins.install_upload(raw_upload, filename=str(data.get("filename") or ""),
+                                                      replace=data.get("replace") is True)
+                    raw_path = data.get("path")
+                    if not isinstance(raw_path, str) or not raw_path.strip():
+                        raise plugins.PluginError("Choose a plugin .zip or give a path to a plugin folder or zip.")
+                    return plugins.install(raw_path, replace=data.get("replace") is True)
+                if parts[2] == "remove":
+                    return plugins.remove(str(data.get("id") or ""))
             except plugins.PluginError as exc:
                 raise ApiError(400, str(exc)) from None
             raise ApiError(404, "Not found.")

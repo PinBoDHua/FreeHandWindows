@@ -153,5 +153,23 @@ def test_plugin_status_item_side_panel_and_settings_page(client, chrome_page, is
     page.wait_for("document.querySelector('.plugin-panel .greeter-count')?.textContent === '1'")
     page.eval("document.querySelector('.plugin-panel .greeter-reset').click()")
     page.wait_for("document.querySelector('.plugin-panel .greeter-count').textContent === '0'")
+
+    page.eval("document.getElementById('settings').click()")
+    page.wait_for("document.getElementById('dialog').open")
+    page.eval("void openSettings('plugins')")
+    page.wait_for("Boolean(document.querySelector('.plugin-card[data-plugin=greeter]'))")
+    assert page.eval("Boolean(document.querySelector('.plugin-install input[type=file]'))")
+    page.eval("""(() => {
+        const card = document.querySelector('.plugin-card[data-plugin=greeter]');
+        [...card.querySelectorAll('button')].find((b) => b.textContent === 'Remove').click();
+    })()""")
+    page.wait_for("[...document.querySelectorAll('.plugin-card[data-plugin=greeter] button')]"
+                  ".some((b) => b.textContent === 'Confirm remove')")
+    page.eval("""(() => {
+        const card = document.querySelector('.plugin-card[data-plugin=greeter]');
+        [...card.querySelectorAll('button')].find((b) => b.textContent === 'Confirm remove').click();
+    })()""")
+    page.wait_for("!document.querySelector('.plugin-card[data-plugin=greeter]')")
+    assert not (isolated_home / "plugins" / "greeter").exists()
     assert not page.exceptions, page.exceptions
     assert not page.console_errors, page.console_errors

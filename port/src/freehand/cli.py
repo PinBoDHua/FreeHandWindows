@@ -1116,6 +1116,22 @@ def cmd_plugin(args: argparse.Namespace) -> int:
             result = plugins.call_action(args.name, args.action_name, payload, cwd=Path.cwd())
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return 0
+        if action == "pack":
+            out = Path(args.out).expanduser() if args.out else None
+            packed = plugins.pack(args.name, out, cwd=Path.cwd())
+            print(f"Packed plugin '{args.name}' to {packed}")
+            return 0
+        if action == "install":
+            result = plugins.install(Path(args.source).expanduser(), replace=args.replace)
+            verb = "Replaced" if result["replaced"] else "Installed"
+            print(f"{verb} plugin '{result['id']}' at {result['path']}")
+            print("Reload the Freehand page, or start a new session, to apply its interface and contributions.")
+            return 0
+        if action == "remove":
+            result = plugins.remove(args.name)
+            print(f"Removed plugin '{args.name}' (moved to {result['trash']})")
+            print("Reload the Freehand page, or start a new session, to unload it completely.")
+            return 0
     except plugins.PluginError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -1788,7 +1804,7 @@ def main(argv: list[str] | None = None) -> int:
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=None,
                        help="seconds to wait for the server (default: its timeout, else 120)")
-    p = sub.add_parser("plugin", help="plugins: list, new, validate, enable, disable, call")
+    p = sub.add_parser("plugin", help="plugins: list, new, validate, enable, disable, call, pack, install, remove")
     p.set_defaults(func=cmd_plugin)
     ps = p.add_subparsers(dest="action")
     ps.add_parser("list", help="installed plugins in ~/.freehand/plugins and the current project").add_argument(
@@ -1806,6 +1822,14 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("action_name", metavar="ACTION")
     c.add_argument("payload", nargs="?", default="{}", metavar="JSON",
                    help="JSON arguments for the action (default: {})")
+    pk = ps.add_parser("pack", help="zip an installed plugin for sharing")
+    pk.add_argument("name", metavar="NAME")
+    pk.add_argument("--out", metavar="FILE", help="write the .zip here (default: ./NAME-VERSION.zip)")
+    ins = ps.add_parser("install", help="install a plugin folder or .zip into ~/.freehand/plugins")
+    ins.add_argument("source", metavar="PATH")
+    ins.add_argument("--replace", action="store_true", help="replace an installed plugin of the same id")
+    rem = ps.add_parser("remove", help="move an installed plugin to ~/.freehand/plugin-trash")
+    rem.add_argument("name", metavar="NAME")
     p = sub.add_parser("image", help="add local images (such as MCP screenshots) to a session's transcript")
     p.add_argument("paths", nargs="+", metavar="PATH")
     p.add_argument("--session", help="session directory (default: $FREEHAND_SESSION)")

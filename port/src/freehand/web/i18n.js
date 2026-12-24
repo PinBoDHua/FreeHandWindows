@@ -61,6 +61,12 @@
     "Save settings": "保存设置", "Settings saved": "设置已保存", "Reload page": "刷新页面",
     "Plugin name": "插件名称", "Plugin name (lowercase letters, digits, - and _)": "插件名称（小写字母、数字、- 和 _）",
     "No plugins installed yet.": "还没有安装插件。",
+    "Install .zip": "安装 .zip", "Install plugin from a .zip file": "从 .zip 文件安装插件",
+    "Choose a .zip plugin archive first.": "请先选择一个 .zip 插件包。",
+    "Plugin archives are limited to 32 MB.": "插件压缩包不能超过 32 MB。",
+    "Installed. Reload the page to apply interface changes.": "已安装。刷新页面后界面改动生效。",
+    "Replaced the plugin. Reload the page to apply interface changes.": "已替换插件。刷新页面后界面改动生效。",
+    "Confirm remove": "确认移除", "Removed. Reload the page to unload its interface.": "已移除。刷新页面后其界面组件会卸载。",
     "Saved. Reload the page to apply interface changes.": "已保存。刷新页面后界面改动生效。",
     ["Project plugins can add commands and skills only; copy it to ~/.freehand/plugins to use its UI, tools, "
       + "actions, hooks and MCP servers."]:

@@ -54,11 +54,15 @@ Markdown 与 HTML 导出遵循回退边界，被回退的消息和附件不再�
   任何人都能编写并安装插件来定制自己的 FreeHandWindows，无需重新构建，升级安装包也不会覆盖用户插件。
   插件可贡献状态栏组件、侧边面板标签、设置卡片、斜杠命令、技能、hooks、MCP 服务、外部动作 RPC
   （`freehand plugin call`）以及显式声明的模型工具；Web/桌面端新增 **设置 → 插件** 页面，可启用/停用、修改设置、
-  复制插件路径和一键生成模板，CLI 提供 `freehand plugin new/list/validate/enable/disable/call`。
+  复制插件路径、安装 `.zip`、移除插件和一键生成模板，CLI 提供 `freehand plugin new/list/validate/enable/disable/call/pack/install/remove`。
   只有用户自己安装的插件可以运行代码或向模型添加工具；项目目录 `.freehand/plugins` 仅在信任文件夹生效且只允许命令与技能。
   详见 [插件开发指南](port/docs/plugins.md)。
 - **Windows 插件运行时**：插件动作和工具使用任意语言的独立进程（JS 自动复用 Node 或桌面端 Electron，Python/PowerShell/cmd/bash
   脚本按后缀识别），通过 stdin/stdout JSON 通信；插件数据保存在 `~/.freehand/plugin-data/<id>/`。
+- **插件打包、安装与共享**：新增 `freehand plugin pack/install/remove` 以及设置页的 `.zip` 上传安装与两段确认移除；
+  安装前校验清单与文件，拒绝越界路径、符号链接和加密压缩包，旧版本与已移除插件移入 `~/.freehand/plugin-trash/` 便于恢复。
+- **插件共享状态与页面联动**：`ctx.storage` 与动作/工具共享 `~/.freehand/plugin-data/<id>/state.json`
+  （`FREEHAND_PLUGIN_STATE`），设置保存后立即更新 `ctx.settings` 并触发 `settings` 事件，页面脚本错误直接显示在插件卡片上。
 
 ## Windows 本地更新 · 2026-12-15
 

@@ -1,10 +1,14 @@
 """Plugins: manifest validation, contributions to commands/skills/hooks/MCP/tools, actions, CLI and the web API."""
 from __future__ import annotations
 
+import base64
+import io
 import json
+import stat
 import sys
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -25,6 +29,17 @@ def make_plugin(root: Path, pid: str, manifest: dict | None = None,
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return folder
+
+
+def _zip_plugin_bytes(pid: str, files: dict[str, str] | None = None, root: str = "",
+                      manifest: dict | None = None) -> bytes:
+    buffer = io.BytesIO()
+    prefix = f"{root}/" if root else ""
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        bundle.writestr(prefix + "plugin.json", json.dumps({"id": pid, "name": pid.title(), **(manifest or {})}))
+        for rel, text in (files or {}).items():
+            bundle.writestr(prefix + rel, text)
+    return buffer.getvalue()
 
 
 def test_manifest_validation_explains_what_is_wrong(isolated_home):
@@ -278,6 +293,18 @@ def test_cli_plugin_new_list_validate_call_enable_disable(isolated_home, capsys,
     assert cli.main(["plugin", "list", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["plugins"][0]["id"] == "hello" and payload["plugins"][0]["capabilities"]["actions"] == 1
+    archive = tmp_path / "hello.zip"
+    assert cli.main(["plugin", "pack", "hello", "--out", str(archive)]) == 0
+    assert "Packed plugin 'hello'" in capsys.readouterr().out and archive.is_file()
+    assert cli.main(["plugin", "remove", "hello"]) == 0
+    assert "Removed plugin 'hello'" in capsys.readouterr().out
+    assert not (isolated_home / "plugins" / "hello").exists()
+    assert cli.main(["plugin", "install", str(archive)]) == 0
+    assert "Installed plugin 'hello'" in capsys.readouterr().out
+    assert cli.main(["plugin", "install", str(archive)]) == 1
+    assert "already installed" in capsys.readouterr().err
+    assert cli.main(["plugin", "install", str(archive), "--replace"]) == 0
+    assert "Replaced plugin 'hello'" in capsys.readouterr().out
 
 
 def _http_status(url: str) -> tuple[int, str, bytes]:
@@ -462,5 +489,160 @@ print(json.dumps({"state": state}))
         assert status == 200 and answer["state"] == {"n": 3}
         c.request("/api/plugins/toggle", {"id": "store", "enabled": False, "cwd": str(tmp_path)})
         assert c.request("/api/plugins/storage?id=store")[0] == 400
+    finally:
+        c.close()
+
+
+def test_plugin_install_pack_remove_roundtrip(tmp_path, isolated_home, monkeypatch):
+    source = tmp_path / "downloads" / "renamed-main"
+    source.mkdir(parents=True)
+    manifest = {"id": "renamed", "name": "Renamed", "version": "1.0.0", "ui": {"script": "ui.js"},
+                "settings": [{"key": "mode", "type": "string", "default": "a"}]}
+    (source / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (source / "ui.js").write_text("console.log('v1');", encoding="utf-8")
+    (source / "notes").mkdir()
+    (source / "notes" / ".DS_Store").write_text("junk", encoding="utf-8")
+    (source / "__pycache__").mkdir()
+    (source / "__pycache__" / "junk.pyc").write_text("junk", encoding="utf-8")
+
+    first = plugins.install(source)
+    installed = isolated_home / "plugins" / "renamed"
+    assert first == {"id": "renamed", "path": str(installed), "replaced": False}
+    assert (installed / "ui.js").read_text(encoding="utf-8") == "console.log('v1');"
+    assert not (installed / "__pycache__").exists() and not (installed / "notes" / ".DS_Store").exists()
+    assert [r["id"] for r in plugins.user_enabled()] == ["renamed"]
+    with pytest.raises(plugins.PluginError, match="already installed"):
+        plugins.install(source)
+    with pytest.raises(plugins.PluginError, match="No such plugin"):
+        plugins.install(tmp_path / "missing")
+
+    (source / "ui.js").write_text("console.log('v2');", encoding="utf-8")
+    manifest["version"] = "2.0.0"
+    (source / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+    second = plugins.install(source, replace=True)
+    assert second["replaced"] is True
+    assert (installed / "ui.js").read_text(encoding="utf-8") == "console.log('v2');"
+    old_copies = list((isolated_home / "plugin-trash").glob("renamed-*"))
+    assert len(old_copies) == 1 and (old_copies[0] / "ui.js").read_text(encoding="utf-8") == "console.log('v1');"
+
+    archive = plugins.pack("renamed", tmp_path / "share" / "renamed.zip")
+    assert archive.is_file()
+    with zipfile.ZipFile(archive) as bundle:
+        names = set(bundle.namelist())
+    assert {"renamed/plugin.json", "renamed/ui.js"} <= names
+    assert all(name.startswith("renamed/") for name in names)
+    assert not any("__pycache__" in name or ".DS_Store" in name for name in names)
+
+    plugins.toggle("renamed", False, isolated_home)
+    plugins.save_settings("renamed", {"mode": "b"})
+    keep = rt.data_dir("renamed")
+    keep.mkdir(parents=True)
+    (keep / "keep.txt").write_text("keep", encoding="utf-8")
+    removed = plugins.remove("renamed")
+    assert removed["id"] == "renamed" and not installed.exists()
+    assert Path(removed["trash"]).parent == isolated_home / "plugin-trash"
+    assert (Path(removed["trash"]) / "plugin.json").is_file() and (keep / "keep.txt").is_file()
+    stored = json.loads((isolated_home / "config.json").read_text(encoding="utf-8"))
+    assert "renamed" not in stored["plugins"].get("disabled", [])
+    assert "renamed" not in stored["plugins"].get("settings", {})
+    with pytest.raises(plugins.PluginError, match="No plugin named"):
+        plugins.remove("renamed")
+
+    reinstalled = plugins.install(archive)
+    assert reinstalled["id"] == "renamed" and reinstalled["replaced"] is False
+    assert (installed / "ui.js").read_text(encoding="utf-8") == "console.log('v2');"
+
+
+def test_plugin_install_rejects_bad_archives_and_folders(tmp_path, isolated_home, monkeypatch):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(plugins.PluginError, match="No plugin.json"):
+        plugins.install(empty)
+    bad = tmp_path / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as bundle:
+        bundle.writestr("plugin.json", json.dumps({
+            "id": "badplug", "name": "Bad", "ui": {"script": "missing.js"}}))
+    with pytest.raises(plugins.PluginError, match="not valid.*does not exist"):
+        plugins.install(bad)
+    assert not (isolated_home / "plugins" / "badplug").exists()
+    for name, entries in [
+        ("slip", {"../evil.txt": "x", "plugin.json": json.dumps({"id": "evil", "name": "Evil"})}),
+        ("abs", {"/abs.txt": "x", "plugin.json": json.dumps({"id": "evil", "name": "Evil"})}),
+    ]:
+        archive = tmp_path / f"{name}.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for rel, text in entries.items():
+                bundle.writestr(rel, text)
+        with pytest.raises(plugins.PluginError, match="absolute path|outside its folder"):
+            plugins.install(archive)
+    assert not (isolated_home / "evil.txt").exists() and not (isolated_home / "plugins" / "evil").exists()
+    link = zipfile.ZipInfo("link")
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    link.create_system = 3
+    symlink = tmp_path / "link.zip"
+    with zipfile.ZipFile(symlink, "w") as bundle:
+        bundle.writestr(link, "target")
+        bundle.writestr("plugin.json", json.dumps({"id": "sym", "name": "Sym"}))
+    with pytest.raises(plugins.PluginError, match="symbolic link"):
+        plugins.install(symlink)
+    twice = tmp_path / "twice.zip"
+    with zipfile.ZipFile(twice, "w") as bundle:
+        bundle.writestr("one/plugin.json", json.dumps({"id": "one", "name": "One"}))
+        bundle.writestr("two/plugin.json", json.dumps({"id": "two", "name": "Two"}))
+    with pytest.raises(plugins.PluginError, match="more than one folder"):
+        plugins.install(twice)
+    wrapped = tmp_path / "wrapped.zip"
+    wrapped.write_bytes(_zip_plugin_bytes("wrapped", {"ui.js": "x"}, root="release-1.0"))
+    assert plugins.install(wrapped)["id"] == "wrapped"
+    assert (isolated_home / "plugins" / "wrapped" / "ui.js").is_file()
+    flat = tmp_path / "flat.zip"
+    flat.write_bytes(_zip_plugin_bytes("flatplug"))
+    assert plugins.install(flat)["id"] == "flatplug"
+    with pytest.raises(plugins.PluginError, match="not valid base64"):
+        plugins.install_upload("not base64!")
+    with pytest.raises(plugins.PluginError, match=".zip"):
+        plugins.install_upload(base64.b64encode(b"x").decode(), filename="plugin.txt")
+    with pytest.raises(plugins.PluginError, match="Choose a plugin"):
+        plugins.install_upload("")
+    encoded = base64.b64encode(_zip_plugin_bytes("uploaded")).decode()
+    assert plugins.install_upload(encoded, filename="uploaded.zip")["id"] == "uploaded"
+    monkeypatch.setattr(plugins, "PLUGIN_UNPACKED_MAX_BYTES", 10)
+    big = tmp_path / "big.zip"
+    big.write_bytes(_zip_plugin_bytes("bigplug", {"blob.txt": "x" * 100}))
+    with pytest.raises(plugins.PluginError, match="unpacks to more than"):
+        plugins.install(big)
+    assert not (isolated_home / "plugins" / "bigplug").exists()
+
+
+def test_web_plugin_install_upload_path_and_remove(tmp_path, isolated_home):
+    c = Client(tmp_path)
+    try:
+        def upload(pid, replace=False):
+            raw = _zip_plugin_bytes(pid, {"ui.js": "console.log('v1');"})
+            return c.request("/api/plugins/install", {
+                "upload": base64.b64encode(raw).decode("ascii"), "filename": f"{pid}.zip", "replace": replace})
+
+        assert c.request("/api/plugins/install", {"upload": "x"}, token=False)[0] == 403
+        status, data = c.request("/api/plugins/install", {"upload": "not base64!", "filename": "x.zip"})
+        assert status == 400 and "base64" in data.get("error", "")
+        encoded = base64.b64encode(b"x").decode()
+        assert c.request("/api/plugins/install", {"upload": encoded, "filename": "x.txt"})[0] == 400
+        assert c.request("/api/plugins/install", {})[0] == 400
+        status, data = upload("webzip")
+        assert status == 200 and data["id"] == "webzip" and data["replaced"] is False
+        assert (isolated_home / "plugins" / "webzip" / "ui.js").is_file()
+        status, data = upload("webzip")
+        assert status == 400 and "already installed" in data.get("error", "")
+        status, data = upload("webzip", replace=True)
+        assert status == 200 and data["replaced"] is True
+        folder = make_plugin(tmp_path, "localplug", files={"ui.js": "x"})
+        status, data = c.request("/api/plugins/install", {"path": str(folder)})
+        assert status == 200 and data["id"] == "localplug"
+        assert c.request("/api/plugins/remove", {"id": "missing"})[0] == 400
+        status, data = c.request("/api/plugins/remove", {"id": "webzip"})
+        assert status == 200 and not (isolated_home / "plugins" / "webzip").exists()
+        assert Path(data["trash"]).is_dir()
+        status, data = c.request("/api/plugins")
+        assert "webzip" not in {item["id"] for item in data["plugins"]}
     finally:
         c.close()

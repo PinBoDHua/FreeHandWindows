@@ -11,6 +11,7 @@ Windows):
 ```text
 ~/.freehand/plugins/<id>/plugin.json
 ~/.freehand/plugin-data/<id>/          plugin state (state.json) and files a plugin may use
+~/.freehand/plugin-trash/              removed or replaced plugin folders, kept for recovery
 ```
 
 A project may also ship `.freehand/plugins/<id>/` (only read in a folder the person trusts). Project plugins are
@@ -24,12 +25,30 @@ freehand plugin new hello        # creates ~/.freehand/plugins/hello
 freehand plugin validate hello   # check the manifest and files
 freehand plugin list             # [+] hello 1.0.0
 freehand plugin call hello greet '{\"name\":\"Windows\"}'
+freehand plugin pack hello --out hello.zip   # zip an installed plugin for sharing
+freehand plugin install hello.zip            # install a folder or .zip into ~/.freehand/plugins
+freehand plugin remove hello                 # move it to ~/.freehand/plugin-trash
 ```
 
 Open **Settings → Plugins** in `freehand web` or the desktop app to see installed plugins, enable or disable them,
-edit their settings, create a starter plugin and copy its folder path. Reload the page after enabling a plugin
-that has page scripts (`ui.js`). Commands, skills, hooks, tools and MCP servers are read per call or new session,
-so they take effect without restarting the local service.
+edit their settings, install a `.zip`, remove one, create a starter plugin and copy its folder path. Reload the
+page after enabling or removing a plugin that has page scripts (`ui.js`). Commands, skills, hooks, tools and MCP
+servers are read per call or new session, so they take effect without restarting the local service.
+
+## Sharing and installing
+
+`freehand plugin pack NAME [--out FILE]` zips an installed user plugin with `<id>/` as the archive's top-level
+folder, skipping `.git`, `__pycache__`, `*.pyc` and OS metadata such as `.DS_Store`. `freehand plugin install PATH`
+accepts a `.zip` (with `plugin.json` at the root or inside one top-level folder) or a folder; it validates the
+manifest and files before copying anything into `~/.freehand/plugins/<id>`, and a folder whose name differs from
+its manifest `id` is installed under the manifest's `id`. Installing over an existing plugin needs `--replace`:
+the previous folder moves to `~/.freehand/plugin-trash/`.
+
+`freehand plugin remove NAME` also moves the folder to `~/.freehand/plugin-trash/` and clears the plugin's
+`disabled` and settings entries in `config.json`; its data under `~/.freehand/plugin-data/<id>/` is kept. Archives
+are limited to 32 MB compressed, 128 MB unpacked and 5000 entries; symbolic links, encrypted entries and paths
+outside the archive are refused. In **Settings → Plugins**, choose a `.zip` and click **Install .zip**; **Remove**
+asks for a second click ("Confirm remove").
 
 ## Manifest (`plugin.json`)
 
@@ -269,6 +288,9 @@ freehand plugin validate [PATH|NAME]
 freehand plugin enable NAME
 freehand plugin disable NAME
 freehand plugin call NAME ACTION [JSON|-]
+freehand plugin pack NAME [--out FILE]
+freehand plugin install PATH [--replace]
+freehand plugin remove NAME
 ```
 
 The local server (behind the same sign-in as every other `/api/` route) exposes:
@@ -282,6 +304,8 @@ The local server (behind the same sign-in as every other `/api/` route) exposes:
 | `POST /api/plugins/storage` | `{"id", "set"?, "remove"?, "clear"?}` | Apply one storage patch and return the new values. |
 | `POST /api/plugins/call` | `{"id", "action", "args"?, "cwd"?, "session"?}` | Run an action. |
 | `POST /api/plugins/new` | `{"name"}` | Create a starter plugin in `~/.freehand/plugins`. |
+| `POST /api/plugins/install` | `{"path"?, "upload"?, "filename"?, "replace"?}` | Install a folder/zip path or a base64 zip upload. |
+| `POST /api/plugins/remove` | `{"id"}` | Move an installed user plugin to `~/.freehand/plugin-trash/`. |
 | `GET /plugin-assets/<id>/<path>` | — | Static files from an enabled user plugin (same-origin, host-checked). |
 
 ## Files
@@ -289,6 +313,6 @@ The local server (behind the same sign-in as every other `/api/` route) exposes:
 | Path | Contents |
 | --- | --- |
 | `src/freehand/runtime/plugins.py` | Stdlib/Python 3.9 validation, discovery, process runner and model tools. |
-| `src/freehand/plugins.py` | Commands/skills/hooks/MCP, settings, actions, template and API state. |
+| `src/freehand/plugins.py` | Commands/skills/hooks/MCP, settings, actions, storage, pack/install/remove, template and API state. |
 | `src/freehand/web/plugins.js`, `plugins.css` | Page loader, `window.freehandPlugins`, status items, panels. |
 | `tests/test_plugins.py`, `tests/test_web_plugins.py` | Offline and real-browser coverage. |

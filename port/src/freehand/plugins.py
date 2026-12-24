@@ -14,16 +14,23 @@ in a trusted folder and limited to commands and skills, like the project's own c
 """
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
 import os
 import re
+import shutil
+import stat
 import sys
+import tempfile
+import time
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from freehand import session
-from freehand.runtime import auth, plugins as _rt
+from freehand.runtime import auth, host, plugins as _rt
 
 CONTENT_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
                  ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -33,6 +40,12 @@ ASSET_MAX_BYTES = 2 * 1024 * 1024
 COMMAND_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 HOOK_TIMEOUT_S = 15.0
 HOOK_MAX_TIMEOUT_S = 120.0
+PLUGIN_ARCHIVE_MAX_BYTES = 32 * 1024 * 1024
+PLUGIN_UNPACKED_MAX_BYTES = 128 * 1024 * 1024
+PLUGIN_ARCHIVE_MAX_ENTRIES = 5000
+PLUGIN_SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", ".pytest_cache"}
+PLUGIN_SKIP_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+PLUGIN_SKIP_SUFFIXES = {".pyc", ".pyo"}
 
 
 class PluginError(ValueError):
@@ -668,3 +681,282 @@ def create(name: str, parent: Path | None = None) -> Path:
     except OSError as exc:
         raise PluginError(f"Could not create the plugin in {folder}: {exc}") from None
     return folder
+
+
+def _trash_path(plugin_id: str) -> Path:
+    root = auth.home() / "plugin-trash"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PluginError(f"Could not create {root}: {exc}") from None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    candidate = root / f"{plugin_id}-{stamp}"
+    counter = 2
+    while candidate.exists():
+        candidate = root / f"{plugin_id}-{stamp}-{counter}"
+        counter += 1
+    return candidate
+
+
+def _skip_name(name: str) -> bool:
+    return name in PLUGIN_SKIP_FILES or Path(name).suffix.lower() in PLUGIN_SKIP_SUFFIXES
+
+
+def _copy_ignore(folder: str, names: list[str]) -> set[str]:
+    return {name for name in names if name in PLUGIN_SKIP_DIRS or _skip_name(name)}
+
+
+def _plugin_root(base: Path, source: str) -> Path:
+    if (base / "plugin.json").is_file():
+        return base
+    try:
+        children = sorted(child for child in base.iterdir() if child.is_dir() and child.name != "__MACOSX")
+    except OSError as exc:
+        raise PluginError(f"Could not read the {source}: {exc}") from None
+    candidates = [child for child in children if (child / "plugin.json").is_file()]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        raise PluginError(f"The {source} has more than one folder with plugin.json; install one plugin at a time.")
+    raise PluginError(f"No plugin.json was found at the root of the {source} or in a single top-level folder.")
+
+
+def _archive_extract(archive: Path, dest: Path) -> None:
+    try:
+        bundle = zipfile.ZipFile(archive)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise PluginError(f"Could not open the plugin archive: {exc}") from None
+    total = 0
+    with bundle:
+        infos = bundle.infolist()
+        if len(infos) > PLUGIN_ARCHIVE_MAX_ENTRIES:
+            raise PluginError(f"The plugin archive has more than {PLUGIN_ARCHIVE_MAX_ENTRIES} entries.")
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            if info.flag_bits & 0x1:
+                raise PluginError("Encrypted plugin archives are not supported.")
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise PluginError("The plugin archive contains a symbolic link; zip plain files instead.")
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or "\x00" in name:
+                raise PluginError(f"The plugin archive contains an absolute path: {info.filename}")
+            parts = [part for part in name.split("/") if part not in ("", ".")]
+            if not parts:
+                continue
+            if any(part == ".." for part in parts):
+                raise PluginError(f"The plugin archive contains a path outside its folder: {info.filename}")
+            if parts[0] == "__MACOSX":
+                continue
+            target = dest.joinpath(*parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with bundle.open(info) as source, target.open("wb") as output:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > PLUGIN_UNPACKED_MAX_BYTES:
+                            limit = PLUGIN_UNPACKED_MAX_BYTES // (1024 * 1024)
+                            raise PluginError(f"The plugin archive unpacks to more than {limit} MB.")
+                        output.write(chunk)
+            except PluginError:
+                raise
+            except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                raise PluginError(f"Could not unpack {info.filename}: {exc}") from None
+
+
+def _manifest_id(root: Path) -> str:
+    try:
+        data = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise PluginError(f"plugin.json could not be read: {exc}") from None
+    raw = data.get("id") if isinstance(data, dict) else None
+    if not isinstance(raw, str) or not _rt.ID_RE.fullmatch(raw):
+        raise PluginError("plugin.json id must be lowercase letters, digits, '_' or '-' (up to 40 characters).")
+    return raw
+
+
+def install(source: Path | str, *, replace: bool = False) -> dict[str, Any]:
+    """Install a plugin folder or .zip into ~/.freehand/plugins, validating it before anything is replaced."""
+    source_path = Path(source).expanduser()
+    try:
+        exists = source_path.exists()
+    except OSError as exc:
+        raise PluginError(f"Could not read {source_path}: {exc}") from None
+    if not exists:
+        raise PluginError(f"No such plugin folder or zip: {source_path}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="freehand-plugin-") as tmp:
+            work = Path(tmp)
+            payload = work / "unpacked"
+            if source_path.is_dir():
+                root = _plugin_root(source_path, "folder")
+                try:
+                    shutil.copytree(root, payload, ignore=_copy_ignore)
+                except OSError as exc:
+                    raise PluginError(f"Could not copy the plugin folder: {exc}") from None
+                root = payload
+            else:
+                payload.mkdir()
+                _archive_extract(source_path, payload)
+                root = _plugin_root(payload, "archive")
+            plugin_id = _manifest_id(root)
+            stage = work / plugin_id
+            if root.resolve() != stage.resolve():
+                shutil.move(str(root), str(stage))
+            record = _rt.inspect_folder(stage, "user")
+            if record is None:
+                raise PluginError("The plugin source has no plugin.json.")
+            if record["errors"]:
+                raise PluginError(f"Plugin '{plugin_id}' is not valid: " + "; ".join(record["errors"]))
+            base = user_dir()
+            base.mkdir(parents=True, exist_ok=True)
+            target = base / plugin_id
+            if target.exists() and not replace:
+                raise PluginError(f"Plugin '{plugin_id}' is already installed at {target}; "
+                                  "use replace to overwrite it.")
+            home = auth.home()
+            home.mkdir(parents=True, exist_ok=True)
+            sync = Path(tempfile.mkdtemp(prefix=".plugin-install-", dir=str(home)))
+            try:
+                staged = sync / plugin_id
+                shutil.copytree(stage, staged)
+                replaced = target.exists()
+                backup: Path | None = None
+                if replaced:
+                    if target.is_symlink() or not target.is_dir():
+                        raise PluginError(f"'{target}' exists and is not a plugin folder; move it away first.")
+                    backup = _trash_path(plugin_id)
+                    shutil.move(str(target), str(backup))
+                try:
+                    shutil.move(str(staged), str(target))
+                except BaseException:
+                    if backup is not None and not target.exists():
+                        with contextlib.suppress(OSError):
+                            shutil.move(str(backup), str(target))
+                    raise
+            finally:
+                shutil.rmtree(sync, ignore_errors=True)
+            return {"id": plugin_id, "path": str(target), "replaced": replaced}
+    except OSError as exc:
+        raise PluginError(f"Could not install the plugin: {exc}") from None
+
+def install_upload(encoded: Any, *, filename: str = "", replace: bool = False) -> dict[str, Any]:
+    """Install a plugin .zip uploaded by the page as base64 text."""
+    if not isinstance(encoded, str) or not encoded.strip():
+        raise PluginError("Choose a plugin .zip to install.")
+    if Path(filename).suffix.lower() not in ("", ".zip"):
+        raise PluginError("Upload a .zip plugin archive.")
+    limit = PLUGIN_ARCHIVE_MAX_BYTES // (1024 * 1024)
+    if len(encoded) > (PLUGIN_ARCHIVE_MAX_BYTES * 4) // 3 + 64:
+        raise PluginError(f"Plugin archives are limited to {limit} MB.")
+    try:
+        raw = base64.b64decode(encoded.strip(), validate=True)
+    except ValueError as exc:
+        raise PluginError(f"The upload is not valid base64: {exc}") from None
+    if len(raw) > PLUGIN_ARCHIVE_MAX_BYTES:
+        raise PluginError(f"Plugin archives are limited to {limit} MB.")
+    handle = tempfile.NamedTemporaryFile(prefix="freehand-plugin-", suffix=".zip", delete=False)
+    try:
+        with handle:
+            handle.write(raw)
+        return install(Path(handle.name), replace=replace)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(handle.name)
+
+
+def remove(plugin_id: str) -> dict[str, Any]:
+    """Move one installed user plugin folder to ~/.freehand/plugin-trash and forget its config entries."""
+    if not isinstance(plugin_id, str) or not _rt.ID_RE.fullmatch(plugin_id):
+        raise PluginError("No such plugin.")
+    folder = user_dir() / plugin_id
+    try:
+        if folder.is_symlink() or not folder.is_dir() or not (folder / "plugin.json").is_file():
+            raise PluginError(f"No plugin named '{plugin_id}'.")
+    except OSError as exc:
+        raise PluginError(f"Could not read the plugin folder: {exc}") from None
+    dest = _trash_path(plugin_id)
+    try:
+        shutil.move(str(folder), str(dest))
+    except OSError as exc:
+        raise PluginError(f"Could not remove plugin '{plugin_id}': {exc}") from None
+    try:
+        with session.edit_settings() as data:
+            cfg = dict(data.get("plugins")) if isinstance(data.get("plugins"), dict) else {}
+            raw = cfg.get("disabled")
+            if isinstance(raw, list):
+                cfg["disabled"] = [item for item in raw if item != plugin_id]
+            stored = cfg.get("settings")
+            if isinstance(stored, dict):
+                kept = dict(stored)
+                kept.pop(plugin_id, None)
+                cfg["settings"] = kept
+            data["plugins"] = cfg
+    except BaseException:
+        with contextlib.suppress(OSError):
+            shutil.move(str(dest), str(folder))
+        raise
+    return {"id": plugin_id, "path": str(folder), "trash": str(dest)}
+
+
+def _pack_name(plugin_id: str, version: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", version).strip("._-")
+    return f"{plugin_id}-{clean}.zip" if clean else f"{plugin_id}.zip"
+
+
+def _pack_files(folder: Path) -> list[Path]:
+    files: list[Path] = []
+    for root, dirs, names in os.walk(folder, followlinks=False):
+        dirs[:] = sorted(name for name in dirs if name not in PLUGIN_SKIP_DIRS)
+        for name in sorted(names):
+            if _skip_name(name):
+                continue
+            path = Path(root) / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+            except OSError:
+                continue
+            files.append(path)
+    return files
+
+
+def pack(plugin_id: str, out: Path | str | None = None, cwd: Path | None = None) -> Path:
+    """Zip one installed user plugin, with its id as the archive's top-level folder, for sharing."""
+    record = next((item for item in user_records() if item["id"] == plugin_id), None)
+    if record is None:
+        raise PluginError(f"No plugin named '{plugin_id}'.")
+    if record["errors"]:
+        raise PluginError(f"Plugin '{plugin_id}' has errors; run `freehand plugin validate {plugin_id}` first: "
+                          + record["errors"][0])
+    folder = Path(record["path"])
+    destination = Path(out).expanduser() if out else None
+    if destination is None:
+        destination = (Path(cwd) if cwd else Path.cwd()) / _pack_name(plugin_id, record["version"])
+    elif destination.is_dir():
+        destination = destination / _pack_name(plugin_id, record["version"])
+    destination = destination.resolve()
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise PluginError(f"Could not create {destination.parent}: {exc}") from None
+    files = [path for path in _pack_files(folder) if path.resolve() != destination]
+    fd, temp_name = tempfile.mkstemp(prefix=".plugin-pack-", suffix=".zip", dir=str(destination.parent))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(temp_name, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as bundle:
+            for path in files:
+                arcname = f"{plugin_id}/{path.relative_to(folder).as_posix()}"
+                bundle.write(path, arcname)
+        host.replace_file(temp_name, destination, timeout=2.0)
+    except (OSError, ValueError) as exc:
+        raise PluginError(f"Could not pack plugin '{plugin_id}': {exc}") from None
+    finally:
+        with contextlib.suppress(OSError):
+            if os.path.exists(temp_name):
+                os.unlink(temp_name)
+    return destination
