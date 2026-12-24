@@ -59,6 +59,7 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         page.wait_for("document.querySelector('#studio .badge').hidden === true")
         card = page.eval("document.querySelector('.stu-col[data-col=\"done\"] .stu-task').innerText")
         assert "T1" in card and "已创建 hello.txt" in card
+        assert page.eval("document.querySelector('.stu-col[data-col=\"done\"] .stu-task-events summary') !== null")
         assert (tmp_path / "hello.txt").read_text().strip() == "hi"
         task = hub.studio.state["tasks"][0]
         assert task["status"] == "done" and task["worker"] == "worker-1-1"
@@ -79,20 +80,27 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         # a task added by hand through the inline form lands on the board
         page.eval("document.querySelector('.stu-add-task').click()")
         page.wait_for("!document.querySelector('.stu-add-form').hidden")
+        assert page.eval("document.querySelector('.stu-add-form .stu-add-priority').options.length") == 3
         page.eval("(() => { const i = document.querySelector('.stu-add-form .stu-input');"
-                  " i.value = 'Manual task'; i.dispatchEvent(new Event('input', {bubbles: true})); })()")
+                  " i.value = 'Manual task'; i.dispatchEvent(new Event('input', {bubbles: true}));"
+                  " const p = document.querySelector('.stu-add-form .stu-add-priority');"
+                  " p.value = 'high'; p.dispatchEvent(new Event('change', {bubbles: true})); })()")
         page.eval("document.querySelector('.stu-add-form .btn.ink').click()")
         page.wait_for("document.querySelector('.stu-add-form').hidden")
         deadline = 0
-        while deadline < 100 and len(hub.studio.state["tasks"]) < 2:
+        while deadline < 100 and not (len(hub.studio.state["tasks"]) >= 2
+                                      and hub.studio.state["tasks"][1].get("priority") == "high"):
             page.eval("new Promise(r => setTimeout(r, 50))")
             deadline += 1
         assert len(hub.studio.state["tasks"]) == 2
         assert hub.studio.state["tasks"][1]["title"] == "Manual task"
+        assert hub.studio.state["tasks"][1]["priority"] == "high"
+        page.wait_for("document.querySelector('.stu-pill.prio-high') !== null")
 
         # monitor tab: live cards for the lead, the secretary and both workers
         page.eval("document.querySelector('.stu-tab[data-tab=\"monitor\"]').click()")
         page.wait_for("document.querySelectorAll('.stu-mon-card').length >= 4")
+        page.wait_for("document.querySelectorAll('.stu-reset-worker').length >= 1")
 
         # settings tab: roomy form cards, the workspace field has the path (not an element), selects filled
         assert "object HTMLInputElement" not in page.eval("document.body.innerText")
@@ -135,6 +143,50 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
 
         page.eval("document.querySelector('.stu-close').click()")
         page.wait_for("$('studio-view').hidden && !document.querySelector('main').classList.contains('stu-open')")
+        assert not page.exceptions, page.exceptions
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
+def test_studio_board_shows_priority_blocked_dependency_history_and_reset(tmp_path, isolated_home, chrome_page):
+    import time
+    srv = FakeResponses([])                                  # nothing in this view may call a model
+    httpd = e2e._serve_page(tmp_path, srv, chrome_page)
+    hub = httpd.RequestHandlerClass.hub
+    page = chrome_page
+    try:
+        now = time.time()
+        with hub.studio.lock:
+            hub.studio.state["tasks"] = [
+                {"id": "T1", "seq": 1, "title": "Finish the API", "detail": "", "status": "review",
+                 "assignee": "", "worker": "worker-1-1", "session": "", "created": now - 60,
+                 "started": now - 50, "finished": 0.0, "turn_open": False, "dispatched_at": 0.0,
+                 "result": "done", "review_note": "", "turn_status": "replied", "iteration": "iter-1",
+                 "iteration_name": "迭代 1", "priority": "normal", "depends_on": [], "review_pending": False,
+                 "events": [{"at": now - 50, "kind": "created", "text": "created T1"}]},
+                {"id": "T2", "seq": 2, "title": "Write docs for it", "detail": "", "status": "todo",
+                 "assignee": "", "worker": "", "session": "", "created": now - 30, "started": 0.0,
+                 "finished": 0.0, "turn_open": False, "dispatched_at": 0.0, "result": "", "review_note": "",
+                 "turn_status": "", "iteration": "iter-1", "iteration_name": "迭代 1", "priority": "high",
+                 "depends_on": ["T1"], "review_pending": False,
+                 "events": [{"at": now - 30, "kind": "created", "text": "created T2"}]},
+            ]
+            hub.studio.rev += 1
+        page.wait_for("Boolean(document.querySelector('#studio .i'))")
+        page.eval("$('studio').click()")
+        page.wait_for("document.querySelectorAll('.stu-task').length === 2")
+        blocked = page.eval("document.querySelector('.stu-task-blocked').innerText")
+        assert "T1" in blocked
+        assert page.eval("document.querySelector('.stu-task .stu-pill.prio-high') !== null")
+        counts = page.eval("document.querySelector('.stu-counts').innerText")
+        assert "blocked" in counts.lower() or "等待依赖" in counts
+        assert page.eval("document.querySelectorAll('.stu-task-events summary').length") >= 2
+        page.eval("document.querySelector('.stu-task-events summary').click()")
+        page.wait_for("document.querySelector('.stu-task-event') !== null")
+        page.eval("document.querySelector('.stu-tab[data-tab=\"monitor\"]').click()")
+        page.wait_for("document.querySelectorAll('.stu-reset-worker').length >= 1")
         assert not page.exceptions, page.exceptions
     finally:
         httpd.shutdown()

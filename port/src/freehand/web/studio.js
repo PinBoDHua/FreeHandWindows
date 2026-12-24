@@ -33,6 +33,8 @@
     subagent: ["Subagent", "子智能体"] };
   const AGENT_STATES = { queued: ["queued", "排队"], running: ["working", "运行中"], done: ["done", "完成"],
     failed: ["failed", "失败"] };
+  const PRIORITIES = { high: ["high", "高"], normal: ["normal", "普通"], low: ["low", "低"] };
+  const priorityLabel = (p) => (PRIORITIES[p] ? tr(...PRIORITIES[p]) : p || "");
 
   const button = (cls, text, fn, title = "") => {
     const b = el("button", cls, text);
@@ -164,8 +166,15 @@
     ui.addDetail.placeholder = tr("Details: what to do, where, how to verify (optional)",
       "说明：做什么、在哪、怎么验证（可选）");
     ui.addDetail.setAttribute("aria-label", ui.addDetail.placeholder);
+    ui.addPriority = el("select", "stu-select stu-add-priority");
+    ui.addPriority.setAttribute("aria-label", tr("Priority", "优先级"));
+    for (const p of ["normal", "high", "low"]) {
+      const o = el("option", "", priorityLabel(p));
+      o.value = p;
+      ui.addPriority.append(o);
+    }
     const addActs = el("div", "stu-field-row");
-    addActs.append(button("btn ink stu-mini", tr("Add", "添加"), (event) => {
+    addActs.append(ui.addPriority, button("btn ink stu-mini", tr("Add", "添加"), (event) => {
       event.preventDefault();
       void submitAddTask();
     }, tr("Add this task to the queue", "把这个任务加到待办")),
@@ -352,9 +361,11 @@
       return;
     }
     try {
-      await api("/api/studio/act", { action: "add_task", title, detail: ui.addDetail.value.trim() });
+      await api("/api/studio/act", { action: "add_task", title, detail: ui.addDetail.value.trim(),
+        priority: ui.addPriority.value });
       ui.addTitle.value = "";
       ui.addDetail.value = "";
+      ui.addPriority.value = "normal";
       toggleAddForm(false);
       pollNow();
     } catch (err) {
@@ -377,10 +388,12 @@
   function drawBoard() {
     const it = data.iteration || {};
     ui.iterName.textContent = it.name || it.id || "";
+    const blocked = it.blocked || 0;
     ui.counts.textContent = tr(
-      `total ${it.total || 0} · todo ${it.todo || 0} · working ${(it.doing || 0) + (it.review || 0)}`
-      + ` · done ${it.done || 0}`,
-      `总任务 ${it.total || 0} · 待办 ${it.todo || 0} · 进行中 ${(it.doing || 0) + (it.review || 0)} · 完成 ${it.done || 0}`);
+      `total ${it.total || 0} · todo ${it.todo || 0}${blocked ? ` (${blocked} blocked)` : ""}`
+      + ` · working ${(it.doing || 0) + (it.review || 0)} · done ${it.done || 0}`,
+      `总任务 ${it.total || 0} · 待办 ${it.todo || 0}${blocked ? `（${blocked} 个等待依赖）` : ""}`
+      + ` · 进行中 ${(it.doing || 0) + (it.review || 0)} · 完成 ${it.done || 0}`);
     ui.percent.textContent = `${it.percent || 0}%`;
     ui.progressBar.style.width = `${it.percent || 0}%`;
     for (const [id, b] of Object.entries(ui.boardTabs)) {
@@ -407,7 +420,9 @@
     ui.colDone.count.textContent = String(done.length);
     const key = it.id + "|" + editOpen + "|" + JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker,
       t.assignee, t.title, t.detail, t.result, t.review_note, t.session, t.created, t.started, t.finished,
-      t.supervisor, (t.subagent_reports || []).length]));
+      t.supervisor, (t.subagent_reports || []).length, t.priority, (t.depends_on || []).join(","),
+      (t.blocked_by || []).join(","), (t.events || []).length,
+      t.events && t.events.length ? t.events[t.events.length - 1].at : 0]));
     if (key === keys.board) return;
     keys.board = key;
     fillColumn(ui.colTodo.list, todo, tr("Nothing queued.", "没有待办任务。"));
@@ -481,6 +496,9 @@
     const card = el("article", "stu-task " + (t.status || "todo"));
     const top = el("div", "stu-task-top");
     top.append(el("span", "stu-task-id", t.id), el("span", "stu-task-title", t.title || ""));
+    if (t.priority && t.priority !== "normal") {
+      top.append(el("span", `stu-pill prio-${t.priority}`, priorityLabel(t.priority)));
+    }
     card.append(top);
     const bits = [stateLabel(TASK_STATES, t.status)];
     const who = t.worker || t.assignee;
@@ -490,6 +508,10 @@
     if (t.finished) bits.push(tr(`finished ${ago(t.finished)}`, `完成于 ${ago(t.finished)}`));
     if (t.turn_status && t.turn_status !== "replied" && t.status !== "done") bits.push(t.turn_status);
     card.append(el("div", "stu-task-meta", bits.join(" · ")));
+    if ((t.blocked_by || []).length) {
+      card.append(el("div", "stu-task-blocked",
+        tr(`Blocked by ${t.blocked_by.join(", ")}`, `等待 ${t.blocked_by.join("、")} 完成`)));
+    }
     if (t.supervisor && t.supervisor.health) {
       const line = el("div", "stu-task-sup");
       line.append(el("span", `stu-pill h-${t.supervisor.health}${t.supervisor.stale ? " stale" : ""}`,
@@ -507,16 +529,37 @@
       de.rows = 2;
       de.value = t.detail || "";
       de.setAttribute("aria-label", tr("Task details", "任务说明"));
+      const pr = el("select", "stu-select stu-edit-priority");
+      pr.setAttribute("aria-label", tr("Priority", "优先级"));
+      for (const p of ["normal", "high", "low"]) {
+        const o = el("option", "", priorityLabel(p));
+        o.value = p;
+        pr.append(o);
+      }
+      pr.value = t.priority || "normal";
+      let dep = null;
+      if (t.status === "todo") {
+        dep = el("input", "stu-input stu-edit-deps");
+        dep.type = "text";
+        dep.value = (t.depends_on || []).join(", ");
+        dep.placeholder = tr("Depends on: task ids, e.g. T1, T2", "依赖的任务编号，例如 T1, T2");
+        dep.setAttribute("aria-label", dep.placeholder);
+      }
       const row = el("div", "stu-field-row");
       row.append(button("btn ink stu-mini", tr("Save", "保存"), () => {
         editOpen = "";
-        act({ action: "edit_task", task_id: t.id, title: ti.value, detail: de.value });
+        const payload = { action: "edit_task", task_id: t.id, title: ti.value, detail: de.value,
+          priority: pr.value };
+        if (dep) payload.depends_on = dep.value.split(/[,\s]+/).filter(Boolean);
+        act(payload);
       }), button("quiet stu-mini", tr("Cancel", "取消"), () => {
         editOpen = "";
         keys.board = "";
         drawBoard();
       }));
-      form.append(ti, de, row);
+      form.append(ti, de, pr);
+      if (dep) form.append(dep);
+      form.append(row);
       card.append(form);
     } else if (t.detail) {
       card.append(el("div", "stu-task-detail", t.detail));
@@ -536,6 +579,16 @@
       det.append(el("summary", "", `${tr("subagent", "子智能体")} ${rep.id}: ${rep.goal || ""}`.slice(0, 90)));
       det.append(el("div", "stu-task-result-text", rep.report || ""));
       card.append(det);
+    }
+    if ((t.events || []).length) {
+      const ev = el("details", "stu-task-result stu-task-events");
+      ev.append(el("summary", "", tr(`History (${t.events.length})`, `历史（${t.events.length}）`)));
+      const box = el("div", "stu-task-result-text");
+      for (const e of t.events) {
+        box.append(el("div", "stu-task-event", `${clock(e.at)} · ${e.text || ""}`));
+      }
+      ev.append(box);
+      card.append(ev);
     }
     const acts = el("div", "stu-task-acts");
     if (t.session) {
@@ -989,11 +1042,17 @@
       if (w.cost) bits.push(`$${Number(w.cost).toFixed(2)}`);
       if (w.doing) bits.push(w.doing);
       card.append(head, el("div", "stu-mon-text", bits.join(" · ") || tr("nothing running", "没有在跑的任务")));
+      const acts = el("div", "stu-mon-acts");
       if (w.session) {
-        const acts = el("div", "stu-mon-acts");
         acts.append(button("quiet", tr("Open session", "打开会话"), () => openSessionFromPanel(w.session)));
-        card.append(acts);
       }
+      if (!w.task) {
+        acts.append(button("quiet stu-reset-worker", tr("New session", "新会话"),
+          () => act({ action: "reset_worker", worker_id: w.id }),
+          tr("Start this worker's next task in a fresh session (applies the current model strategy)",
+            "让这个组员的下次任务使用新会话（应用当前模型策略）")));
+      }
+      if (acts.childNodes.length) card.append(acts);
       list.append(card);
     }
     if (!(data.team.workers || []).length) list.append(el("div", "stu-muted", tr("No workers.", "没有组员。")));
@@ -1238,14 +1297,14 @@
       box.append(row);
       if (role === "worker") {
         box.append(el("div", "stu-field-hint", tr(
-          "Takes effect for new worker sessions; existing ones keep the model they started with.",
-          "新建的组员会话生效；已有组员会话沿用创建时的模型。")));
+          "Takes effect for new worker sessions; for an idle worker, reset it in Monitor → New session.",
+          "新建的组员会话生效；空闲组员可在「监控」里点「新会话」重置以应用新模型。")));
       }
       models.append(box);
     }
     models.append(el("div", "stu-muted", tr(
-      "Project management, group leads and subagents are configured here; they start in phase 2.",
-      "项目管理、组长、子智能体的策略也在这里配置；它们到二期才开始运行。")));
+      "Each role uses its own strategy; the supervisor keeps its own setting in the Supervisor tab.",
+      "每个角色用自己的模型策略；监工的模型在「监工」页单独设置。")));
     p.append(models);
 
     const u = data.usage || {};
@@ -1295,6 +1354,18 @@
         for (const t of a.tasks || []) {
           const li = el("li", "");
           li.append(el("b", "", t.title));
+          if (t.priority && t.priority !== "normal") {
+            li.append(el("span", `stu-pill prio-${t.priority}`, priorityLabel(t.priority)));
+          }
+          const waits = [];
+          if (Array.isArray(t.after) && t.after.length) {
+            waits.push(tr(`after #${t.after.map((i) => i + 1).join(", #")}`,
+              `在 #${t.after.map((i) => i + 1).join("、#")} 之后`));
+          }
+          if ((t.depends_on || []).length) {
+            waits.push(tr(`depends on ${t.depends_on.join(", ")}`, `依赖 ${t.depends_on.join("、")}`));
+          }
+          if (waits.length) li.append(el("span", "stu-approval-dep", ` · ${waits.join(" · ")}`));
           if (t.detail) li.append(el("span", "stu-approval-detail", t.detail));
           ol.append(li);
         }

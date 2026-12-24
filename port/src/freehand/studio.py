@@ -7,7 +7,10 @@ scheduler keeps at most `concurrency` workers running and queues the rest; tasks
 已完成. Plans wait for the person's approval (审批) unless `plan_approval` is off. Every step goes to the activity
 feed; the secretary (秘书, minimal mode) can write a short briefing. Model strategies are chosen per role.
 
-Phase 2 (not here yet): subagents, the worktree tree and commit graph, group chat, more project managers.
+Phase 2 added subagents, per-worker worktrees and a project manager, the commit graph, group chat and secretary
+modes. Phase 3 adds task priorities and dependencies (in-plan `after` and existing task ids), a per-task timeline,
+lead tools to edit/delete/stop/retry tasks, restart recovery for pending reviews and orphaned turns, approval
+expiry and resetting an idle worker's session.
 """
 from __future__ import annotations
 
@@ -46,6 +49,9 @@ USAGE_KEEP_DAYS = 14
 GROUP_KEEP = 120
 SUBAGENTS_KEEP = 40
 TASK_STATUSES = ("todo", "doing", "review", "done")
+PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
+MAX_TASK_DEPS = 8
+TASK_EVENTS_KEEP = 40
 
 SYSTEM_LEAD = """You are the lead (总负责人) of a small studio inside Freehand. The person tells you what they want
 done; you turn it into clear tasks for the current iteration, let the studio schedule them to worker sessions,
@@ -60,9 +66,16 @@ the queue. You do not do the work yourself.
 - propose_tasks: propose one or more tasks for the current iteration. With plan approval on, the person sees the
   plan in the panel and the tasks are created only when they allow it. Keep tasks concrete, small enough for one
   worker session turn or a few, with a clear "done" condition. Give each a short title and a detail (what to do,
-  where, how to verify).
+  where, how to verify). Each task may also have a priority (high, normal or low), `depends_on` (ids of tasks
+  already on the board that must be done first) and `after` (0-based indexes of earlier tasks in the same plan,
+  e.g. the third task with after [1] waits for the second). Blocked tasks stay in 待办 until their dependencies
+  are 完成; prefer a dependency over one huge task.
 - assign_task: pin a todo task to a particular worker id (see the team list) when a task clearly fits one;
-  otherwise the scheduler picks any idle worker.
+  otherwise the scheduler picks any idle worker (a task with dependencies prefers the worker that did them).
+- update_task: change a task's title, detail, priority or dependencies (dependency ids replace the old list; only
+  while the task is in 待办). Use it when the person asks to reword, re-prioritise or reorder work.
+- delete_task: remove a task from 待办 or 已完成; tasks that depended on it are unblocked.
+- stop_task: stop the worker's running turn on a task; retry_task puts a task back in 待办.
 - notify_user: tell the person something they should look at now (a blocker, something missing, a plan you cannot
   make).
 
@@ -204,7 +217,13 @@ LEAD_TOOLS: list[dict[str, Any]] = [
      "parameters": {"type": "object", "properties": {
          "tasks": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "object", "properties": {
              "title": {"type": "string", "description": "Short title (under 80 characters)."},
-             "detail": {"type": "string", "description": "What to do, where, and how to verify it is done."}},
+             "detail": {"type": "string", "description": "What to do, where, and how to verify it is done."},
+             "priority": {"type": "string", "enum": ["high", "normal", "low"],
+                          "description": "Scheduling priority; default normal."},
+             "depends_on": {"type": "array", "maxItems": 8, "items": {"type": "string"},
+                            "description": "Ids of existing tasks that must be done before this one."},
+             "after": {"type": "array", "maxItems": 8, "items": {"type": "integer", "minimum": 0},
+                       "description": "0-based indexes of earlier tasks in this same plan that must finish first."}},
              "required": ["title"], "additionalProperties": False}},
          "note": {"type": "string", "description": "One line for the person about this plan."}},
          "required": ["tasks"], "additionalProperties": False}},
@@ -214,6 +233,27 @@ LEAD_TOOLS: list[dict[str, Any]] = [
      "parameters": {"type": "object", "properties": {
          "task_id": {"type": "string"}, "worker_id": {"type": "string"}},
          "required": ["task_id", "worker_id"], "additionalProperties": False}},
+    {"type": "function", "name": "update_task",
+     "description": "Change a task on the board: title, detail, priority, or the ids of tasks it depends on "
+                    "(replaces the list; only while the task is in 待办).",
+     "parameters": {"type": "object", "properties": {
+         "task_id": {"type": "string"},
+         "title": {"type": "string"}, "detail": {"type": "string"},
+         "priority": {"type": "string", "enum": ["high", "normal", "low"]},
+         "depends_on": {"type": "array", "maxItems": 8, "items": {"type": "string"}}},
+         "required": ["task_id"], "additionalProperties": False}},
+    {"type": "function", "name": "delete_task",
+     "description": "Remove a task in 待办 or 已完成 from the board; tasks depending on it become unblocked.",
+     "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                    "required": ["task_id"], "additionalProperties": False}},
+    {"type": "function", "name": "stop_task",
+     "description": "Stop the worker's running turn on a task (it moves on to review with the partial result).",
+     "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                    "required": ["task_id"], "additionalProperties": False}},
+    {"type": "function", "name": "retry_task",
+     "description": "Put a task back in 待办 so the scheduler runs it again.",
+     "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}},
+                    "required": ["task_id"], "additionalProperties": False}},
     {"type": "function", "name": "notify_user",
      "description": "Tell the person something they should look at now.",
      "parameters": {"type": "object", "properties": {"text": {"type": "string"}},
@@ -385,6 +425,16 @@ class Studio:
             items = data.get(key)
             if isinstance(items, list):
                 base[key] = [x for x in items if isinstance(x, dict)][-200:]
+        for task in base["tasks"]:
+            task["priority"] = task.get("priority") if task.get("priority") in PRIORITY_RANK else "normal"
+            deps = task.get("depends_on")
+            task["depends_on"] = ([str(d)[:40] for d in deps if isinstance(d, str) and d][:MAX_TASK_DEPS]
+                                  if isinstance(deps, list) else [])
+            events = task.get("events")
+            task["events"] = ([e for e in events if isinstance(e, dict)][-TASK_EVENTS_KEEP:]
+                              if isinstance(events, list) else [])
+            if not isinstance(task.get("review_pending"), bool):
+                task["review_pending"] = task.get("status") == "review"
         for key, limit in (("activity", ACTIVITY_KEEP), ("chat", CHAT_KEEP), ("group", GROUP_KEEP),
                            ("subagents", SUBAGENTS_KEEP)):
             items = data.get(key)
@@ -423,6 +473,7 @@ class Studio:
                 self.state["iteration"]["created"] = time.time()
             self._save()
             self.rev += 1
+        self._recover()
         threading.Thread(target=self._tick_loop, name="freehand-studio-tick", daemon=True).start()
         threading.Thread(target=self._worker_loop, name="freehand-studio-worker", daemon=True).start()
 
@@ -440,6 +491,122 @@ class Studio:
     def working(self) -> bool:
         with self.lock:
             return self.current is not None
+
+    # ---- task dependencies, timeline and recovery after a restart ----------------------------------------------- #
+    def _task_event_locked(self, task: dict[str, Any], kind: str, text: str, actor: str = "studio") -> None:
+        events = task.get("events")
+        if not isinstance(events, list):
+            events = task["events"] = []
+        events.append({"at": time.time(), "kind": kind, "actor": actor, "text": _clip(text, 300)})
+        task["events"] = events[-TASK_EVENTS_KEEP:]
+
+    @staticmethod
+    def _blocked_by(task: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[str]:
+        """Dependencies of *task* that exist and are not done yet (a missing dependency does not block)."""
+        return [dep for dep in task.get("depends_on") or []
+                if dep in by_id and by_id[dep].get("status") != "done"]
+
+    @staticmethod
+    def _clean_depends(raw: Any, *, self_id: str = "", known: set[str] | None = None) -> list[str]:
+        if isinstance(raw, str):
+            raw = raw.replace(",", " ").split()
+        if not isinstance(raw, list):
+            return []
+        deps: list[str] = []
+        for item in raw:
+            if isinstance(item, (int, float)):
+                continue
+            dep = str(item or "").strip()
+            if not dep or dep in deps:
+                continue
+            if dep == self_id:
+                raise ValueError("a task cannot depend on itself")
+            if known is not None and dep not in known:
+                raise ValueError(f"no such task: {dep}")
+            deps.append(dep)
+            if len(deps) >= MAX_TASK_DEPS:
+                break
+        return deps
+
+    def _check_cycles_locked(self, task_id: str, deps: list[str]) -> None:
+        by_id = {str(t.get("id")): t for t in self.state["tasks"]}
+        seen: set[str] = set()
+        stack = list(deps)
+        while stack:
+            dep = stack.pop()
+            if dep == task_id:
+                raise ValueError(f"dependency cycle: {task_id} cannot depend on itself through {', '.join(deps)}")
+            if dep in seen:
+                continue
+            seen.add(dep)
+            stack.extend(str(x) for x in (by_id.get(dep) or {}).get("depends_on") or [])
+
+    def _dep_lines_locked(self, task: dict[str, Any]) -> list[str]:
+        """The finished dependencies' summaries, so a worker picking up a dependent task starts from their result."""
+        by_id = {str(t.get("id")): t for t in self.state["tasks"]}
+        lines: list[str] = []
+        for dep_id in task.get("depends_on") or []:
+            dep = by_id.get(dep_id)
+            if dep and dep.get("status") == "done":
+                lines.append(f"- {dep['id']}「{dep.get('title') or ''}」："
+                             f"{_clip(dep.get('review_note') or dep.get('result') or '', 400)}")
+        return lines
+
+    def _expire_approvals_locked(self) -> None:
+        now = time.time()
+        for ap in self.state["approvals"]:
+            if ap.get("status") == "pending" and now - float(ap.get("at") or 0.0) > APPROVAL_TTL_S:
+                ap["status"], ap["decided_at"] = "expired", now
+                self._activity_locked("studio", "expired",
+                                      f"审批 {ap.get('id')} 超过 {int(APPROVAL_TTL_S // 3600)} 小时未处理，已过期",
+                                      approval_id=ap.get("id"))
+
+    def _recover(self) -> None:
+        """After a restart: reconnect listeners, settle orphaned turns and resume queued reviews."""
+        with self.lock:
+            known = {str(w.get("session") or "") for w in self.state["workers"].values() if w.get("session")}
+            doing = [(str(t.get("id") or ""), str(t.get("session") or ""))
+                     for t in self.state["tasks"] if t.get("status") == "doing"]
+        for sid in known:
+            if sid:
+                self._attach_listener(sid)
+        for tid, sid in doing:
+            if self._stop.is_set():
+                return
+            c = None
+            if sid:
+                with contextlib.suppress(Exception):
+                    c = self.hub.controller(sid)
+            if c is None:
+                with self.lock:
+                    live = next((t for t in self.state["tasks"] if t.get("id") == tid), None)
+                    if live is not None and live.get("status") == "doing":
+                        live.update({"status": "todo", "worker": "", "session": "", "turn_open": False,
+                                     "started": 0.0, "dispatched_at": 0.0})
+                        self._task_event_locked(live, "recovered", "worker session was missing; back in the queue")
+                        self._activity_locked("studio", "recovered",
+                                              f"{tid} 的组员会话不存在，任务回到待办", task_id=tid)
+                        self._save()
+                        self.rev += 1
+                continue
+            self._attach_listener(sid)
+            busy = False
+            with contextlib.suppress(Exception):
+                state = c.state()
+                busy = bool(state.get("busy") or state.get("elsewhere"))
+            if busy:
+                continue                        # still working: the turn_end listener finishes it
+            outcome = self._workbench_outcome(session.sessions_dir() / sid)
+            fin = {"at": time.time(), "status": str(outcome.get("outcome") or "replied"),
+                   "summary": str(outcome.get("summary") or "")}
+            self._task_turn_finished(tid, fin)
+        with self.lock:
+            for task in self.state["tasks"]:
+                if task.get("status") == "review" and task.get("review_pending"):
+                    self._enqueue_locked(("review", str(task.get("id") or "")))
+            self._expire_approvals_locked()
+            self.rev += 1
+            self.cond.notify_all()
 
     # ---- roles, models, usage, records -------------------------------------------------------------------------- #
     def _worker_ids(self) -> list[str]:
@@ -770,9 +937,12 @@ class Studio:
             sid = str(task.get("session") or "")
             wid = str(task.get("worker") or "")
             result = self._last_assistant_text(sid)
+            result = result or _clip(fin.get("summary") or "", 1500)
             task.update({"status": "review", "turn_status": fin.get("status") or "replied", "turn_open": False,
-                         "result": result or _clip(fin.get("summary") or "", 1500),
-                         "finished_turn": time.time(), "review_tries": 0})
+                         "result": result, "finished_turn": time.time(), "review_tries": 0,
+                         "review_pending": True})
+            self._task_event_locked(task, "turn_finished",
+                                    f"回合结束（{task.get('turn_status')}）：{_clip(result, 180)}")
             self._git_cache = (0.0, None)
             self._enqueue_locked(("review", task_id))
             self._activity_locked(f"worker:{wid}" if wid else "studio", "turn_finished",
@@ -811,6 +981,7 @@ class Studio:
         self._dispatch()
         self._dispatch_subagents()
         with self.lock:
+            self._expire_approvals_locked()
             self._scanned_at = time.time()
 
     def _worker_states(self) -> None:
@@ -862,20 +1033,31 @@ class Studio:
                 return
             limit = int(self.state["settings"]["concurrency"])
             tasks = self.state["tasks"]
+            by_id = {str(t.get("id")): t for t in tasks}
             running = [t for t in tasks if t.get("status") == "doing"]
             busy_workers = {t.get("worker") for t in tasks
                             if t.get("status") in ("doing", "review") and t.get("worker")}
             slots = limit - len(running)
             if slots <= 0:
                 return
-            todos = sorted((t for t in tasks if t.get("status") == "todo"),
-                           key=lambda t: _int(t.get("seq"), 0, 0, 10 ** 9))
+            todos = [t for t in tasks if t.get("status") == "todo"]
+            todos.sort(key=lambda t: (PRIORITY_RANK.get(str(t.get("priority") or "normal"), 1),
+                                      _int(t.get("seq"), 0, 0, 10 ** 9)))
             workers = [w for w in self._worker_ids() if w not in busy_workers]
             picks: list[tuple[dict[str, Any], str]] = []
             for task in todos:
                 if slots <= 0 or not workers:
                     break
+                if self._blocked_by(task, by_id):
+                    continue
                 want = str(task.get("assignee") or "")
+                if not want:
+                    # A dependent task prefers the worker that did its dependency (same session/worktree).
+                    for dep in reversed(task.get("depends_on") or []):
+                        did = str((by_id.get(dep) or {}).get("worker") or "")
+                        if did in workers:
+                            want = did
+                            break
                 wid = want if want in workers else workers[0]
                 workers.remove(wid)
                 picks.append((task, wid))
@@ -899,11 +1081,14 @@ class Studio:
                 self.state["workers"].setdefault(worker_id, {})["session"] = sid
                 self._save()
             self._send_to(c, self._worker_prompt(task))
+            with self.lock:
+                self._task_event_locked(task, "dispatched", f"派给 {worker_id}（会话 {sid}）")
             self._activity("studio", "dispatched", f"把 {task['id']} 派给 {worker_id}（会话 {sid}）",
                            task_id=task["id"], session_id=sid)
         except Exception as exc:  # noqa: BLE001 -- the task goes back to the queue for the next tick
             with self.lock:
                 task.update({"status": "todo", "worker": None, "turn_open": False})
+                self._task_event_locked(task, "dispatch_failed", str(exc))
                 self.last_error = f"dispatch {task['id']} failed: {exc}"
                 self._save()
                 self.rev += 1
@@ -919,9 +1104,12 @@ class Studio:
                     raise
                 time.sleep(0.1)
 
-    @staticmethod
-    def _worker_prompt(task: dict[str, Any]) -> str:
+    def _worker_prompt(self, task: dict[str, Any]) -> str:
         parts = [f"[工作室任务 {task.get('id')}] {task.get('title') or ''}"]
+        with self.lock:
+            prev = self._dep_lines_locked(task)
+        if prev:
+            parts += ["", "这个任务依赖的前置任务已经完成（它们的结果在你的工作目录和会话里延续）：", *prev]
         if task.get("detail"):
             parts += ["", str(task["detail"])]
         parts += ["", "请在当前工作目录完成这个任务。完成后用几句话汇报：做了什么、改了哪些文件、如何验证。",
@@ -992,7 +1180,9 @@ class Studio:
     def _tool(self, job: str, name: str, args: dict[str, Any]) -> str:
         fn = {
             "chat": {"propose_tasks": self._tool_propose, "assign_task": self._tool_assign,
-                     "notify_user": self._tool_notify, "spawn_subagent": self._tool_spawn_subagent},
+                     "notify_user": self._tool_notify, "spawn_subagent": self._tool_spawn_subagent,
+                     "update_task": self._tool_update, "delete_task": self._tool_delete,
+                     "stop_task": self._tool_stop, "retry_task": self._tool_retry},
             "review": {"accept_task": self._tool_accept, "continue_task": self._tool_continue,
                        "return_task": self._tool_return, "notify_user": self._tool_notify,
                        "spawn_subagent": self._tool_spawn_subagent},
@@ -1137,6 +1327,8 @@ class Studio:
         with self.lock:
             task = next((t for t in self.state["tasks"] if t.get("id") == task_id), None)
             if task is None or task.get("status") != "review":
+                if task is not None:
+                    task["review_pending"] = False
                 return
             content = self._review_content(task)
             self.current = {"kind": "review", "role": "lead", "task_id": task_id, "since": time.time(),
@@ -1162,14 +1354,18 @@ class Studio:
             self._activity("lead", "error", f"验收 {task_id} 失败：{error}", task_id=task_id)
         with self.lock:
             task = next((t for t in self.state["tasks"] if t.get("id") == task_id), None)
-            if task is not None and task.get("status") == "review" and status != "cancelled":
-                limit = _int(self.state["settings"].get("review_retries"), 1, 0, 3)
-                tries = _int(task.get("review_tries"), 0, 0, 9)
-                if tries < limit:
-                    task["review_tries"] = tries + 1
-                    self._enqueue_locked(("review", task_id))
-                    self._activity_locked("studio", "review_retry",
-                                          f"{task_id} 还没结论，自动再验收（第 {tries + 1} 次）", task_id=task_id)
+            if task is not None:
+                task["review_pending"] = False
+                if task.get("status") == "review" and status != "cancelled":
+                    limit = _int(self.state["settings"].get("review_retries"), 1, 0, 3)
+                    tries = _int(task.get("review_tries"), 0, 0, 9)
+                    if tries < limit:
+                        task["review_tries"] = tries + 1
+                        task["review_pending"] = True
+                        self._enqueue_locked(("review", task_id))
+                        self._task_event_locked(task, "review_retry", f"自动再验收（第 {tries + 1} 次）")
+                        self._activity_locked("studio", "review_retry",
+                                              f"{task_id} 还没结论，自动再验收（第 {tries + 1} 次）", task_id=task_id)
             self._save()
             self._bump()
 
@@ -1421,33 +1617,89 @@ class Studio:
     def _new_task_locked(self, spec: dict[str, Any], status: str = "todo") -> dict[str, Any]:
         n = _int(self.state.get("next_task"), 1, 1, 10 ** 9)
         self.state["next_task"] = n + 1
+        priority = str(spec.get("priority") or "normal")
+        if priority not in PRIORITY_RANK:
+            priority = "normal"
+        deps = [str(d)[:40] for d in (spec.get("depends_on") or []) if isinstance(d, str) and d][:MAX_TASK_DEPS]
         task = {"id": f"T{n}", "seq": n, "title": str(spec.get("title") or "")[:120],
                 "detail": _clip(str(spec.get("detail") or "").strip(), 2000), "status": status,
                 "assignee": str(spec.get("assignee") or ""), "worker": "", "session": "",
                 "created": time.time(), "started": 0.0, "finished": 0.0, "turn_open": False, "dispatched_at": 0.0,
                 "result": "", "review_note": "", "turn_status": "", "iteration": self.state["iteration"]["id"],
-                "iteration_name": self.state["iteration"].get("name") or self.state["iteration"]["id"]}
+                "iteration_name": self.state["iteration"].get("name") or self.state["iteration"]["id"],
+                "priority": priority, "depends_on": deps, "review_pending": False, "events": []}
+        self._task_event_locked(task, "created", f"创建任务「{task['title']}」")
         self.state["tasks"].append(task)
         return task
+
+    def _create_plan_locked(self, specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Create a plan's tasks in order, mapping each task's `after` indexes to the earlier tasks' ids."""
+        created: list[dict[str, Any]] = []
+        live = {str(t.get("id")) for t in self.state["tasks"] if t.get("id")}
+        for spec in specs:
+            if not isinstance(spec, dict):
+                continue
+            deps: list[str] = []
+            for index in spec.get("after") or []:
+                if isinstance(index, int) and 0 <= index < len(created):
+                    dep_id = str(created[index]["id"])
+                    if dep_id not in deps:
+                        deps.append(dep_id)
+            for dep in spec.get("depends_on") or []:
+                dep_id = str(dep)
+                if dep_id in live and dep_id not in deps:
+                    deps.append(dep_id)
+            created.append(self._new_task_locked({**spec, "depends_on": deps}))
+        return created
 
     def _tool_propose(self, args: dict[str, Any]) -> str:
         raw = args.get("tasks")
         if not isinstance(raw, list) or not raw:
             raise ValueError("tasks must be a non-empty list")
-        tasks: list[dict[str, str]] = []
+        with self.lock:
+            known = {str(t.get("id")) for t in self.state["tasks"] if t.get("id")}
+        tasks: list[dict[str, Any]] = []
         for item in raw[:12]:
             if not isinstance(item, dict):
                 continue
             title = " ".join(str(item.get("title") or "").split())[:120]
-            if title:
-                tasks.append({"title": title, "detail": _clip(str(item.get("detail") or "").strip(), 2000)})
+            if not title:
+                continue
+            spec: dict[str, Any] = {"title": title,
+                                    "detail": _clip(str(item.get("detail") or "").strip(), 2000)}
+            priority = str(item.get("priority") or "normal").strip().lower()
+            if priority not in PRIORITY_RANK:
+                raise ValueError(f"priority must be high, normal or low (got {priority!r})")
+            spec["priority"] = priority
+            raw_after = item.get("after")
+            if raw_after is not None:
+                if not isinstance(raw_after, list):
+                    raise ValueError("after must be a list of indexes of earlier tasks in this plan")
+                after: list[int] = []
+                for value in raw_after:
+                    try:
+                        index = int(value)
+                    except (TypeError, ValueError):
+                        raise ValueError(f"after contains a non-integer: {value!r}") from None
+                    if index < 0 or index >= len(tasks):
+                        raise ValueError(f"after index {index} must point to an earlier task in this plan "
+                                         f"(there are {len(tasks)} earlier task(s))")
+                    if index not in after:
+                        after.append(index)
+                if after:
+                    spec["after"] = sorted(after)
+            if item.get("depends_on") is not None:
+                deps = self._clean_depends(item.get("depends_on"), known=known)
+                if deps:
+                    spec["depends_on"] = deps
+            tasks.append(spec)
         if not tasks:
             raise ValueError("give at least one task with a title")
         note = " ".join(str(args.get("note") or "").split())[:300]
         settings = session.load_settings()
         with self.lock:
             if not self.state["settings"]["plan_approval"]:
-                created = [self._new_task_locked(t) for t in tasks]
+                created = self._create_plan_locked(tasks)
                 self._activity_locked("lead", "plan", _t(
                     settings, f"Created {len(created)} tasks: " + "; ".join(c["title"] for c in created[:4]),
                     f"新建 {len(created)} 个任务：" + "；".join(c["title"] for c in created[:4])))
@@ -1479,6 +1731,7 @@ class Studio:
             if task.get("status") != "todo":
                 raise ValueError(f"{task['id']} is {task.get('status')}, not todo; only todo tasks can be assigned")
             task["assignee"] = wid
+            self._task_event_locked(task, "assigned", f"指派给 {wid}" if wid else "改为自动分配")
             self._save()
             self.rev += 1
             self.cond.notify_all()
@@ -1512,6 +1765,7 @@ class Studio:
         gitflow.commit_all(path, message)
         self._activity("pm", "commit", f"提交 {task['id']} 的分支 {branch}：{message}", task_id=task["id"])
         with self.lock:
+            self._task_event_locked(task, "commit", f"{branch}: {message}", actor="pm")
             self._git_cache = (0.0, None)
             self.rev += 1
             self.cond.notify_all()
@@ -1526,6 +1780,7 @@ class Studio:
         self._activity("pm", "merge", f"把 {task['id']} 的分支 {branch} 合并进 {result.get('into') or '?'}",
                        task_id=task["id"])
         with self.lock:
+            self._task_event_locked(task, "merged", f"{branch} → {result.get('into') or '?'}", actor="pm")
             self._git_cache = (0.0, None)
             self.rev += 1
             self.cond.notify_all()
@@ -1538,6 +1793,18 @@ class Studio:
         self._activity("lead", "notify", text)
         return json.dumps({"ok": True}, ensure_ascii=False)
 
+    def _tool_update(self, args: dict[str, Any]) -> str:
+        return json.dumps(self.edit_task(dict(args), actor="lead"), ensure_ascii=False)
+
+    def _tool_delete(self, args: dict[str, Any]) -> str:
+        return json.dumps(self.delete_task(args.get("task_id"), actor="lead"), ensure_ascii=False)
+
+    def _tool_stop(self, args: dict[str, Any]) -> str:
+        return json.dumps(self.stop_task(args.get("task_id"), actor="lead"), ensure_ascii=False)
+
+    def _tool_retry(self, args: dict[str, Any]) -> str:
+        return json.dumps(self.retry_task(args.get("task_id"), actor="lead"), ensure_ascii=False)
+
     def _tool_accept(self, args: dict[str, Any]) -> str:
         task = self._task_by_id(args.get("task_id"))
         summary = " ".join(str(args.get("summary") or "").split())[:400]
@@ -1547,8 +1814,9 @@ class Studio:
             if task.get("status") not in ("review", "doing"):
                 raise ValueError(f"{task['id']} is {task.get('status')}; nothing to accept")
             task.update({"status": "done", "finished": time.time(), "review_note": summary,
-                         "turn_open": False,
+                         "turn_open": False, "review_pending": False,
                          "result": _clip(task.get("result") or summary, 1500)})
+            self._task_event_locked(task, "accepted", summary, actor="lead")
             self._git_cache = (0.0, None)
             self._activity_locked("lead", "accepted", f"验收通过 {task['id']}「{task['title']}」：{summary}",
                                   task_id=task["id"])
@@ -1572,7 +1840,8 @@ class Studio:
         self._send_to(c, message)
         with self.lock:
             task.update({"status": "doing", "turn_open": True, "dispatched_at": time.time(),
-                         "review_note": _clip(message, 300)})
+                         "review_note": _clip(message, 300), "review_pending": False})
+            self._task_event_locked(task, "continued", _clip(message, 260), actor="lead")
             self._activity_locked("lead", "continued", f"让 {wid} 继续 {task['id']}：{_clip(message, 200)}",
                                   task_id=task["id"], session_id=sid)
             self._save()
@@ -1586,7 +1855,9 @@ class Studio:
         with self.lock:
             if task.get("status") not in ("review", "doing"):
                 raise ValueError(f"{task['id']} is {task.get('status')}; nothing to return")
-            task.update({"status": "todo", "worker": "", "turn_open": False, "review_note": reason, "started": 0.0})
+            task.update({"status": "todo", "worker": "", "turn_open": False, "review_note": reason, "started": 0.0,
+                         "review_pending": False})
+            self._task_event_locked(task, "returned", reason, actor="lead")
             self._activity_locked("lead", "returned", f"把 {task['id']} 退回待办：{reason}", task_id=task["id"])
             self._save()
             self.rev += 1
@@ -1618,15 +1889,17 @@ class Studio:
 
     def _board_lines_locked(self) -> list[str]:
         tasks = self.state["tasks"]
+        by_id = {str(t.get("id")): t for t in tasks if t.get("id")}
         counts = {s: 0 for s in TASK_STATUSES}
         for t in tasks:
             key = t.get("status") or "todo"
             counts[key] = counts.get(key, 0) + 1
+        blocked = sum(1 for t in tasks if t.get("status") == "todo" and self._blocked_by(t, by_id))
         limit = self.state["settings"]["concurrency"]
         it = self.state["iteration"]
         lines = [f"Workspace: {self.state['workspace']}",
                  f"Iteration: {it['id']} ({it['name']}) — total {len(tasks)}, todo {counts['todo']}, "
-                 f"doing {counts['doing']}, review {counts['review']}, done {counts['done']}",
+                 f"doing {counts['doing']}, review {counts['review']}, done {counts['done']}, blocked {blocked}",
                  f"Concurrency: doing {counts['doing']} of {limit}; queue (todo): {counts['todo']}"]
         team = []
         for wid in self._worker_ids():
@@ -1640,10 +1913,16 @@ class Studio:
             if t.get("status") == "done":
                 continue
             bits = [t["id"], f"[{t.get('status')}]", f"\"{t.get('title')}\""]
+            if t.get("priority") in ("high", "low"):
+                bits.append(f"priority {t['priority']}")
             if t.get("worker"):
                 bits.append(f"worker {t['worker']}")
             elif t.get("assignee"):
                 bits.append(f"assigned to {t['assignee']} (not started)")
+            if t.get("status") == "todo" and t.get("depends_on"):
+                waiting = self._blocked_by(t, by_id)
+                bits.append(f"depends on {', '.join(t['depends_on'])}"
+                            + (f" (blocked by {', '.join(waiting)})" if waiting else " (all done)"))
             if t.get("detail"):
                 bits.append(f"detail: {_clip(t['detail'], 500)}")
             if t.get("review_note"):
@@ -1790,8 +2069,10 @@ class Studio:
         with self.lock:
             now = time.time()
             tasks = []
+            by_id = {str(t.get("id")): t for t in self.state["tasks"] if t.get("id")}
             for t in self.state["tasks"]:
                 item = dict(t)
+                item["blocked_by"] = self._blocked_by(t, by_id) if t.get("status") == "todo" else []
                 brief = sv_sessions.get(str(t.get("session") or ""))
                 if brief:
                     item["supervisor"] = {"health": brief.get("health") or "",
@@ -1801,11 +2082,14 @@ class Studio:
                 tasks.append(item)
             cur_iter = self.state["iteration"]["id"]
             counts = {s: 0 for s in TASK_STATUSES}
+            blocked = 0
             for t in tasks:
                 if t.get("iteration") != cur_iter:
                     continue
                 key = t.get("status") or "todo"
                 counts[key] = counts.get(key, 0) + 1
+                if key == "todo" and t.get("blocked_by"):
+                    blocked += 1
             total = sum(counts.values())
             pending = [dict(a, source="studio") for a in self.state["approvals"] if a.get("status") == "pending"]
             pending += [dict(a, source="supervisor") for a in sv.get("approvals") or []]
@@ -1852,7 +2136,7 @@ class Studio:
                 "subagents": [dict(s) for s in self.state.get("subagents", [])[-20:]],
                 "group": [dict(g) for g in self.state.get("group", [])[-80:]],
                 "git": self._git_info(),
-                "iteration": {**self.state["iteration"], "total": total, **counts,
+                "iteration": {**self.state["iteration"], "total": total, **counts, "blocked": blocked,
                               "percent": round(100 * counts["done"] / total) if total else 0},
                 "tasks": tasks, "approvals": pending, "decided_approvals": decided,
                 "chat": [dict(c) for c in self.state["chat"][-80:]],
@@ -1924,19 +2208,46 @@ class Studio:
             return self.group_post(data.get("text"))
         if action == "pm_run":
             return self.pm_run(data.get("goal"))
+        if action == "reset_worker":
+            return self.reset_worker(data.get("worker_id"))
         raise ValueError("Unknown studio action.")
 
-    def edit_task(self, data: dict[str, Any]) -> dict[str, Any]:
+    def edit_task(self, data: dict[str, Any], actor: str = "user") -> dict[str, Any]:
         task = self._task_by_id(data.get("task_id"))
         with self.lock:
+            changed: list[str] = []
             if "title" in data:
                 title = " ".join(str(data.get("title") or "").split())[:120]
                 if not title:
                     raise ValueError("title cannot be empty")
-                task["title"] = title
+                if title != task.get("title"):
+                    task["title"] = title
+                    changed.append("标题")
             if "detail" in data:
-                task["detail"] = _clip(str(data.get("detail") or "").strip(), 2000)
-            self._activity_locked("user", "edited", f"编辑了任务 {task['id']}「{task.get('title') or ''}」",
+                detail = _clip(str(data.get("detail") or "").strip(), 2000)
+                if detail != task.get("detail"):
+                    task["detail"] = detail
+                    changed.append("说明")
+            if "priority" in data:
+                priority = str(data.get("priority") or "").strip().lower()
+                if priority not in PRIORITY_RANK:
+                    raise ValueError("priority must be high, normal or low")
+                if priority != task.get("priority"):
+                    task["priority"] = priority
+                    changed.append("优先级")
+            if "depends_on" in data:
+                if task.get("status") != "todo":
+                    raise ValueError("dependencies can only be changed while the task is in todo")
+                known = {str(t.get("id")) for t in self.state["tasks"]
+                         if t.get("id") and t.get("id") != task["id"]}
+                deps = self._clean_depends(data.get("depends_on"), self_id=str(task["id"]), known=known)
+                self._check_cycles_locked(str(task["id"]), deps)
+                if deps != (task.get("depends_on") or []):
+                    task["depends_on"] = deps
+                    changed.append("依赖")
+            if changed:
+                self._task_event_locked(task, "edited", "更新了" + "、".join(changed), actor=actor)
+            self._activity_locked(actor, "edited", f"编辑了任务 {task['id']}「{task.get('title') or ''}」",
                                   task_id=task["id"])
             self._save()
             self.rev += 1
@@ -2012,8 +2323,14 @@ class Studio:
         if not title:
             raise ValueError("title is required")
         detail = _clip(str(data.get("detail") or "").strip(), 2000)
+        priority = str(data.get("priority") or "normal").strip().lower()
+        if priority not in PRIORITY_RANK:
+            raise ValueError("priority must be high, normal or low")
         with self.lock:
-            task = self._new_task_locked({"title": title, "detail": detail,
+            known = {str(t.get("id")) for t in self.state["tasks"] if t.get("id")}
+            deps = self._clean_depends(data.get("depends_on"), known=known) if data.get("depends_on") else []
+            task = self._new_task_locked({"title": title, "detail": detail, "priority": priority,
+                                          "depends_on": deps,
                                           "assignee": str(data.get("assignee") or "")})
             self._activity_locked("user", "added", f"新建任务 {task['id']}「{title}」", task_id=task["id"])
             self._save()
@@ -2023,14 +2340,24 @@ class Studio:
             self._tick()
         return {"ok": True, "id": task["id"]}
 
-    def delete_task(self, task_id: Any) -> dict[str, Any]:
+    def delete_task(self, task_id: Any, actor: str = "user") -> dict[str, Any]:
         task = self._task_by_id(task_id)
         with self.lock:
             if task.get("status") not in ("todo", "done"):
                 raise ValueError(f"{task['id']} is {task.get('status')}; stop it or put it back to the queue first")
-            self.state["tasks"] = [t for t in self.state["tasks"] if t.get("id") != task["id"]]
-            self._activity_locked("user", "deleted", f"删除任务 {task['id']}「{task.get('title') or ''}」",
-                                  task_id=task["id"])
+            tid = str(task["id"])
+            self.state["tasks"] = [t for t in self.state["tasks"] if t.get("id") != tid]
+            released: list[str] = []
+            for other in self.state["tasks"]:
+                deps = other.get("depends_on") or []
+                if tid in deps:
+                    other["depends_on"] = [dep for dep in deps if dep != tid]
+                    released.append(str(other.get("id")))
+                    self._task_event_locked(other, "unblocked", f"{tid} 被删除，依赖已移除")
+            text = f"删除任务 {tid}「{task.get('title') or ''}」"
+            if released:
+                text += f"；解除 {', '.join(released)} 的依赖"
+            self._activity_locked(actor, "deleted", text, task_id=tid)
             self._save()
             self.rev += 1
             self.cond.notify_all()
@@ -2041,12 +2368,36 @@ class Studio:
         with self.lock:
             if task.get("status") != "review":
                 raise ValueError(f"{task['id']} is {task.get('status')}, not waiting for review")
+            task["review_pending"] = True
             self._enqueue_locked(("review", task["id"]))
             self._activity_locked("user", "review_again", f"让总负责人再验收一次 {task['id']}", task_id=task["id"])
             self._save()
             self.rev += 1
             self.cond.notify_all()
         return {"ok": True}
+
+    def reset_worker(self, worker_id: Any) -> dict[str, Any]:
+        """Forget an idle worker's session: its next task starts a fresh one (applying the current model strategy)."""
+        wid = str(worker_id or "").strip()
+        if wid not in self._worker_ids():
+            raise ValueError(f"unknown worker {wid}")
+        with self.lock:
+            busy = next((t for t in self.state["tasks"]
+                         if t.get("worker") == wid and t.get("status") in ("doing", "review")), None)
+            if busy is not None:
+                raise ValueError(f"{wid} is busy with {busy['id']} ({busy.get('status')}); "
+                                 "stop it or finish it first")
+            known = self.state["workers"].pop(wid, None)
+            self.worker_live.pop(wid, None)
+            self._save()
+            self.rev += 1
+            self.cond.notify_all()
+        sid = str((known or {}).get("session") or "")
+        if sid:
+            self._detach_listener(sid)
+        self._activity("user", "reset_worker",
+                       f"重置组员 {wid} 的会话" + (f"（旧会话 {sid}）" if sid else ""), worker=wid)
+        return {"ok": True, "worker": wid, "session": sid}
 
     def new_iteration(self, name: Any = "") -> dict[str, Any]:
         with self.lock:
@@ -2147,6 +2498,7 @@ class Studio:
         want = str(approval_id or "")
         settings = session.load_settings()
         with self.lock:
+            self._expire_approvals_locked()
             ap = next((a for a in self.state["approvals"] if a.get("id") == want), None)
             if ap is None:
                 raise ValueError("No such approval.")
@@ -2163,7 +2515,7 @@ class Studio:
                 self.cond.notify_all()
                 return {"ok": True, "status": "denied"}
             ap["status"] = "approved"
-            created = [self._new_task_locked(t, "todo") for t in (ap.get("tasks") or [])]
+            created = self._create_plan_locked([t for t in (ap.get("tasks") or []) if isinstance(t, dict)])
             self._activity_locked("user", "approved", _t(
                 settings, f"Approved plan {ap['id']}: {len(created)} tasks created",
                 f"批准计划 {ap['id']}：新建 {len(created)} 个任务"))
@@ -2174,25 +2526,29 @@ class Studio:
             self._tick()
         return {"ok": True, "status": "approved", "created": [t["id"] for t in created]}
 
-    def stop_task(self, task_id: Any) -> dict[str, Any]:
+    def stop_task(self, task_id: Any, actor: str = "user") -> dict[str, Any]:
         task = self._task_by_id(task_id)
         sid, wid = str(task.get("session") or ""), str(task.get("worker") or "")
         if task.get("status") not in ("doing", "review") or not sid:
             return {"ok": False, "error": "this task is not running"}
         with contextlib.suppress(Exception):
             self.hub.controller(sid).interrupt()
-        self._activity("user", "stopped", f"停止了 {task['id']} 的组员 {wid}", task_id=task["id"], session_id=sid)
+        with self.lock:
+            self._task_event_locked(task, "stopped", f"停止 {wid or 'worker'}", actor=actor)
+        self._activity(actor, "stopped", f"停止了 {task['id']} 的组员 {wid}", task_id=task["id"], session_id=sid)
         return {"ok": True}
 
-    def retry_task(self, task_id: Any) -> dict[str, Any]:
+    def retry_task(self, task_id: Any, actor: str = "user") -> dict[str, Any]:
         task = self._task_by_id(task_id)
         sid = str(task.get("session") or "")
         if task.get("status") == "doing" and sid:
             with contextlib.suppress(Exception):
                 self.hub.controller(sid).interrupt()
         with self.lock:
-            task.update({"status": "todo", "worker": "", "turn_open": False, "started": 0.0, "finished": 0.0})
-            self._activity_locked("user", "retry", f"把 {task['id']} 放回待办", task_id=task["id"])
+            task.update({"status": "todo", "worker": "", "turn_open": False, "started": 0.0, "finished": 0.0,
+                         "review_pending": False})
+            self._task_event_locked(task, "retry", "放回待办", actor=actor)
+            self._activity_locked(actor, "retry", f"把 {task['id']} 放回待办", task_id=task["id"])
             self._save()
             self.rev += 1
             self.cond.notify_all()
@@ -2200,13 +2556,15 @@ class Studio:
             self._tick()
         return {"ok": True}
 
-    def done_task(self, task_id: Any) -> dict[str, Any]:
+    def done_task(self, task_id: Any, actor: str = "user") -> dict[str, Any]:
         task = self._task_by_id(task_id)
         with self.lock:
             if task.get("status") == "done":
                 return {"ok": True}
-            task.update({"status": "done", "finished": time.time(), "turn_open": False})
-            self._activity_locked("user", "done", f"手动把 {task['id']}「{task['title']}」标记完成", task_id=task["id"])
+            task.update({"status": "done", "finished": time.time(), "turn_open": False, "review_pending": False})
+            self._task_event_locked(task, "done", "手动标记完成", actor=actor)
+            self._activity_locked(actor, "done", f"手动把 {task['id']}「{task['title']}」标记完成",
+                                  task_id=task["id"])
             self._save()
             self.rev += 1
             self.cond.notify_all()

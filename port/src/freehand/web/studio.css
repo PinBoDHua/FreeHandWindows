@@ -337,3 +337,12 @@ main.stu-open > :not(#studio-view) { display: none !important; }
 .stu-edit-form { display: flex; flex-direction: column; gap: 7px; }
 .stu-sub-report { font-size: 12px; line-height: 1.55; color: var(--soft); white-space: pre-wrap;
   overflow-wrap: anywhere; padding-top: 4px; border-top: 1px dashed var(--hair); }
+
+/* phase 3: priorities, dependencies, task history and resetting a worker */
+.stu-pill.prio-high { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
+.stu-pill.prio-low { background: var(--fill); color: var(--muted); }
+.stu-task-blocked { font-size: 12px; line-height: 1.5; color: var(--amber); }
+.stu-task-event { font-size: 12px; line-height: 1.55; color: var(--soft); overflow-wrap: anywhere; }
+.stu-task-events .stu-task-result-text { max-height: 160px; }
+.stu-approval-dep { font-size: 12px; color: var(--muted); }
+.stu-add-priority, .stu-edit-priority { flex: none; width: auto; }
