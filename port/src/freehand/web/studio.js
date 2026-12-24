@@ -10,8 +10,10 @@
   const desktop = window.freehandDesktop || null;
   const ui = {};
   let data = null, lastRev = "", open = false, inFlight = false, kick = false, timer = 0;
-  let keys = {}, sending = false, tab = "", settingsDirty = {}, boardView = "board", chatMode = "lead",
-    editOpen = "";
+  // *view* is the main column's tab, *sideTab* the conversation panel's own tab; the panel folds away on the
+  // management views (which need the width) and comes back on the board and on Messages/Approvals.
+  let keys = {}, sending = false, view = "board", sideTab = "feed", settingsDirty = {}, boardView = "board",
+    chatMode = "lead", editOpen = "", teamOpen = true, sideOpen = true, sideFolded = false;
   let connections = null, connectionsLoading = false;
   const knownApprovals = new Set(), knownAlerts = new Set();
   const ROLE_LABELS = [["supervisor", "Supervisor", "监工"], ["lead", "Lead", "总负责人"],
@@ -26,6 +28,10 @@
     answer: ["answer a question", "回答问题"] };
   const WORKER_STATES = { idle: ["idle", "空闲"], running: ["working", "运行中"], queued: ["queued", "排队"],
     review: ["waiting review", "待验收"], offline: ["offline", "离线"] };
+  // Which views live in the main column (a single tab bar) and which in the side panel (the conversation).
+  const MAIN_TABS = [["board", "Board", "看板"], ["monitor", "Monitor", "监控"], ["auto", "Autopilot", "自动运行"],
+    ["supervisor", "Supervisor", "监工"], ["settings", "Settings", "设置"], ["history", "History", "历史"]];
+  const SIDE_TABS = [["feed", "Messages", "消息", "chat"], ["approvals", "Approvals", "审批", "check"]];
   const TASK_STATES = { todo: ["todo", "待办"], doing: ["working", "进行中"], review: ["to review", "待验收"],
     done: ["done", "已完成"] };
   const ACTOR = { lead: ["Lead", "总负责人"], secretary: ["Secretary", "秘书"], user: ["You", "你"],
@@ -89,12 +95,11 @@
     ui.name = el("span", "stu-name");
     ui.state = el("span", "stu-state");
     title.append(mark, el("h2", "", tr("Studio", "工作室")), ui.name, ui.state);
+    // Only what asks for attention stays in the bar; the rest is a tooltip on the roster.
     const chips = el("div", "stu-chips");
     ui.chipConc = el("span", "stu-chip");
-    ui.chipQueue = el("span", "stu-chip");
     ui.chipReview = el("span", "stu-chip");
     ui.chipAppr = el("span", "stu-chip");
-    ui.chipSec = el("span", "stu-chip");
     ui.chipSub = el("span", "stu-chip");
     ui.chipSub.hidden = true;
     ui.chipAuto = el("span", "stu-chip auto");
@@ -102,50 +107,58 @@
     ui.chipErr = el("span", "stu-chip warn");
     ui.chipErr.hidden = true;
     ui.chipErr.textContent = tr("error", "有错误");
-    chips.append(ui.chipConc, ui.chipQueue, ui.chipReview, ui.chipAppr, ui.chipSec, ui.chipSub, ui.chipAuto,
-      ui.chipErr);
+    chips.append(ui.chipConc, ui.chipReview, ui.chipAppr, ui.chipSub, ui.chipAuto, ui.chipErr);
     const tools = el("div", "stu-tools");
-    ui.workPanel = button("btn stu-work-panel", tr("Work panel", "干活面板"), () => showTab("monitor"),
+    ui.workPanel = button("btn stu-mini stu-work-panel", tr("Work panel", "干活面板"), () => showTab("monitor"),
       tr("See what every role and subagent is doing right now", "查看每个角色和子智能体现在在做什么"));
-    ui.refresh = button("btn", tr("Refresh", "刷新"), () => act({ action: "refresh" }));
-    ui.stop = button("btn danger", tr("Stop", "停止"), () => act({ action: "stop_job" }),
+    ui.refresh = button("icon stu-refresh", "", () => act({ action: "refresh" }),
+      tr("Refresh", "刷新"));
+    ui.refresh.setAttribute("aria-label", tr("Refresh", "刷新"));
+    ui.refresh.append(icon("refresh"));
+    ui.stop = button("icon stu-stop danger", "", () => act({ action: "stop_job" }),
       tr("Stop what the lead is doing now", "停止总负责人当前的动作"));
+    ui.stop.setAttribute("aria-label", tr("Stop", "停止"));
+    ui.stop.append(icon("stop"));
     ui.stop.hidden = true;
+    ui.sideToggle = button("icon stu-side-toggle", "", () => toggleSide(),
+      tr("Show or hide the conversation panel", "显示或隐藏对话面板"));
+    ui.sideToggle.setAttribute("aria-label", tr("Toggle the conversation panel", "切换对话面板"));
+    ui.sideToggle.setAttribute("aria-expanded", "true");
+    ui.sideToggle.append(icon("panel"));
     const close = button("icon stu-close", "", closeStudio, tr("Close", "关闭"));
     close.setAttribute("aria-label", tr("Close", "关闭"));
     close.append(icon("close"));
-    tools.append(ui.workPanel, ui.refresh, ui.stop, close);
+    tools.append(ui.workPanel, ui.refresh, ui.stop, ui.sideToggle, close);
     bar.append(title, chips, tools);
 
     const body = el("div", "stu-body");
     const mainCol = el("section", "stu-main");
+    ui.main = mainCol;
+    const teamWrap = el("section", "stu-team-wrap");
+    const teamHead = el("div", "stu-team-head");
+    ui.teamToggle = button("quiet stu-mini stu-team-toggle", "", () => toggleTeam());
+    ui.teamToggle.setAttribute("aria-expanded", "true");
+    ui.teamSummary = el("div", "stu-muted");
+    teamHead.append(ui.teamToggle, ui.teamSummary);
     const team = el("section", "stu-team");
     team.setAttribute("aria-label", tr("Team", "团队"));
     ui.team = team;
-    const board = el("section", "stu-board");
-    const bh = el("div", "stu-board-head");
-    const bl = el("div", "stu-board-title");
-    bl.append(el("span", "", tr("Tasks / iteration", "任务 / 迭代工作区")));
-    ui.iterName = el("span", "stu-iter");
-    ui.counts = el("span", "stu-counts");
-    bl.append(ui.iterName, ui.counts);
-    ui.percent = el("span", "stu-percent");
-    ui.progress = el("div", "stu-progress");
-    ui.progressBar = el("span");
-    ui.progress.append(ui.progressBar);
-    bl.append(el("span", "stu-spacer"));
-    ui.addTaskBtn = button("btn stu-mini stu-add-task", tr("New task", "新建任务"), () => toggleAddForm(),
-      tr("Add a task to this iteration by hand", "手动往当前迭代加一个任务"));
-    ui.newIterBtn = button("quiet stu-mini stu-new-iter", tr("New iteration", "新迭代"), () => void startIteration(),
-      tr("Archive the completed tasks and start a new iteration", "归档已完成任务，开始新迭代"));
-    bl.append(ui.addTaskBtn, ui.newIterBtn);
-    const prow = el("div", "stu-progress-row");
-    prow.append(ui.progress, ui.percent);
-    bh.append(bl, prow);
-    const btabs = el("div", "stu-board-tabs");
-    btabs.setAttribute("role", "tablist");
+    teamWrap.append(teamHead, team);
+    const tabs = el("nav", "stu-tabs");
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", tr("Studio views", "工作室视图"));
+    ui.tabs = {};
+    for (const [id, en, cn] of MAIN_TABS) {
+      const b = button("stu-tab", tr(en, cn), () => showTab(id));
+      b.dataset.tab = id;
+      b.setAttribute("role", "tab");
+      ui.tabs[id] = b;
+      tabs.append(b);
+    }
+    // The board's own sub-views are a segmented control in the board's head, so the tab row stays one row of six.
     ui.boardTabs = {};
-    for (const [id, en, cn] of [["board", "Board", "看板"], ["worktrees", "Worktrees", "Worktree"],
+    ui.boardSeg = el("div", "stu-seg stu-board-tabs stu-board-seg");
+    for (const [id, en, cn] of [["board", "Tasks", "任务"], ["worktrees", "Worktrees", "Worktree"],
       ["graph", "Commits", "提交图"]]) {
       const b = button("stu-tab stu-board-tab", tr(en, cn), () => {
         boardView = id;
@@ -155,9 +168,39 @@
       b.dataset.board = id;
       b.setAttribute("role", "tab");
       ui.boardTabs[id] = b;
-      btabs.append(b);
+      ui.boardSeg.append(b);
     }
-    bh.append(btabs);
+    const views = el("div", "stu-views");
+    ui.panelBoard = el("div", "stu-panel");
+    ui.panelMonitor = el("div", "stu-panel");
+    ui.panelAuto = el("div", "stu-panel");
+    ui.panelSupervisor = el("div", "stu-panel");
+    ui.panelSettings = el("div", "stu-panel");
+    ui.panelHistory = el("div", "stu-panel");
+    views.append(ui.panelBoard, ui.panelMonitor, ui.panelAuto, ui.panelSupervisor, ui.panelSettings,
+      ui.panelHistory);
+    mainCol.append(teamWrap, tabs, views);
+
+    const board = el("section", "stu-board");
+    const bh = el("div", "stu-board-head");
+    const bl = el("div", "stu-board-title");
+    bl.append(el("span", "", tr("Tasks / iteration", "任务 / 迭代工作区")));
+    ui.iterName = el("span", "stu-iter");
+    ui.counts = el("span", "stu-counts");
+    bl.append(ui.iterName, el("span", "stu-spacer"), ui.boardSeg);
+    ui.percent = el("span", "stu-percent");
+    ui.progress = el("div", "stu-progress");
+    ui.progressBar = el("span");
+    ui.progress.append(ui.progressBar);
+    ui.addTaskBtn = button("btn stu-mini stu-add-task", tr("New task", "新建任务"), () => toggleAddForm(),
+      tr("Add a task to this iteration by hand", "手动往当前迭代加一个任务"));
+    ui.newIterBtn = button("quiet stu-mini stu-new-iter", tr("New iteration", "新迭代"), () => void startIteration(),
+      tr("Archive the completed tasks and start a new iteration", "归档已完成任务，开始新迭代"));
+    const sub = el("div", "stu-board-sub");
+    sub.append(ui.counts, el("span", "stu-spacer"), ui.addTaskBtn, ui.newIterBtn);
+    const prow = el("div", "stu-progress-row");
+    prow.append(ui.progress, ui.percent);
+    bh.append(bl, sub, prow);
     ui.gitView = el("div", "stu-gitview");
     ui.gitView.hidden = true;
     ui.addForm = el("form", "stu-add-form");
@@ -200,39 +243,64 @@
     ui.cols = el("div", "stu-cols");
     ui.cols.append(ui.colTodo.root, ui.colDoing.root, ui.colDone.root);
     board.append(bh, ui.boardHint, ui.addForm, ui.cols, ui.gitView);
-    mainCol.append(team, board);
+    ui.panelBoard.append(board);
 
     const side = el("aside", "stu-side");
-    const tabs = el("nav", "stu-tabs");
-    tabs.setAttribute("role", "tablist");
-    ui.tabs = {};
-    for (const [id, en, cn] of [["feed", "Messages", "消息"], ["approvals", "Approvals", "审批"],
-      ["monitor", "Monitor", "监控"], ["auto", "Autopilot", "自动运行"], ["supervisor", "Supervisor", "监工"],
-      ["settings", "Settings", "设置"], ["history", "History", "历史"]]) {
-      const b = button("stu-tab", tr(en, cn), () => {
-        tab = id;
+    ui.side = side;
+    const sideHead = el("div", "stu-side-head");
+    const sideTabs = el("nav", "stu-tabs stu-side-tabs");
+    sideTabs.setAttribute("role", "tablist");
+    sideTabs.setAttribute("aria-label", tr("Conversation and approvals", "对话与审批"));
+    ui.sideTabs = {};
+    for (const [id, en, cn, glyph] of SIDE_TABS) {
+      const b = button("stu-tab", "", () => {
+        sideTab = id;
+        setSide(true, false);
         keys.tab = "";
         settingsDirty = {};
         if (data) render();
       });
       b.dataset.tab = id;
       b.setAttribute("role", "tab");
-      ui.tabs[id] = b;
-      tabs.append(b);
+      const iconBox = el("span", "stu-tab-icon");
+      iconBox.append(icon(glyph));
+      b.append(el("span", "stu-tab-label", tr(en, cn)), iconBox);
+      b.title = tr(en, cn);
+      ui.sideTabs[id] = b;
+      sideTabs.append(b);
     }
+    sideHead.append(sideTabs);
     const panels = el("div", "stu-panels");
     ui.panelFeed = el("div", "stu-panel");
     ui.panelApprovals = el("div", "stu-panel");
-    ui.panelMonitor = el("div", "stu-panel");
-    ui.panelAuto = el("div", "stu-panel");
-    ui.panelSupervisor = el("div", "stu-panel");
-    ui.panelSettings = el("div", "stu-panel");
-    ui.panelHistory = el("div", "stu-panel");
-    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelAuto, ui.panelSupervisor,
-      ui.panelSettings, ui.panelHistory);
-    side.append(tabs, panels, buildComposer());
+    panels.append(ui.panelFeed, ui.panelApprovals);
+    side.append(sideHead, panels, buildComposer());
     body.append(mainCol, side);
     root.append(bar, body);
+  }
+
+  function toggleTeam(show) {
+    teamOpen = show === undefined ? !teamOpen : Boolean(show);
+    ui.team.hidden = !teamOpen;
+    ui.teamToggle.setAttribute("aria-expanded", String(teamOpen));
+    ui.teamToggle.textContent = teamOpen ? tr("Hide team", "收起团队") : tr("Show team", "展开团队");
+  }
+
+  // *show* unfolds the panel; *folded* only narrows it to its two icons (the management views need the width,
+  // yet Messages and Approvals stay one click away).
+  function setSide(show, folded = false) {
+    sideOpen = Boolean(show);
+    sideFolded = sideOpen && folded;
+    ui.side.hidden = !sideOpen;
+    ui.side.classList.toggle("folded", sideFolded);
+    ui.sideToggle.setAttribute("aria-expanded", String(sideOpen));
+    ui.sideToggle.title = sideOpen ? tr("Hide the conversation panel", "收起对话面板")
+      : tr("Show the conversation panel", "展开对话面板");
+  }
+
+  function toggleSide() {
+    setSide(!sideOpen);
+    if (sideOpen && open && data) render();
   }
 
   // ---- drawing: top bar and team ----------------------------------------------------------------------------- //
@@ -240,22 +308,22 @@
     ui.name.textContent = data.name || "";
     const c = data.concurrency || {};
     const limit = c.limit || 0, running = c.running || 0;
-    ui.chipConc.textContent = tr(`concurrency ${running}/${limit}`, `并发 ${running}/${limit}`);
+    ui.chipConc.textContent = tr(`${running}/${limit} running`, `运行 ${running}/${limit}`);
     ui.chipConc.classList.toggle("full", limit > 0 && running >= limit);
-    ui.chipQueue.textContent = tr(`queue ${c.queue || 0}`, `排队 ${c.queue || 0}`);
-    ui.chipQueue.classList.toggle("warn", (c.queue || 0) > 0);
     ui.chipReview.textContent = tr(`to review ${c.review || 0}`, `待验收 ${c.review || 0}`);
     ui.chipReview.classList.toggle("warn", (c.review || 0) > 0);
     ui.chipAppr.textContent = tr(`approvals ${(data.approvals || []).length}`, `待审批 ${(data.approvals || []).length}`);
     ui.chipAppr.classList.toggle("warn", (data.approvals || []).length > 0);
-    ui.chipSec.textContent = tr(`secretary ${data.settings.secretary_mode}`, `秘书 ${data.settings.secretary_mode}`);
     const subs = data.subagents || [];
     const subActive = subs.filter((x) => x.status === "running" || x.status === "queued").length;
     ui.chipSub.hidden = subActive === 0;
     ui.chipSub.textContent = tr(`subagents ${subActive}`, `子智能体 ${subActive}`);
-    ui.chipErr.hidden = !data.last_error;
-    if (data.last_error) ui.chipErr.title = data.last_error;
-    else ui.chipErr.removeAttribute("title");
+    const waiting = data.queued || [];
+    ui.chipErr.hidden = !(data.last_error || waiting.length);
+    ui.chipErr.textContent = data.last_error ? tr("error", "有错误")
+      : tr(`queued ${waiting.length}`, `排队 ${waiting.length} 项`);
+    ui.chipErr.title = data.last_error || tr(`Waiting jobs: ${waiting.join(", ")}`,
+      `排队等待：${waiting.join("、")}`);
     const ap = data.autopilot || {};
     ui.chipAuto.hidden = !ap.enabled;
     if (ap.enabled) {
@@ -282,16 +350,15 @@
         ? tr("lead idle", "总负责人空闲") : lead.doing));
     }
     ui.stop.hidden = !data.busy;
-    ui.refresh.disabled = Boolean(data.busy);
   }
 
   function personCard(name, model, text, live, extra = null, cls = "") {
     const card = el("section", `stu-card stu-person ${cls}`.trim());
-    const head = el("div", "stu-card-head");
-    head.append(el("span", "stu-dot " + (live ? "running" : "idle")), el("span", "stu-group-name", name));
-    if (model) head.append(el("span", "stu-worker-model", model));
-    if (extra) head.append(extra);
-    card.append(head, el("div", "stu-person-line", text));
+    card.append(el("span", "stu-dot " + (live ? "running" : "idle")), el("span", "stu-group-name", name));
+    if (model) card.append(el("span", "stu-worker-model", model));
+    card.append(el("span", "stu-person-line", text));
+    if (extra) card.append(extra);
+    card.title = text;
     return card;
   }
 
@@ -329,9 +396,21 @@
 
   function drawTeam() {
     const t = data.team || {};
-    const key = JSON.stringify([t.supervisor, t.lead, t.secretary, t.pm, t.groups]);
+    const key = JSON.stringify([t.supervisor, t.lead, t.secretary, t.pm, t.groups, teamOpen, zh() ? 1 : 0]);
     if (key === keys.team) return;
     keys.team = key;
+    const workers = t.workers || [];
+    const running = workers.filter((w) => w.state === "running").length;
+    ui.teamSummary.textContent = tr(
+      `${workers.length} workers in ${(t.groups || []).length} groups · ${running} working`
+      + ` · secretary ${(t.secretary || {}).mode || "minimal"}`
+      + ` · supervisor ${(t.supervisor || {}).mode || "confirm"}`,
+      `${(t.groups || []).length} 个工作组共 ${workers.length} 名组员 · ${running} 名运行中`
+      + ` · 秘书 ${(t.secretary || {}).mode || "minimal"}`
+      + ` · 监工 ${(t.supervisor || {}).mode || "confirm"}`);
+    ui.teamToggle.textContent = teamOpen ? tr("Hide team", "收起团队") : tr("Show team", "展开团队");
+    ui.team.hidden = !teamOpen;
+    ui.teamToggle.setAttribute("aria-expanded", String(teamOpen));
     ui.team.replaceChildren();
     const svc = t.supervisor || {};
     const svCard = el("section", "stu-card stu-person supervisor");
@@ -342,18 +421,20 @@
     if ((svc.unread || 0) > 0) {
       svHead.append(el("span", "stu-pill h-warn", tr(`${svc.unread} alerts`, `${svc.unread} 条提醒`)));
     }
+    const openSv = () => {
+      view = "supervisor";
+      setSide(true, true);
+      keys.tab = "";
+      render();
+    };
+    svHead.append(button("quiet stu-mini stu-open-sv", tr("Open", "打开"), openSv,
+      tr("Open the supervisor's alerts and sessions", "打开监工的提醒与会话")));
     svCard.append(svHead);
     const svMode = (SV_MODES.find((m) => m[0] === (svc.mode || "confirm")) || SV_MODES[1]);
     svCard.append(el("div", "stu-person-line", svc.state === "working"
       ? svc.doing || tr("checking…", "巡检中…")
       : `${tr("idle", "空闲")} · ${tr("mode", "模式")} ${tr(modeLabel(svMode))}`));
-    const svActs = el("div", "stu-mon-acts");
-    svActs.append(button("quiet stu-mini", tr("Open supervisor", "打开监工"), () => {
-      tab = "supervisor";
-      keys.tab = "";
-      render();
-    }));
-    svCard.append(svActs);
+    svCard.title = tr("Open the supervisor", "打开监工");
     ui.team.append(svCard);
     const lead = t.lead || {};
     ui.team.append(personCard(tr("Lead", "总负责人"), lead.model || "",
@@ -445,9 +526,9 @@
     ui.iterName.textContent = it.name || it.id || "";
     const blocked = it.blocked || 0;
     ui.counts.textContent = tr(
-      `total ${it.total || 0} · todo ${it.todo || 0}${blocked ? ` (${blocked} blocked)` : ""}`
-      + ` · working ${(it.doing || 0) + (it.review || 0)} · done ${it.done || 0}`,
-      `总任务 ${it.total || 0} · 待办 ${it.todo || 0}${blocked ? `（${blocked} 个等待依赖）` : ""}`
+      `${it.total || 0} tasks · ${it.todo || 0} to do${blocked ? ` (${blocked} blocked)` : ""}`
+      + ` · ${(it.doing || 0) + (it.review || 0)} in progress · ${it.done || 0} done`,
+      `共 ${it.total || 0} 个 · 待办 ${it.todo || 0}${blocked ? `（${blocked} 个等待依赖）` : ""}`
       + ` · 进行中 ${(it.doing || 0) + (it.review || 0)} · 完成 ${it.done || 0}`);
     ui.percent.textContent = `${it.percent || 0}%`;
     ui.progressBar.style.width = `${it.percent || 0}%`;
@@ -647,7 +728,10 @@
       ev.append(box);
       card.append(ev);
     }
+    // One primary action per status stays visible; everything rarer waits behind "More".
     const acts = el("div", "stu-task-acts");
+    const more = el("details", "stu-more");
+    const moreItems = [];
     if (t.session) {
       acts.append(button("quiet", tr("Open session", "打开会话"), () => openSessionFromPanel(t.session),
         tr("Open this worker's session", "打开这个组员的会话")));
@@ -666,8 +750,8 @@
       who.value = t.assignee || "";
       who.addEventListener("change", () => act({ action: "assign", task_id: t.id, worker_id: who.value }));
       acts.append(who);
-      acts.append(button("quiet", tr("Done", "完成"), () => act({ action: "done_task", task_id: t.id }),
-        tr("Mark this task done by hand", "手动把这个任务标记完成")));
+      moreItems.push([tr("Mark done", "标记完成"), () => act({ action: "done_task", task_id: t.id }),
+        tr("Mark this task done by hand", "手动把这个任务标记完成")]);
     }
     if (t.status === "doing") {
       acts.append(button("quiet", tr("Stop", "停止"), () => act({ action: "stop_task", task_id: t.id }),
@@ -678,17 +762,43 @@
         tr("Ask the lead to review this task again", "让总负责人重新验收这个任务")));
     }
     if (t.status !== "todo") {
-      acts.append(button("quiet", tr("Back to queue", "放回待办"), () => act({ action: "retry_task", task_id: t.id }),
-        tr("Put this task back to the queue", "把这个任务放回待办")));
+      moreItems.push([tr("Back to queue", "放回待办"), () => act({ action: "retry_task", task_id: t.id }),
+        tr("Put this task back to the queue", "把这个任务放回待办")]);
     }
-    acts.append(button("quiet", tr("Edit", "编辑"), () => {
+    moreItems.push([tr("Edit", "编辑"), () => {
       editOpen = editOpen === t.id ? "" : t.id;
       keys.board = "";
       drawBoard();
-    }, tr("Edit the title and details", "修改标题和说明")));
+    }, tr("Edit the title and details", "修改标题和说明")]);
     if (t.status === "todo" || t.status === "done") {
-      acts.append(button("quiet", tr("Delete", "删除"), () => void deleteTask(t),
-        tr("Remove this task", "删除这个任务")));
+      moreItems.push([tr("Delete", "删除"), () => void deleteTask(t), tr("Remove this task", "删除这个任务"),
+        true]);
+    }
+    if (moreItems.length) {
+      const sum = el("summary", "stu-more-sum");
+      sum.setAttribute("aria-label", tr("More actions", "更多操作"));
+      sum.title = tr("More actions", "更多操作");
+      sum.append(icon("more"));
+      const menu = el("div", "stu-more-menu");
+      for (const [label, fn, title, danger] of moreItems) {
+        const b = button("quiet" + (danger ? " danger" : ""), label, () => {
+          more.open = false;
+          fn();
+        }, title);
+        menu.append(b);
+      }
+      more.append(sum, menu);
+      more.addEventListener("toggle", () => {
+        if (!more.open) return;
+        for (const other of root.querySelectorAll("details.stu-more[open]")) {
+          if (other !== more) other.open = false;
+        }
+        // near the foot of the board the menu would be cut off: open it upward instead
+        const box = menu.getBoundingClientRect();
+        const room = ui.main ? ui.main.getBoundingClientRect().bottom : innerHeight;
+        more.classList.toggle("up", box.bottom > room - 8);
+      });
+      acts.append(more);
     }
     card.append(acts);
     return card;
@@ -1005,7 +1115,7 @@
       connections = connections || [];
     }
     connectionsLoading = false;
-    if (open && tab === "settings" && data) {
+    if (open && view === "settings" && data) {
       keys.settings = "";
       drawSettings();
     }
@@ -1037,25 +1147,6 @@
       select.append(o);
     }
     select.value = current;
-  }
-
-  function setRow(label, node) {
-    const row = el("div", "stu-set-row");
-    row.append(el("span", "stu-set-label", label), node);
-    return row;
-  }
-
-  function seg(label, options, current, onPick) {
-    const box = el("div", "stu-seg");
-    box.setAttribute("role", "group");
-    box.setAttribute("aria-label", label);
-    for (const [value, text] of options) {
-      const b = button("", text, () => onPick(value));
-      b.dataset.value = String(value);
-      b.setAttribute("aria-pressed", String(String(value) === String(current)));
-      box.append(b);
-    }
-    return setRow(label, box);
   }
 
   function monitorRow(name, text, model, live) {
@@ -1198,6 +1289,8 @@
     keys.autopilot = key;
     const p = ui.panelAuto;
     p.replaceChildren();
+    const grid = el("div", "stu-auto-grid");
+    p.append(grid);
     const status = card("");
     const head = el("div", "stu-auto-head");
     const onLabel = el("label", "stu-toggle stu-auto-on");
@@ -1225,7 +1318,7 @@
     status.append(el("div", "stu-muted", tr(
       "Autopilot works locally (branches, commits, merges) and never pushes or deploys.",
       "自动运行只在本地工作（分支、提交、合并），不会推送远端或部署到本机。")));
-    p.append(status);
+    grid.append(status);
 
     const until = (ts) => {
       if (!ts) return tr("not checked yet", "尚未检查");
@@ -1296,7 +1389,7 @@
     upBits.push(tr(`next check ${until(ap.next_upstream_at)}`, `下次检查 ${until(ap.next_upstream_at)}`));
     if (ap.upstream_error) upBits.push(tr(`error: ${ap.upstream_error}`, `出错：${ap.upstream_error}`));
     up.append(el("div", "stu-auto-meta" + (ap.upstream_error ? " error" : ""), upBits.join(" · ")));
-    p.append(up);
+    grid.append(up);
 
     const self = card(tr("Self iteration", "自主迭代"));
     const selfLabel = el("label", "stu-toggle");
@@ -1337,7 +1430,7 @@
     self.append(field(tr("Prompt", "提示词"), prompt));
     self.append(el("div", "stu-auto-meta", tr(`next goal ${until(ap.next_self_at)}`,
       `下次目标 ${until(ap.next_self_at)}`)));
-    p.append(self);
+    grid.append(self);
 
     const rules = card(tr("Unattended behaviour", "无人值守行为"));
     const toggle = (label, key, checked, hint) => {
@@ -1381,7 +1474,7 @@
     rules.append(field(tr("Daily limits", "每日上限"), caps,
       tr("0 = no limit. Reaching a limit stops new automatic goals until the next day.",
         "0 = 不限。达到上限后当天不再启动新的自动目标。")));
-    p.append(rules);
+    grid.append(rules);
   }
 
   // ---- side panel: settings (roomy cards, labels above their controls) --------------------------------------- //
@@ -1420,6 +1513,8 @@
     keys.settings = key;
     const p = ui.panelSettings;
     p.replaceChildren();
+    const grid = el("div", "stu-set-grid");
+    p.append(grid);
 
     const sched = card(tr("Scheduling", "调度"));
     const conc = seg([1, 2, 3, 4, 5, 6].map((n) => [n, String(n)]), s.concurrency,
@@ -1460,7 +1555,7 @@
     sched.append(field(tr("Automatic review retries", "验收自动重试次数"), rr, tr(
       "When the lead gives no verdict or its call fails, how many times to ask again by itself.",
       "总负责人没给结论或调用失败时，自动再验收几次。")));
-    p.append(sched);
+    grid.append(sched);
 
     const roles = card(tr("Roles", "角色"));
     const sm = seg(SECRETARY_MODES.map((m) => [m, m]), s.secretary_mode,
@@ -1483,7 +1578,7 @@
     roles.append(field(tr("Approval", "审批"), planRow,
       tr("Plans appear under Approvals first; nothing runs until you allow it",
         "总负责人拆出的计划会先出现在「审批」里，你允许后才开始执行")));
-    p.append(roles);
+    grid.append(roles);
 
     const sp = sv.prefs || {};
     const supCard = card(tr("Supervisor", "监工"));
@@ -1551,7 +1646,7 @@
     supCard.append(field(tr("Today", "今日"), el("div", "stu-usage", tr(
       `${su.turns || 0} checks · ${su.input_tokens || 0} in / ${su.output_tokens || 0} out tokens · ${scost}`,
       `${su.turns || 0} 次巡检 · 输入 ${su.input_tokens || 0} / 输出 ${su.output_tokens || 0} tokens · ${scost}`))));
-    p.append(supCard);
+    grid.append(supCard);
 
     const work = card(tr("Workspace", "工作目录"));
     const ws = el("input", "stu-input");
@@ -1562,9 +1657,11 @@
     wsRow.append(ws, button("btn stu-apply", tr("Apply", "应用"), () => act({ action: "prefs", workspace: ws.value })));
     work.append(field(tr("Folder the workers work in", "组员工作的文件夹"), wsRow,
       tr("Changing it starts fresh worker sessions there", "更改后组员会在新目录重新开会话")));
-    p.append(work);
+    grid.append(work);
 
     const models = card(tr("Model strategy by role", "模型策略（按角色）"));
+    const roleGrid = el("div", "stu-role-grid");
+    models.append(roleGrid);
     for (const [role, en, cn] of ROLE_LABELS) {
       const cfg = (data.models && data.models[role]) || {};
       const box = el("div", "stu-role-row");
@@ -1605,13 +1702,14 @@
           "Takes effect for new worker sessions; for an idle worker, reset it in Monitor → New session.",
           "新建的组员会话生效；空闲组员可在「监控」里点「新会话」重置以应用新模型。")));
       }
-      models.append(box);
+      roleGrid.append(box);
     }
     models.append(el("div", "stu-muted", tr(
       "Each role uses its own strategy; the supervisor keeps its own setting in the Supervisor tab. Effort levels "
       + "a model does not support are mapped to the nearest one it does.",
       "每个角色用自己的模型策略；监工的模型在「监工」页单独设置。模型不支持的思考强度会自动映射到最接近的支持档位。")));
-    p.append(models);
+    models.classList.add("wide");
+    grid.append(models);
 
     const u = data.usage || {};
     const cost = u.cost_known === false ? tr("cost unknown", "费用未知") : `$${Number(u.cost_usd || 0).toFixed(3)}`;
@@ -1621,7 +1719,8 @@
       + ` tokens · ${cost}`,
       `今日：${u.turns || 0} 次总负责人/秘书调用 · 输入 ${u.input_tokens || 0} / 输出 ${u.output_tokens || 0}`
       + ` tokens · ${cost}`)));
-    p.append(usage);
+    usage.classList.add("wide");
+    grid.append(usage);
   }
 
   // ---- side panel: approvals ---------------------------------------------------------------------------------- //
@@ -1963,7 +2062,6 @@
     if (first) {
       for (const a of pending) knownApprovals.add(keyOf(a));
       for (const a of svAlerts) knownAlerts.add(a.id);
-      if (!tab) tab = "feed";
     } else {
       const fresh = pending.filter((a) => !knownApprovals.has(keyOf(a)));
       for (const a of pending) knownApprovals.add(keyOf(a));
@@ -1996,31 +2094,50 @@
 
   function showTab(id) {
     openStudio();
-    tab = id;
     keys.tab = "";
     settingsDirty = {};
+    if (id === "feed" || id === "approvals") {
+      sideTab = id;
+      setSide(true, false);
+    } else {
+      view = id;
+      setSide(true, id !== "board");
+    }
     if (data) render();
   }
 
   function render() {
     if (!data || !ui.team) return;
-    const panels = { feed: ui.panelFeed, approvals: ui.panelApprovals, monitor: ui.panelMonitor,
-      auto: ui.panelAuto, supervisor: ui.panelSupervisor, settings: ui.panelSettings, history: ui.panelHistory };
+    const panels = { board: ui.panelBoard, monitor: ui.panelMonitor, auto: ui.panelAuto,
+      supervisor: ui.panelSupervisor, settings: ui.panelSettings, history: ui.panelHistory };
+    const main = panels[view] ? view : "board";
     for (const [id, node] of Object.entries(panels)) {
-      node.hidden = id !== tab;
-      ui.tabs[id].setAttribute("aria-selected", String(id === tab));
+      node.hidden = id !== main;
+      ui.tabs[id].setAttribute("aria-selected", String(id === main));
+    }
+    for (const [id, node] of Object.entries({ feed: ui.panelFeed, approvals: ui.panelApprovals })) {
+      node.hidden = !sideOpen || sideFolded || id !== sideTab;
+      ui.sideTabs[id].setAttribute("aria-selected", String(id === sideTab));
+    }
+    for (const id of Object.keys(ui.boardTabs)) {
+      ui.boardTabs[id].setAttribute("aria-selected", String(id === boardView));
     }
     const n = (data.approvals || []).length;
-    ui.tabs.approvals.textContent = n ? tr(`Approvals (${n})`, `审批 (${n})`) : tr("Approvals", "审批");
+    ui.sideTabs.approvals.textContent = n ? tr(`Approvals (${n})`, `审批 (${n})`) : tr("Approvals", "审批");
+    const unread = Number((data.supervisor || {}).unread || 0);
+    ui.tabs.supervisor.textContent = unread ? tr(`Supervisor (${unread})`, `监工 (${unread})`)
+      : tr("Supervisor", "监工");
+    const pending = (data.tasks || []).filter((t) => t.status === "review").length;
+    ui.tabs.board.textContent = pending ? tr(`Board (${pending})`, `看板 (${pending})`) : tr("Board", "看板");
     drawBar();
     drawTeam();
     drawBoard();
-    if (tab === "feed") drawFeed();
-    else if (tab === "approvals") drawApprovals();
-    else if (tab === "monitor") drawMonitor();
-    else if (tab === "auto") drawAutopilot();
-    else if (tab === "supervisor") drawSupervisor();
-    else if (tab === "settings") {
+    if (sideOpen && !sideFolded && sideTab === "feed") drawFeed();
+    else if (sideOpen && !sideFolded && sideTab === "approvals") drawApprovals();
+    if (main === "monitor") drawMonitor();
+    else if (main === "auto") drawAutopilot();
+    else if (main === "supervisor") drawSupervisor();
+    else if (main === "settings") {
       drawSettings();
       if (!connections) void loadConnections();
     } else drawHistory();
@@ -2060,12 +2177,13 @@
     open = true;
     root.hidden = false;
     main.classList.add("stu-open");
+    document.body.classList.add("stu-open");
     nav.setAttribute("aria-current", "page");
     keys = { tab: keys.tab };
     if (data) render();
     else ui.team.replaceChildren(el("div", "stu-muted", tr("Loading…", "加载中……")));
     pollNow();
-    setTimeout(() => { if (open && tab === "feed") ui.feedInput.focus(); }, 40);
+    setTimeout(() => { if (open && sideOpen && sideTab === "feed") ui.feedInput.focus(); }, 40);
   }
 
   function closeStudio() {
@@ -2073,6 +2191,7 @@
     open = false;
     root.hidden = true;
     main.classList.remove("stu-open");
+    document.body.classList.remove("stu-open");
     nav.removeAttribute("aria-current");
     schedule(6000);
   }
@@ -2085,12 +2204,23 @@
       if (!open) return;
       const t = event.target;
       if (!(t instanceof Element)) return;
+      // only one task menu is open at a time, and a click elsewhere closes it
+      for (const other of root.querySelectorAll("details.stu-more[open]")) {
+        if (!other.contains(t)) other.open = false;
+      }
       if (root.contains(t) || t.closest("#studio")) return;
       if (t.closest("#side, #drawer")) closeStudio();
     }, true);
     addEventListener("hashchange", () => { if (open) closeStudio(); });
     addEventListener("keydown", (event) => {
       if (event.key !== "Escape" || !open || event.defaultPrevented) return;
+      const menu = root.querySelector("details.stu-more[open]");
+      if (menu) {
+        menu.open = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (document.querySelector("dialog[open], .pop")) return;
       event.preventDefault();
       event.stopPropagation();

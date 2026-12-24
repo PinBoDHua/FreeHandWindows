@@ -77,6 +77,19 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
         page.wait_for("!document.querySelector('.stu-group-chat').hidden")
         page.eval("document.querySelector('.stu-tab[data-chat=\"lead\"]').click()")
 
+        # the roster folds away to give the board the height, and the task menu keeps a card to one line of controls
+        page.eval("document.querySelector('.stu-team-toggle').click()")
+        page.wait_for("document.querySelector('.stu-team').hidden")
+        assert page.eval("document.querySelector('.stu-team-toggle').getAttribute('aria-expanded')") == "false"
+        page.eval("document.querySelector('.stu-team-toggle').click()")
+        page.wait_for("!document.querySelector('.stu-team').hidden")
+        page.eval("document.querySelector('.stu-task .stu-more-sum').click()")
+        page.wait_for("document.querySelector('.stu-task .stu-more[open]') !== null")
+        assert page.eval("document.querySelectorAll('.stu-task .stu-more-menu button').length >= 2")
+        e2e._press(page, "Escape", 27)                       # closes the menu, not the Studio
+        page.wait_for("document.querySelector('.stu-task .stu-more[open]') === null")
+        assert page.eval("!$('studio-view').hidden")
+
         # a task added by hand through the inline form lands on the board
         page.eval("document.querySelector('.stu-add-task').click()")
         page.wait_for("!document.querySelector('.stu-add-form').hidden")
@@ -140,9 +153,16 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
             page.eval("new Promise(r => setTimeout(r, 50))")
             deadline += 1
         assert hub.studio.state["settings"]["concurrency"] == 3
-        # the side panel has a fixed comfortable width on a wide window
+        # the conversation panel folds to its icons on the management views, and unfolds on the board
+        width = page.eval("document.querySelector('.stu-side').getBoundingClientRect().width")
+        assert 30 <= width <= 60, width
+        assert page.eval("document.querySelector('.stu-side').classList.contains('folded')")
+        page.eval("document.querySelector('.stu-tab[data-tab=\"board\"]').click()")
+        page.wait_for("!document.querySelector('.stu-side').classList.contains('folded')")
         width = page.eval("document.querySelector('.stu-side').getBoundingClientRect().width")
         assert 360 <= width <= 460, width
+        page.eval("document.querySelector('.stu-tab[data-tab=\"settings\"]').click()")
+        page.wait_for("document.querySelector('.stu-side').classList.contains('folded')")
 
         page.eval("document.querySelector('.stu-tab[data-tab=\"history\"]').click()")
         page.wait_for("Boolean(document.querySelector('.stu-hist'))")
