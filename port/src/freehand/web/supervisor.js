@@ -346,7 +346,7 @@
   }
   function drawModelSelect() {
     const prefs = data.prefs;
-    const current = `${prefs.connection || ""}|${prefs.model || ""}`;
+    const current = prefs.connection || prefs.model ? `${prefs.connection || ""}|${prefs.model || ""}` : "";
     ui.modelSel.replaceChildren();
     const follow = el("option", "", tr("Follow the active connection", "跟随当前活跃连接"));
     follow.value = "";

@@ -108,7 +108,9 @@
     ui.progress = el("div", "stu-progress");
     ui.progressBar = el("span");
     ui.progress.append(ui.progressBar);
-    bh.append(bl, ui.percent, ui.progress);
+    const prow = el("div", "stu-progress-row");
+    prow.append(ui.progress, ui.percent);
+    bh.append(bl, prow);
     ui.colTodo = column("todo", tr("To do", "待办"));
     ui.colDoing = column("doing", tr("In progress", "进行中"));
     ui.colDone = column("done", tr("Done", "已完成"));
@@ -121,8 +123,8 @@
     const tabs = el("nav", "stu-tabs");
     tabs.setAttribute("role", "tablist");
     ui.tabs = {};
-    for (const [id, en, cn] of [["monitor", "Monitor & settings", "监控与设置"], ["approvals", "Approvals", "审批"],
-      ["feed", "Messages · activity", "消息·活动流"], ["history", "History", "历史"]]) {
+    for (const [id, en, cn] of [["feed", "Messages", "消息"], ["approvals", "Approvals", "审批"],
+      ["monitor", "Monitor", "监控"], ["settings", "Settings", "设置"], ["history", "History", "历史"]]) {
       const b = button("stu-tab", tr(en, cn), () => {
         tab = id;
         keys.tab = "";
@@ -135,12 +137,13 @@
       tabs.append(b);
     }
     const panels = el("div", "stu-panels");
-    ui.panelMonitor = el("div", "stu-panel");
-    ui.panelApprovals = el("div", "stu-panel");
     ui.panelFeed = el("div", "stu-panel");
+    ui.panelApprovals = el("div", "stu-panel");
+    ui.panelMonitor = el("div", "stu-panel");
+    ui.panelSettings = el("div", "stu-panel");
     ui.panelHistory = el("div", "stu-panel");
-    panels.append(ui.panelMonitor, ui.panelApprovals, ui.panelFeed, ui.panelHistory);
-    side.append(tabs, panels);
+    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelSettings, ui.panelHistory);
+    side.append(tabs, panels, buildComposer());
     body.append(mainCol, side);
     root.append(bar, body);
   }
@@ -322,9 +325,9 @@
       connections = connections || [];
     }
     connectionsLoading = false;
-    if (open && tab === "monitor" && data) {
-      keys.monitor = "";
-      drawMonitor();
+    if (open && tab === "settings" && data) {
+      keys.settings = "";
+      drawSettings();
     }
   }
 
@@ -375,81 +378,156 @@
     return setRow(label, box);
   }
 
+  function monitorRow(name, text, model, live) {
+    const card = el("div", "stu-mon-card");
+    const top = el("div", "stu-mon-top");
+    top.append(el("span", "stu-dot " + (live ? "running" : "idle")), el("span", "stu-mon-name", name));
+    if (model) top.append(el("span", "stu-mon-sub", model));
+    card.append(top, el("div", "stu-mon-text", text));
+    return card;
+  }
+
   function drawMonitor() {
-    if (Object.keys(settingsDirty).length) return;
-    const s = data.settings || {};
-    const key = JSON.stringify([s, data.team.workers, data.workspace, data.usage, data.models,
-      connections ? connections.length : -1]);
+    const key = JSON.stringify([data.team.workers, data.team.lead, data.team.secretary]);
     if (key === keys.monitor) return;
     keys.monitor = key;
     const p = ui.panelMonitor;
     p.replaceChildren();
-
-    const msec = el("section", "stu-sec");
-    msec.append(el("h3", "stu-sec-head", tr("Monitor (read-only)", "监控面板（只读）")));
+    p.append(el("h3", "stu-sec-head", tr("Live monitor (read-only)", "实时监控（只读）")));
+    const lead = data.team.lead || {};
+    const sec = data.team.secretary || {};
+    const top = el("div", "stu-mon-list");
+    top.append(
+      monitorRow(tr("Lead", "总负责人"),
+        lead.state === "working" ? lead.doing || tr("working…", "处理中…") : tr("idle", "空闲"),
+        lead.model || "", lead.state === "working"),
+      monitorRow(tr("Secretary", "秘书"),
+        sec.state === "working" ? tr("writing a brief…", "正在写简报…")
+          : `${tr("idle", "空闲")} · ${tr("mode", "模式")} ${sec.mode || "minimal"}`,
+        sec.model || "", sec.state === "working"));
+    p.append(top);
+    p.append(el("h3", "stu-sec-head stu-gap", tr("Workers", "组员")));
     const list = el("div", "stu-mon-list");
     for (const w of data.team.workers || []) {
-      const row = el("div", "stu-mon-row");
-      row.append(el("span", "stu-dot " + (w.state || "idle")), el("span", "stu-mon-name", w.id));
-      const bits = [stateLabel(WORKER_STATES, w.state)];
-      if (w.task) bits.push(`${w.task.id} ${w.task.title}`);
+      const card = el("div", "stu-mon-card");
+      const head = el("div", "stu-mon-top");
+      head.append(el("span", "stu-dot " + (w.state || "idle")), el("span", "stu-mon-name", w.id),
+        el("span", "stu-pill", stateLabel(WORKER_STATES, w.state)), el("span", "stu-mon-sub", w.group_name || ""));
+      const bits = [];
+      if (w.task) bits.push(`${w.task.id} · ${w.task.title}`);
       if (w.steps) bits.push(tr(`${w.steps} steps`, `${w.steps} 步`));
       if (w.cost) bits.push(`$${Number(w.cost).toFixed(2)}`);
       if (w.doing) bits.push(w.doing);
-      row.append(el("span", "stu-mon-text", bits.join(" · ")));
-      if (w.session) row.append(button("quiet", tr("Open", "打开"), () => openSessionFromPanel(w.session)));
-      list.append(row);
+      card.append(head, el("div", "stu-mon-text", bits.join(" · ") || tr("nothing running", "没有在跑的任务")));
+      if (w.session) {
+        const acts = el("div", "stu-mon-acts");
+        acts.append(button("quiet", tr("Open session", "打开会话"), () => openSessionFromPanel(w.session)));
+        card.append(acts);
+      }
+      list.append(card);
     }
     if (!(data.team.workers || []).length) list.append(el("div", "stu-muted", tr("No workers.", "没有组员。")));
-    msec.append(list);
-    p.append(msec);
+    p.append(list);
+  }
 
-    const sec = el("section", "stu-sec");
-    sec.append(el("h3", "stu-sec-head", tr("Management settings", "管理设置")));
-    sec.append(el("div", "stu-set-group", tr("Common", "常用")));
-    sec.append(seg(tr("Concurrency limit", "并发上限"), [1, 2, 3, 4, 5, 6].map((n) => [n, String(n)]),
-      s.concurrency, (v) => act({ action: "prefs", concurrency: Number(v) })));
-    sec.append(seg(tr("Secretary mode", "秘书模式"), SECRETARY_MODES.map((m) => [m, m]), s.secretary_mode,
-      (v) => act({ action: "prefs", secretary_mode: v })));
-    sec.append(seg(tr("Project managers", "项目管理人数"), [[1, "1"], [2, "2"]], s.pm_count,
-      (v) => act({ action: "prefs", pm_count: Number(v) })));
-    const planRow = el("div", "stu-set-row");
-    planRow.append(el("span", "stu-set-label", tr("Plans need the person's approval", "计划需经你审批")));
-    const planBox = el("input");
-    planBox.type = "checkbox";
-    planBox.checked = Boolean(s.plan_approval);
-    planBox.addEventListener("change", () => act({ action: "prefs", plan_approval: planBox.checked }));
-    planRow.append(planBox);
-    sec.append(planRow);
-    const ws = el("input", "stu-input");
-    ws.type = "text";
-    ws.value = data.workspace || "";
-    ws.setAttribute("aria-label", tr("Workspace folder", "工作目录"));
-    sec.append(setRow(tr("Workspace folder", "工作目录"),
-      el("span", "stu-inline", ws, button("btn stu-mini", tr("Apply", "应用"), () =>
-        act({ action: "prefs", workspace: ws.value })))));
+  // ---- side panel: settings (roomy cards, labels above their controls) --------------------------------------- //
+  function field(label, control, hint = "") {
+    const box = el("div", "stu-field");
+    box.append(el("div", "stu-field-label", label));
+    if (hint) box.append(el("div", "stu-field-hint", hint));
+    box.append(control);
+    return box;
+  }
+
+  function seg(options, current, onPick) {
+    const box = el("div", "stu-seg");
+    for (const [value, text] of options) {
+      const b = button("", text, () => onPick(value));
+      b.dataset.value = String(value);
+      b.setAttribute("aria-pressed", String(String(value) === String(current)));
+      box.append(b);
+    }
+    return box;
+  }
+
+  function card(title) {
+    const c = el("section", "stu-set-card");
+    if (title) c.append(el("h3", "stu-sec-head", title));
+    return c;
+  }
+
+  function drawSettings() {
+    if (Object.keys(settingsDirty).length) return;
+    const s = data.settings || {};
+    const key = JSON.stringify([s, data.workspace, data.usage, data.models, connections ? connections.length : -1]);
+    if (key === keys.settings) return;
+    keys.settings = key;
+    const p = ui.panelSettings;
+    p.replaceChildren();
+
+    const sched = card(tr("Scheduling", "调度"));
+    const conc = seg([1, 2, 3, 4, 5, 6].map((n) => [n, String(n)]), s.concurrency,
+      (v) => act({ action: "prefs", concurrency: Number(v) }));
+    conc.setAttribute("aria-label", "Concurrency limit");
+    sched.append(field(tr("Concurrency limit", "并发上限"), conc,
+      tr("Workers running at the same time; the rest wait in the queue", "同时运行的组员数量；其余任务排队等待")));
     const groups = s.groups || [];
     const gcount = groups.length || 1;
     const per = (groups[0] && groups[0].workers) || 1;
     const setGroups = (n, m) => act({ action: "prefs",
       groups: Array.from({ length: n }, (_, i) => ({ name: `work-group-${i + 1}`, workers: m })) });
-    sec.append(seg(tr("Work groups", "工作组数量"), [1, 2, 3, 4].map((n) => [n, String(n)]), gcount,
-      (v) => setGroups(Number(v), per)));
-    sec.append(seg(tr("Workers per group", "每组人数"), [1, 2, 3, 4].map((n) => [n, String(n)]), per,
-      (v) => setGroups(gcount, Number(v))));
-    p.append(sec);
+    const gc = seg([1, 2, 3, 4].map((n) => [n, String(n)]), gcount, (v) => setGroups(Number(v), per));
+    gc.setAttribute("aria-label", "Work groups");
+    sched.append(field(tr("Work groups", "工作组数量"), gc));
+    const pc = seg([1, 2, 3, 4].map((n) => [n, String(n)]), per, (v) => setGroups(gcount, Number(v)));
+    pc.setAttribute("aria-label", "Workers per group");
+    sched.append(field(tr("Workers per group", "每组人数"), pc));
+    p.append(sched);
 
-    const rolesSec = el("section", "stu-sec");
-    rolesSec.append(el("h3", "stu-sec-head", tr("Model strategy by role", "模型策略（按角色）")));
+    const roles = card(tr("Roles", "角色"));
+    const sm = seg(SECRETARY_MODES.map((m) => [m, m]), s.secretary_mode,
+      (v) => act({ action: "prefs", secretary_mode: v }));
+    sm.setAttribute("aria-label", "Secretary mode");
+    roles.append(field(tr("Secretary mode", "秘书模式"), sm,
+      tr("minimal: briefs only; chat and agent arrive in phase 2", "minimal：只做简报；chat / agent 二期实现")));
+    const pm = seg([[1, "1"], [2, "2"]], s.pm_count, (v) => act({ action: "prefs", pm_count: Number(v) }));
+    pm.setAttribute("aria-label", "Project managers");
+    roles.append(field(tr("Project managers", "项目管理人数"), pm, tr("reserved for phase 2", "二期启用")));
+    const planRow = el("label", "stu-toggle");
+    const planBox = el("input");
+    planBox.type = "checkbox";
+    planBox.checked = Boolean(s.plan_approval);
+    planBox.addEventListener("change", () => act({ action: "prefs", plan_approval: planBox.checked }));
+    planRow.append(planBox, el("span", "", tr("Plans wait for my approval", "计划需经我审批")));
+    roles.append(field(tr("Approval", "审批"), planRow,
+      tr("Plans appear under Approvals first; nothing runs until you allow it",
+        "总负责人拆出的计划会先出现在「审批」里，你允许后才开始执行")));
+    p.append(roles);
+
+    const work = card(tr("Workspace", "工作目录"));
+    const ws = el("input", "stu-input");
+    ws.type = "text";
+    ws.value = data.workspace || "";
+    ws.setAttribute("aria-label", tr("Workspace folder", "工作目录"));
+    const wsRow = el("div", "stu-field-row");
+    wsRow.append(ws, button("btn stu-apply", tr("Apply", "应用"), () => act({ action: "prefs", workspace: ws.value })));
+    work.append(field(tr("Folder the workers work in", "组员工作的文件夹"), wsRow,
+      tr("Changing it starts fresh worker sessions there", "更改后组员会在新目录重新开会话")));
+    p.append(work);
+
+    const models = card(tr("Model strategy by role", "模型策略（按角色）"));
     for (const [role, en, cn] of ROLE_LABELS) {
       const cfg = (data.models && data.models[role]) || {};
-      const r = el("div", "stu-role-row");
-      r.append(el("span", "stu-role-name", tr(en, cn)));
+      const box = el("div", "stu-role-row");
+      box.append(el("div", "stu-role-name", tr(en, cn)));
       const sel = el("select", "stu-select");
       sel.dataset.role = role;
       sel.setAttribute("aria-label", `${tr(en, cn)} ${tr("model strategy", "模型策略")}`);
-      strategyOptions(sel, `${cfg.connection || ""}|${cfg.model || ""}`);
+      const current = cfg.connection || cfg.model ? `${cfg.connection || ""}|${cfg.model || ""}` : "";
+      strategyOptions(sel, current);
       sel.addEventListener("change", () => { settingsDirty[role] = sel.value; });
+      const row = el("div", "stu-field-row");
+      row.append(sel);
       const effort = el("select", "stu-select stu-effort");
       effort.dataset.role = role;
       effort.setAttribute("aria-label", `${tr(en, cn)} ${tr("effort", "思考强度")}`);
@@ -460,7 +538,8 @@
       }
       effort.value = cfg.effort || "low";
       effort.addEventListener("change", () => { settingsDirty[role + ":effort"] = effort.value; });
-      const apply = button("btn stu-mini", tr("Apply", "应用"), () => {
+      row.append(effort);
+      row.append(button("btn stu-mini", tr("Apply", "应用"), () => {
         const raw = sel.value || "";
         const cut = raw.indexOf("|");
         const conn = cut < 0 ? "" : raw.slice(0, cut);
@@ -468,22 +547,26 @@
         delete settingsDirty[role];
         delete settingsDirty[role + ":effort"];
         act({ action: "prefs", models: { [role]: { connection: conn, model, effort: effort.value } } });
-      });
-      const clear = button("btn stu-mini", tr("Clear", "清除"), () =>
-        act({ action: "prefs", models: { [role]: { connection: "", model: "", effort: "low" } } }));
-      r.append(sel, effort, apply, clear);
-      rolesSec.append(r);
+      }));
+      row.append(button("quiet stu-mini", tr("Clear", "清除"), () =>
+        act({ action: "prefs", models: { [role]: { connection: "", model: "", effort: "low" } } })));
+      box.append(row);
+      models.append(box);
     }
-    rolesSec.append(el("div", "stu-muted", tr(
+    models.append(el("div", "stu-muted", tr(
       "Project management, group leads and subagents are configured here; they start in phase 2.",
       "项目管理、组长、子智能体的策略也在这里配置；它们到二期才开始运行。")));
+    p.append(models);
+
     const u = data.usage || {};
     const cost = u.cost_known === false ? tr("cost unknown", "费用未知") : `$${Number(u.cost_usd || 0).toFixed(3)}`;
-    rolesSec.append(el("div", "stu-usage", tr(
+    const usage = card("");
+    usage.append(el("div", "stu-usage", tr(
       `Today: ${u.turns || 0} lead/secretary turns · ${u.input_tokens || 0} in / ${u.output_tokens || 0} out`
       + ` tokens · ${cost}`,
-      `今日：${u.turns || 0} 次总负责人/秘书调用 · 输入 ${u.input_tokens || 0} / 输出 ${u.output_tokens || 0} tokens · ${cost}`)));
-    p.append(rolesSec);
+      `今日：${u.turns || 0} 次总负责人/秘书调用 · 输入 ${u.input_tokens || 0} / 输出 ${u.output_tokens || 0}`
+      + ` tokens · ${cost}`)));
+    p.append(usage);
   }
 
   // ---- side panel: approvals ---------------------------------------------------------------------------------- //
@@ -536,11 +619,8 @@
     : status === "denied" ? tr("denied", "已拒绝") : status === "expired" ? tr("expired", "已过期") : status);
 
   // ---- side panel: the conversation with the lead and the activity feed --------------------------------------- //
-  function ensureFeed() {
-    if (ui.feedChat) return;
-    const p = ui.panelFeed;
-    ui.feedChat = el("div", "stu-chat");
-    const form = el("form", "stu-form");
+  function buildComposer() {
+    const form = el("form", "stu-composer");
     ui.feedInput = el("textarea", "stu-input stu-chat-input");
     ui.feedInput.rows = 2;
     ui.feedInput.placeholder = tr("Tell the lead what you want done… (Enter sends, Shift+Enter for a new line)",
@@ -560,8 +640,16 @@
     ui.feedSend.append(icon("send"));
     form.append(ui.feedInput, ui.feedSend);
     form.addEventListener("submit", (event) => { event.preventDefault(); void sendChat(); });
+    return form;
+  }
+
+  function ensureFeed() {
+    if (ui.feedChat) return;
+    const p = ui.panelFeed;
+    ui.feedChat = el("div", "stu-chat");
     ui.feedActivity = el("div", "stu-activity");
-    p.append(ui.feedChat, form, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")), ui.feedActivity);
+    p.append(el("h3", "stu-sec-head", tr("Conversation with the lead", "与总负责人的对话")),
+      ui.feedChat, el("h3", "stu-sec-head stu-gap", tr("Activity", "活动")), ui.feedActivity);
   }
 
   function drawFeed() {
@@ -688,7 +776,7 @@
     const pending = got.approvals || [];
     if (first) {
       for (const a of pending) knownApprovals.add(a.id);
-      if (!tab) tab = (got.tasks || []).length || (got.chat || []).length ? "monitor" : "feed";
+      if (!tab) tab = "feed";
     } else {
       const fresh = pending.filter((a) => !knownApprovals.has(a.id));
       for (const a of pending) knownApprovals.add(a.id);
@@ -708,8 +796,8 @@
 
   function render() {
     if (!data || !ui.team) return;
-    const panels = { monitor: ui.panelMonitor, approvals: ui.panelApprovals, feed: ui.panelFeed,
-      history: ui.panelHistory };
+    const panels = { feed: ui.panelFeed, approvals: ui.panelApprovals, monitor: ui.panelMonitor,
+      settings: ui.panelSettings, history: ui.panelHistory };
     for (const [id, node] of Object.entries(panels)) {
       node.hidden = id !== tab;
       ui.tabs[id].setAttribute("aria-selected", String(id === tab));
@@ -719,12 +807,13 @@
     drawBar();
     drawTeam();
     drawBoard();
-    if (tab === "monitor") {
-      drawMonitor();
+    if (tab === "feed") drawFeed();
+    else if (tab === "approvals") drawApprovals();
+    else if (tab === "monitor") drawMonitor();
+    else if (tab === "settings") {
+      drawSettings();
       if (!connections) void loadConnections();
-    } else if (tab === "approvals") drawApprovals();
-    else if (tab === "feed") drawFeed();
-    else drawHistory();
+    } else drawHistory();
   }
 
   function drawOffline(err) {
@@ -778,6 +867,7 @@
     if (data) render();
     else ui.team.replaceChildren(el("div", "stu-muted", tr("Loading…", "加载中……")));
     pollNow();
+    setTimeout(() => { if (open && tab === "feed") ui.feedInput.focus(); }, 40);
   }
 
   function closeStudio() {
