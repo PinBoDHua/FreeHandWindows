@@ -15,7 +15,9 @@
   let keys = {}, sending = false, view = "board", sideTab = "feed", settingsDirty = {}, boardView = "board",
     chatMode = "lead", editOpen = "", teamOpen = true, sideOpen = true, sideFolded = false;
   let connections = null, connectionsLoading = false;
+  let railOpen = false, railKey = "", railSubOpen = false, railHost = null;
   const knownApprovals = new Set(), knownAlerts = new Set();
+  const knownActivity = new Set(), knownTurns = new Set();
   const ROLE_LABELS = [["supervisor", "Supervisor", "监工"], ["lead", "Lead", "总负责人"],
     ["secretary", "Secretary", "秘书"], ["pm", "Project manager", "项目管理"],
     ["worker", "Worker", "组员"], ["group_lead", "Group lead", "组长"], ["subagent", "Subagent", "子智能体"]];
@@ -41,6 +43,17 @@
     failed: ["failed", "失败"] };
   const PRIORITIES = { high: ["high", "高"], normal: ["normal", "普通"], low: ["low", "低"] };
   const priorityLabel = (p) => (PRIORITIES[p] ? tr(...PRIORITIES[p]) : p || "");
+  // Worker turns that did not simply reply (a person stopping a turn is not a problem to announce).
+  const TURN_PROBLEMS = {
+    error: ["Worker error", "组员出错"],
+    max_steps: ["Worker ran out of steps", "组员用完步数"],
+    stopped_max_turns: ["Worker ran out of steps", "组员用完步数"],
+    context_full: ["Worker ran out of context", "组员上下文已满"],
+    stopped_usage_limit: ["Worker hit the usage limit", "组员达到用量上限"],
+    stopped_refusal: ["Worker stopped", "组员停止了回合"],
+  };
+  const turnProblem = (t) => (Object.prototype.hasOwnProperty.call(TURN_PROBLEMS, t.turn_status || "")
+    ? TURN_PROBLEMS[t.turn_status] : null);
 
   const button = (cls, text, fn, title = "") => {
     const b = el("button", cls, text);
@@ -277,6 +290,24 @@
     side.append(sideHead, panels, buildComposer());
     body.append(mainCol, side);
     root.append(bar, body);
+  }
+
+  // The Studio's presence in the conversation header: a status pill that opens the Studio side panel.
+  function buildHeadPill() {
+    const tools = document.querySelector(".head-tools");
+    if (!tools || ui.headPill) return;
+    ui.headPill = button("stu-head-pill", "", () => toggleRail(),
+      tr("Show or hide the Studio side panel", "显示或隐藏工作室侧边面板"));
+    ui.headPill.setAttribute("aria-controls", "drawer");
+    ui.headPill.setAttribute("aria-pressed", "false");
+    ui.headIcon = icon("columns");
+    ui.headDot = el("span", "stu-dot idle");
+    ui.headLabel = el("span", "stu-head-label", tr("Studio", "工作室"));
+    ui.headCount = el("span", "stu-head-count", "");
+    ui.headBadge = el("span", "stu-head-badge", "");
+    ui.headBadge.hidden = true;
+    ui.headPill.append(ui.headIcon, ui.headDot, ui.headLabel, ui.headCount, ui.headBadge);
+    tools.prepend(ui.headPill);
   }
 
   function toggleTeam(show) {
@@ -2022,6 +2053,273 @@
       }
     }
   }
+  // ---- the Studio's right-hand panel (ambient status in the conversation's side panel) ------------------------ //
+  const railClip = (text, limit) => {
+    text = String(text || "");
+    return text.length <= limit ? text : text.slice(0, limit - 1) + "…";
+  };
+
+  function railHostNode() {
+    if (!railHost) railHost = el("div", "stu-rail");
+    return railHost;
+  }
+
+  function openPanel() {
+    const host = railHostNode();
+    openDrawer("studio", tr("Studio", "工作室"), [], [host]);
+    if (!window.freehandPanels) {
+      railOpen = true;
+      drawRail(true);
+    }
+    pollNow();
+  }
+
+  function panelChanged(isStudio) {
+    railOpen = Boolean(isStudio);
+    if (railOpen) {
+      drawRail(true);
+      pollNow();
+    } else {
+      railKey = "";
+    }
+    drawBadge();
+  }
+
+  function toggleRail() {
+    if (railOpen && $("drawer") && !$("drawer").hidden) {
+      closeDrawer();
+      return;
+    }
+    if (window.freehandPanels && window.freehandPanels.openPanel) window.freehandPanels.openPanel("studio");
+    else openPanel();
+  }
+
+  function openStudioTab(tabId) {
+    openStudio();
+    if (tabId === "group") {
+      view = "board";
+      chatMode = "group";
+      showTab("feed");
+    } else {
+      showTab(tabId);
+    }
+  }
+
+  function railRow(dot, name, text, onClick, extra = null) {
+    const b = button("stu-rail-row", "", onClick);
+    b.append(el("span", "stu-dot " + dot), el("span", "stu-rail-name", name),
+      el("span", "stu-rail-meta", text));
+    if (extra) b.append(extra);
+    return b;
+  }
+
+  function drawRail(force = false) {
+    if (!railOpen) return;
+    const host = railHostNode();
+    if (!host.isConnected) return;
+    const key = `${data ? data.rev : "loading"}:${zh() ? 1 : 0}`;
+    if (!force && key === railKey) return;
+    railKey = key;
+    const body = $("drawer-body");
+    const top = body.scrollTop;
+    host.replaceChildren();
+    if (!data) {
+      host.append(el("div", "stu-muted", tr("Loading Studio…", "正在加载工作室……")));
+      return;
+    }
+    const team = data.team || {};
+    const conc = data.concurrency || {};
+    const limit = Number(conc.limit) || 0;
+    const running = Number(conc.running) || 0;
+    const queue = Number(conc.queue) || 0;
+    const pending = (data.approvals || []).length;
+    const review = (data.tasks || []).filter((t) => t.status === "review").length;
+    const svUnread = Number((data.supervisor || {}).unread || 0);
+    const attention = pending + review + svUnread;
+    const ap = data.autopilot || {};
+    const livest = Boolean(data.busy) || running > 0 || (team.supervisor || {}).state === "working";
+
+    const head = el("section", "stu-rail-head");
+    const title = el("div", "stu-rail-title");
+    title.append(el("span", "stu-dot " + (livest ? "running" : attention ? "queued" : "idle")),
+      el("span", "stu-rail-name", data.name || "Studio"),
+      el("span", `stu-pill${livest ? " lead" : ""}`, livest ? tr("working", "运行中")
+        : attention ? tr("needs you", "待处理") : tr("idle", "空闲")));
+    head.append(title);
+    const acts = el("div", "stu-rail-acts");
+    acts.append(button("btn stu-mini stu-rail-expand", tr("Open Studio", "展开工作室"),
+        () => openStudioTab("board"), tr("Open the full Studio board", "打开完整工作室看板")),
+      button("quiet stu-mini stu-rail-refresh", tr("Refresh", "刷新"),
+        () => { railKey = ""; drawRail(true); pollNow(); }, tr("Refresh the Studio status", "刷新工作室状态")));
+    head.append(acts);
+    if (data.busy) {
+      const b = data.busy;
+      const who = b.auto ? tr("autopilot", "自动运行") : roleName(b.role);
+      const what = b.kind === "review" ? tr(`reviewing ${b.task_id || ""}`, `验收 ${b.task_id || ""}`)
+        : b.kind === "brief" ? tr("briefing", "写简报")
+          : b.kind === "pm" ? tr("looking after git", "处理 git") : tr("replying", "回复中");
+      head.append(el("div", "stu-rail-busy", `${who} · ${busyDetail(b, what)}`));
+    }
+    const chips = el("div", "stu-rail-chips");
+    const chip = (label, onClick, cls = "", titleText = "") =>
+      button(`stu-chip stu-rail-chip${cls ? " " + cls : ""}`, label, onClick, titleText);
+    chips.append(chip(tr(`${running}/${limit} running`, `运行 ${running}/${limit}`),
+      () => openStudioTab("monitor"), running > 0 && running >= limit ? "full" : "",
+      tr("Open the live work panel", "打开实时干活面板")));
+    if (queue) {
+      chips.append(chip(tr(`${queue} queued`, `排队 ${queue}`), () => openStudioTab("board"), "",
+        tr("Open the board", "打开看板")));
+    }
+    if (pending) {
+      chips.append(chip(tr(`${pending} approvals`, `待审批 ${pending}`), () => openStudioTab("approvals"),
+        "warn", tr("Review plans waiting for you", "查看等你审批的计划")));
+    }
+    if (review) {
+      chips.append(chip(tr(`${review} to review`, `待验收 ${review}`), () => openStudioTab("board"), "warn",
+        tr("Open the board", "打开看板")));
+    }
+    if (svUnread) {
+      chips.append(chip(tr(`${svUnread} alerts`, `提醒 ${svUnread}`), () => openStudioTab("supervisor"),
+        "warn", tr("Open the supervisor", "打开监工")));
+    }
+    if (ap.enabled) {
+      chips.append(chip(ap.idle ? tr("autopilot idle", "自动运行空闲") : tr("autopilot working", "自动运行中"),
+        () => openStudioTab("auto"), "auto", tr("Open Autopilot", "打开自动运行")));
+    }
+    if (data.last_error) {
+      chips.append(chip(tr("error", "有错误"), () => openStudioTab("monitor"), "warn", data.last_error));
+    }
+    head.append(chips);
+    host.append(head);
+
+    const roles = el("section", "stu-rail-sec");
+    roles.append(el("h3", "stu-sec-head", tr("Roles", "角色")));
+    const list = el("div", "stu-rail-list");
+    const lead = team.lead || {};
+    list.append(railRow(lead.state === "working" ? "running" : "idle", roleName("lead"),
+      lead.state === "working" ? (lead.doing || tr("working…", "处理中…")) : tr("idle", "空闲"),
+      () => openStudioTab("monitor")));
+    const sec = team.secretary || {};
+    list.append(railRow(sec.state === "working" ? "running" : "idle", roleName("secretary"),
+      sec.state === "working" ? (data.busy && data.busy.kind === "brief"
+        ? tr("writing a brief…", "正在写简报…") : tr("replying in group chat…", "正在回复群聊…"))
+        : `${tr("idle", "空闲")} · ${sec.mode || "minimal"}`, () => openStudioTab("monitor")));
+    const pm = team.pm || {};
+    list.append(railRow(pm.state === "working" ? "running" : "idle", roleName("pm"),
+      pm.state === "working" ? (pm.doing || tr("looking after git…", "处理 git…")) : tr("idle", "空闲"),
+      () => openStudioTab("monitor")));
+    const svc = team.supervisor || {};
+    list.append(railRow(svc.state === "working" ? "running" : "idle", roleName("supervisor"),
+      svc.state === "working" ? (svc.doing || tr("checking…", "巡检中…"))
+        : `${tr("idle", "空闲")} · ${svc.mode || "confirm"}`, () => openStudioTab("supervisor"),
+      svUnread ? el("span", "stu-pill h-warn", String(svUnread)) : null));
+    roles.append(list);
+    host.append(roles);
+
+    const workersSec = el("section", "stu-rail-sec");
+    const wh = el("div", "stu-rail-sec-head");
+    wh.append(el("h3", "stu-sec-head", tr("Workers", "组员")),
+      button("quiet stu-mini", tr("Monitor", "监控"), () => openStudioTab("monitor"),
+        tr("Open the live work panel", "打开实时干活面板")));
+    workersSec.append(wh);
+    const groups = team.groups || [];
+    if (!groups.length) workersSec.append(el("div", "stu-muted", tr("No workers.", "没有组员。")));
+    for (const g of groups) {
+      const gbox = el("div", "stu-rail-group");
+      const gh = el("div", "stu-rail-group-head");
+      const gw = g.workers || [];
+      const gRunning = gw.filter((w) => w.state === "running").length;
+      gh.append(el("span", "stu-rail-name", g.name),
+        el("span", "stu-rail-count", tr(`${gRunning}/${gw.length} working`, `${gRunning}/${gw.length} 运行`)));
+      gbox.append(gh);
+      for (const w of gw) {
+        const row = el("div", "stu-rail-worker");
+        const wtop = el("div", "stu-rail-worker-top");
+        wtop.append(el("span", "stu-dot " + (w.state || "idle")), el("span", "stu-worker-name", w.id),
+          el("span", "stu-worker-state", stateLabel(WORKER_STATES, w.state)));
+        if (w.session) {
+          wtop.append(button("quiet stu-mini stu-rail-open", tr("Session", "会话"),
+            () => openSessionFromPanel(w.session), tr("Open this worker's session", "打开这个组员的会话")));
+        }
+        row.append(wtop);
+        if (w.task) {
+          row.append(button("stu-rail-task", `${w.task.id} · ${w.task.title || ""}`,
+            () => openStudioTab("board"), tr("Open this task on the board", "在看板上打开这个任务")));
+        }
+        gbox.append(row);
+      }
+      workersSec.append(gbox);
+    }
+    host.append(workersSec);
+
+    const group = data.group || [];
+    const chatSec = el("section", "stu-rail-sec");
+    const ch = el("div", "stu-rail-sec-head");
+    ch.append(el("h3", "stu-sec-head", tr("Group chat", "群聊")),
+      button("quiet stu-mini stu-rail-group-open", tr("Open", "打开"), () => openStudioTab("group"),
+        tr("Open the group chat", "打开群聊")));
+    chatSec.append(ch);
+    const last = group[group.length - 1];
+    if (last) {
+      const msg = button("stu-rail-lastmsg", "", () => openStudioTab("group"),
+        tr("Open the group chat", "打开群聊"));
+      const meta = el("div", "stu-rail-lastmsg-meta");
+      meta.append(el("span", "stu-gmsg-from", actorLabel(last.from || "studio")), el("time", "", clock(last.at)));
+      msg.append(meta, el("span", "stu-rail-lastmsg-text", last.text || ""));
+      chatSec.append(msg);
+    } else {
+      chatSec.append(el("div", "stu-muted", tr("No messages yet.", "还没有群聊消息。")));
+    }
+    host.append(chatSec);
+
+    const subs = data.subagents || [];
+    const activeSubs = subs.filter((s) => s.status === "running" || s.status === "queued").length;
+    const det = el("details", "stu-rail-subagents");
+    const sum = el("summary", "stu-rail-sub-sum");
+    sum.append(el("span", "stu-sec-head", tr("Subagents", "子智能体")),
+      el("span", "stu-pill", tr(`${activeSubs} active · ${subs.length}`, `${activeSubs} 进行中 · 共 ${subs.length}`)));
+    det.append(sum);
+    det.open = railSubOpen;
+    det.addEventListener("toggle", () => { railSubOpen = det.open; });
+    if (!subs.length) {
+      det.append(el("div", "stu-muted", tr("None yet: the lead can spawn one to investigate read-only.",
+        "还没有：总负责人可以派出子智能体做只读调查。")));
+    } else {
+      const subList = el("div", "stu-rail-sub-list");
+      for (const sub of [...subs].reverse().slice(0, 8)) {
+        const row = button("stu-rail-sub", "", () => openStudioTab("monitor"));
+        const st = sub.status === "running" ? "running" : sub.status === "done" ? "review"
+          : sub.status === "failed" ? "offline" : "queued";
+        const rtop = el("div", "stu-rail-sub-top");
+        rtop.append(el("span", "stu-dot " + st), el("span", "stu-rail-name", sub.id),
+          el("span", "stu-pill", stateLabel(AGENT_STATES, sub.status)));
+        if (sub.status === "running" && sub.started) {
+          rtop.append(el("span", "stu-rail-meta", roleElapsed(sub.started)));
+        }
+        row.append(rtop, el("div", "stu-rail-sub-goal", sub.goal || ""));
+        const meta = [];
+        if (sub.status === "running") {
+          if (sub.step) meta.push(tr(`step ${sub.step}`, `第 ${sub.step} 步`));
+          const tools = sub.tools || [];
+          if (tools.length) {
+            meta.push(tr(`tools: ${tools.slice(-2).join(" → ")}`, `最近工具：${tools.slice(-2).join(" → ")}`));
+          }
+        } else if (sub.status === "done" && sub.report) {
+          meta.push(railClip(sub.report, 140));
+        }
+        if (meta.length) row.append(el("div", "stu-rail-sub-meta", meta.join(" · ")));
+        subList.append(row);
+      }
+      if (subs.length > 8) {
+        subList.append(button("quiet stu-mini", tr(`View all ${subs.length} in Monitor`,
+          `在监控中查看全部 ${subs.length} 个`), () => openStudioTab("monitor")));
+      }
+      det.append(subList);
+    }
+    host.append(det);
+    body.scrollTop = top;
+  }
+
   function drawBadge() {
     const pending = ((data && data.approvals) || []).length;
     const review = ((data && data.tasks) || []).filter((t) => t.status === "review").length;
@@ -2039,6 +2337,25 @@
       : tr("Studio: a team that plans, assigns and checks work", "工作室：一个替你拆任务、派工、验收的团队");
     nav.title = title;
     badge.setAttribute("aria-label", title);
+    if (ui.headPill) {
+      const c = (data && data.concurrency) || {};
+      const running = Number(c.running || 0), limit = Number(c.limit || 0);
+      const busy = Boolean(data && (data.busy || running > 0
+        || ((data.team || {}).supervisor || {}).state === "working"));
+      ui.headLabel.textContent = tr("Studio", "工作室");
+      ui.headCount.textContent = data ? `${running}/${limit}` : "";
+      ui.headBadge.hidden = !total;
+      ui.headBadge.textContent = total > 99 ? "99+" : String(total);
+      ui.headDot.className = "stu-dot " + (busy ? "running" : total > 0 ? "queued" : "idle");
+      ui.headPill.classList.toggle("attn", total > 0);
+      ui.headPill.classList.toggle("busy", busy);
+      ui.headPill.classList.toggle("auto", Boolean(data && (data.autopilot || {}).enabled));
+      const hint = tr("Show or hide the Studio side panel", "显示或隐藏工作室侧边面板");
+      const detail = parts.length ? tr(`Studio: ${parts.join(", ")}`, `工作室：${parts.join("，")}`) : title;
+      ui.headPill.title = `${detail} · ${hint}`;
+      ui.headPill.setAttribute("aria-label", ui.headPill.title);
+      ui.headPill.setAttribute("aria-pressed", String(railOpen));
+    }
   }
 
   function outward(title, body) {
@@ -2059,6 +2376,16 @@
     const pending = got.approvals || [];
     const svAlerts = sup.alerts || [];
     const keyOf = (a) => `${a.source || "studio"}:${a.id}`;
+    const activity = got.activity || [];
+    const actKey = (a) => `${a.at || 0}|${a.kind || ""}|${a.actor || ""}|${a.task_id || ""}|${a.text || ""}`;
+    const incoming = first ? [] : activity.filter((a) => !knownActivity.has(actKey(a)));
+    knownActivity.clear();
+    for (const a of activity) knownActivity.add(actKey(a));
+    const tasks = got.tasks || [];
+    const turnKey = (t) => `${t.id || ""}|${t.finished_turn || 0}|${t.turn_status || ""}`;
+    const freshTurns = first ? [] : tasks.filter((t) => turnProblem(t) && !knownTurns.has(turnKey(t)));
+    knownTurns.clear();
+    for (const t of tasks) if (turnProblem(t)) knownTurns.add(turnKey(t));
     if (first) {
       for (const a of pending) knownApprovals.add(keyOf(a));
       for (const a of svAlerts) knownAlerts.add(a.id);
@@ -2088,8 +2415,47 @@
         outward(a.urgency === "urgent" ? tr("Supervisor: urgent", "监工：紧急") : tr("Supervisor", "监工"), a.text);
       }
     }
+    if (!first && !svDnd) {
+      for (const t of freshTurns.slice(-2)) {
+        const problem = turnProblem(t);
+        if (!problem) continue;
+        const label = tr(problem[0], problem[1]);
+        const why = railClip(String(t.result || "").split(String.fromCharCode(10))
+          .map((x) => x.trim()).find(Boolean) || "", 160);
+        const head = tr(`${label}: ${t.id} “${t.title || t.id}”`, `${label}：${t.id}「${t.title || t.id}」`);
+        const msg = why ? `${head} — ${why}` : head;
+        toast(msg, [tr("Open", "查看"), () => openStudioTab("board")]);
+        outward(tr(`Studio: ${problem[0].toLowerCase()}`, `工作室：${problem[1]}`), msg);
+      }
+      for (const a of incoming.filter((x) => x.kind === "notify").slice(-3)) {
+        const who = actorLabel(a.actor || "studio");
+        const text = String(a.text || "");
+        toast(tr(`${who}: ${text}`, `${who}：${text}`), [tr("Open", "查看"), () => openStudioTab("feed")]);
+        outward(tr(`${who} · Studio notice`, `${who} · 工作室提醒`), text);
+      }
+      for (const a of incoming.filter((x) => x.kind === "review_stalled").slice(-2)) {
+        const text = String(a.text || "");
+        toast(tr(`Review needs you: ${text}`, `验收需要你处理：${text}`),
+          [tr("Open", "查看"), () => openStudioTab("board")]);
+        outward(tr("Studio: review needs you", "工作室：验收需要你处理"), text);
+      }
+      for (const a of incoming.filter((x) => x.actor === "autopilot"
+        && ["goal_done", "error", "empty"].includes(x.kind)).slice(-2)) {
+        const text = String(a.text || "");
+        if (a.kind === "goal_done") {
+          toast(tr(`Autopilot goal done: ${text}`, `自动运行目标完成：${text}`),
+            [tr("Open", "查看"), () => openStudioTab("auto")]);
+          outward(tr("Studio: Autopilot goal done", "工作室：自动运行目标完成"), text);
+        } else {
+          toast(tr(`Autopilot failed: ${text}`, `自动运行失败：${text}`),
+            [tr("Open", "查看"), () => openStudioTab("auto")]);
+          outward(tr("Studio: Autopilot failed", "工作室：自动运行失败"), text);
+        }
+      }
+    }
     drawBadge();
     if (open) render();
+    if (railOpen) drawRail();
   }
 
   function showTab(id) {
@@ -2169,11 +2535,12 @@
       if (open) drawOffline(err);
     }
     inFlight = false;
-    if (kick) { kick = false; schedule(20); } else schedule(open ? 1200 : 6000);
+    if (kick) { kick = false; schedule(20); } else schedule(open ? 1200 : railOpen ? 1500 : 6000);
   }
 
   function openStudio() {
     if (open) return;
+    if ($("drawer") && !$("drawer").hidden) closeDrawer();     // the full view owns the window
     open = true;
     root.hidden = false;
     main.classList.add("stu-open");
@@ -2193,12 +2560,13 @@
     main.classList.remove("stu-open");
     document.body.classList.remove("stu-open");
     nav.removeAttribute("aria-current");
-    schedule(6000);
+    schedule(railOpen ? 1500 : 6000);
   }
 
   function init() {
     nav.prepend(icon("columns"));
     build();
+    buildHeadPill();
     nav.addEventListener("click", () => (open ? closeStudio() : openStudio()));
     document.addEventListener("click", (event) => {
       if (!open) return;
@@ -2226,9 +2594,11 @@
       event.stopPropagation();
       closeStudio();
     }, true);
-    new MutationObserver(() => { keys = {}; if (open) render(); })
+    new MutationObserver(() => { keys = {}; railKey = ""; if (open) render(); drawRail(true); drawBadge(); })
       .observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
-    window.freehandStudio = { open: openStudio, close: closeStudio, poll: pollNow };
+    window.freehandStudio = { open: openStudio, close: closeStudio, poll: pollNow, openPanel, panelChanged,
+      openTab: openStudioTab };
+    drawBadge();
     schedule(60);
   }
 

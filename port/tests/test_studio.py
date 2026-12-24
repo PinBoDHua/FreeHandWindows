@@ -153,6 +153,8 @@ def test_stop_task_interrupts_the_worker_then_retry_finishes_it(client, tmp_path
         session.set_trust(tmp_path, True)
         sup = client.hub.studio
         client.request("/api/studio/state")
+        assert sup.act({"action": "prefs", "concurrency": 1, "review_retries": 0,
+                        "groups": [{"name": "work-group-1", "workers": 1}]})["ok"] is True
         plan = json.loads(sup._tool_propose({"tasks": [{"title": "Run a long command"}]}))
         assert plan["ok"] is True and plan["pending_approval"]
         assert client.request("/api/studio/act", {"action": "approve", "id": plan["pending_approval"]})[0] == 200
@@ -168,6 +170,9 @@ def test_stop_task_interrupts_the_worker_then_retry_finishes_it(client, tmp_path
             tasks = state_of(client)["tasks"]
             return tasks and tasks[0]["status"] == "review"
         wait_until(review, what="the stopped task in review")
+        wait_until(lambda: any(a["kind"] == "review_note" and "被停止了" in a["text"]
+                               for a in state_of(client)["activity"]),
+                   what="the review of the stopped task")
         assert state_of(client)["tasks"][0]["turn_status"] == "interrupted"
         assert "stopped" in [a["kind"] for a in state_of(client)["activity"]]
 

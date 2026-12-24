@@ -64,3 +64,20 @@ def test_loading_an_old_state_migrates_all_low_roles_to_tuned_defaults(client):
     # an explicit connection/model choice is kept as the person made it
     assert models["lead"]["effort"] == "low" and models["lead"]["model"] == "m-lead"
     assert models["supervisor"]["effort"] == "high"
+
+
+def test_group_chat_uses_the_group_lead_model_strategy(client, tmp_path):
+    sup = client.hub.studio
+    assert sup.act({"action": "prefs", "models": {
+        "group_lead": {"connection": "", "model": "group-model", "effort": "medium"}}})["ok"] is True
+    seen = []
+
+    def fake_run(role, system, content, tools, handler, kind, cancel, on_progress=None):
+        cfg = sup._role_config(role, str(tmp_path))
+        seen.append((role, cfg["model"], cfg["reasoning_effort"]))
+        return "ok", "群聊回复", ""
+
+    sup._llm_run = fake_run
+    sup._run_group_lead("g1", "大家看一下")
+    assert seen == [("group_lead", "group-model", "medium")]
+    assert any(m.get("from") == "lead" and m.get("text") == "群聊回复" for m in sup.state["group"])

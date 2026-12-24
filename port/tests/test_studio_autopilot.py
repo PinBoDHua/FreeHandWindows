@@ -115,8 +115,11 @@ def test_autopilot_upstream_goal_is_auto_approved_merged_and_rotates_iteration(c
             return bool(current) and all(t["status"] == "done" for t in current)
 
         wait_until(done, what="the autopilot task done")
+        wait_until(lambda: any(a["kind"] == "goal_done" for a in state_of(client)["activity"]),
+                   what="the autopilot goal completion")
         wait_until(lambda: len(srv.requests) >= 5, what="all autopilot model turns")
         state = state_of(client)
+        assert state["autopilot"]["active_goal"] == {}
         assert state["iteration"]["id"] == "iter-2" and state["iteration"]["name"] == "迭代 2"
         old_task = next(t for t in state["tasks"] if t["title"] == "Old done task")
         assert old_task["iteration"] == "iter-1"
@@ -131,7 +134,7 @@ def test_autopilot_upstream_goal_is_auto_approved_merged_and_rotates_iteration(c
         assert auto_msgs and auto_msgs[-1]["source"] == "upstream"
         assert "Port a useful upstream fix" in auto_msgs[-1]["text"] and head[:12] in auto_msgs[-1]["text"]
         kinds = [a["kind"] for a in state["activity"] if a.get("actor") == "autopilot"]
-        for kind in ("check", "goal", "iteration", "auto_approved"):
+        for kind in ("check", "goal", "iteration", "auto_approved", "goal_done"):
             assert kind in kinds, kinds
         first = json.dumps(srv.requests[0].get("input"), ensure_ascii=False)
         assert "Port a useful upstream fix" in first and head[:12] in first
@@ -355,3 +358,27 @@ def test_recover_requeues_a_subagent_interrupted_by_a_restart(client):
     fresh._recover()
     restored = fresh.state["subagents"][0]
     assert restored["status"] == "queued" and restored["started"] == 0.0
+
+
+def test_autopilot_empty_plan_and_goal_completion_are_recorded(client):
+    sup = client.hub.studio
+    with sup.lock:
+        sup._autopilot_after_lead_turn_locked("self", [], planned=False)
+    auto = sup.state["settings"]["autopilot"]
+    assert auto["last_result_kind"] == "empty" and "没有提出计划" in auto["last_result"]
+    empty = [a for a in sup.state["activity"] if a["actor"] == "autopilot" and a["kind"] == "empty"]
+    assert empty and empty[-1]["source"] == "self"
+
+    with sup.lock:
+        task = sup._new_task_locked({"title": "Done by autopilot"})
+        task.update({"status": "done", "finished": time.time()})
+        auto.update({"enabled": True, "upstream_enabled": False, "self_enabled": False,
+                     "active_goal": {"source": "self", "started": time.time(),
+                                     "ids": [task["id"]], "created": 1}})
+    sup._autopilot_step()
+    auto = sup.state["settings"]["autopilot"]
+    assert auto["active_goal"] == {}
+    done = [a for a in sup.state["activity"] if a["actor"] == "autopilot" and a["kind"] == "goal_done"]
+    assert len(done) == 1 and "1/1" in done[-1]["text"] and done[-1].get("source") == "self"
+    sup._autopilot_step()
+    assert len([a for a in sup.state["activity"] if a["kind"] == "goal_done"]) == 1

@@ -100,6 +100,7 @@ AUTOPILOT_DEFAULTS: dict[str, Any] = {
     "last_result_at": 0.0,
     "awaiting": "",
     "awaiting_rounds": 0,
+    "active_goal": {},
 }
 
 SYSTEM_LEAD = """You are the lead (总负责人) of a small studio inside Freehand. The person tells you what they want
@@ -882,6 +883,21 @@ class Studio:
             if auto.get("awaiting"):
                 self._autopilot_followup_locked(auto)
                 return
+            active = auto.get("active_goal") if isinstance(auto.get("active_goal"), dict) else {}
+            if active:
+                ids = [str(x) for x in (active.get("ids") or []) if isinstance(x, str)]
+                by_id = {str(t.get("id")): t for t in self.state["tasks"] if t.get("id")}
+                done = sum(1 for tid in ids if (by_id.get(tid) or {}).get("status") == "done")
+                source = str(active.get("source") or "self")
+                created = _int(active.get("created"), len(ids), 0, 10 ** 6)
+                label = "上游同步" if source == "upstream" else "自主迭代"
+                auto["active_goal"] = {}
+                self._autopilot_record_locked(
+                    "goal_done", f"自动运行目标完成（{label}）：{done}/{created} 个任务已完成", source=source)
+                self._save()
+                self.rev += 1
+                self.cond.notify_all()
+                return
             goals_cap = _int(auto.get("goals_per_day"), 4, 0, 50)
             if goals_cap and _int(auto.get("goals_today"), 0, 0, 10 ** 6) >= goals_cap:
                 return
@@ -963,12 +979,9 @@ class Studio:
         if waiting or "spawn_subagent" in tools:
             auto["awaiting"] = auto_source
             return
-        if auto.get("awaiting") == auto_source:
-            auto["awaiting"] = ""
-            auto["awaiting_rounds"] = 0
-            auto["last_result"] = f"自动目标（{auto_source}）没有提出计划"
-            auto["last_result_kind"] = "empty"
-            auto["last_result_at"] = time.time()
+        auto["awaiting"] = ""
+        auto["awaiting_rounds"] = 0
+        self._autopilot_record_locked("empty", f"自动目标（{auto_source}）没有提出计划", source=auto_source)
 
     def _check_upstream(self) -> dict[str, Any]:
         """Read the configured upstream branch head; when it moved past the local baseline, list the new commits."""
@@ -1078,6 +1091,15 @@ class Studio:
                 + prompt +
                 "\n\n要求：先了解当前代码和测试（可以派子智能体去读），只做一个小的、具体、可验证的改进或修复；"
                 "任务里写清修改位置与验证方式，保证相关测试通过；不要推送远端，也不要部署到本机。")
+
+    def _autopilot_note_goal_locked(self, source: str, created: list[dict[str, Any]]) -> None:
+        """Remember which tasks an Autopilot goal created, so its completion can be reported once."""
+        if not source or not created:
+            return
+        auto = self._autopilot_day_locked()
+        auto["active_goal"] = {"source": source, "started": time.time(),
+                               "ids": [str(t.get("id") or "") for t in created if t.get("id")],
+                               "created": len(created)}
 
     def _autopilot_auto_approve_locked(
             self, tasks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]] | None, str]:
@@ -1549,22 +1571,29 @@ class Studio:
             todos = [t for t in tasks if t.get("status") == "todo"]
             todos.sort(key=lambda t: (PRIORITY_RANK.get(str(t.get("priority") or "normal"), 1),
                                       _int(t.get("seq"), 0, 0, 10 ** 9)))
-            workers = [w for w in self._worker_ids() if w not in busy_workers]
+            all_workers = self._worker_ids()
+            known_workers = set(all_workers)
+            workers = [w for w in all_workers if w not in busy_workers]
             picks: list[tuple[dict[str, Any], str]] = []
             for task in todos:
                 if slots <= 0 or not workers:
                     break
                 if self._blocked_by(task, by_id):
                     continue
-                want = str(task.get("assignee") or "")
-                if not want:
+                pinned = str(task.get("assignee") or "")
+                if pinned and pinned in known_workers:
+                    if pinned not in workers:
+                        continue            # the pinned worker is busy (or already picked): wait, never substitute
+                    wid = pinned
+                else:
+                    want = ""
                     # A dependent task prefers the worker that did its dependency (same session/worktree).
                     for dep in reversed(task.get("depends_on") or []):
                         did = str((by_id.get(dep) or {}).get("worker") or "")
                         if did in workers:
                             want = did
                             break
-                wid = want if want in workers else workers[0]
+                    wid = want if want in workers else workers[0]
                 workers.remove(wid)
                 picks.append((task, wid))
                 slots -= 1
@@ -1618,6 +1647,9 @@ class Studio:
             parts += ["", "这个任务依赖的前置任务已经完成（它们的结果在你的工作目录和会话里延续）：", *prev]
         if task.get("detail"):
             parts += ["", str(task["detail"])]
+        note = str(task.get("review_note") or "").strip()
+        if note:
+            parts += ["", f"上一轮的反馈：{note}"]
         parts += ["", "请在当前工作目录完成这个任务。完成后用几句话汇报：做了什么、改了哪些文件、如何验证。",
                   "如果遇到需要人决定的事，不要向用户提问；直接在回复里说明问题并停下，让总负责人判断。"]
         return "\n".join(parts)
@@ -1686,15 +1718,18 @@ class Studio:
     def _tool(self, job: str, name: str, args: dict[str, Any]) -> str:
         fn = {
             "chat": {"propose_tasks": self._tool_propose, "assign_task": self._tool_assign,
-                     "notify_user": self._tool_notify, "spawn_subagent": self._tool_spawn_subagent,
+                     "notify_user": lambda a: self._tool_notify(a, "lead"),
+                     "spawn_subagent": self._tool_spawn_subagent,
                      "update_task": self._tool_update, "delete_task": self._tool_delete,
                      "stop_task": self._tool_stop, "retry_task": self._tool_retry},
             "review": {"accept_task": self._tool_accept, "continue_task": self._tool_continue,
-                       "return_task": self._tool_return, "notify_user": self._tool_notify,
+                       "return_task": self._tool_return,
+                       "notify_user": lambda a: self._tool_notify(a, "lead"),
                        "spawn_subagent": self._tool_spawn_subagent},
-            "secretary": {"add_task": self._tool_sec_add, "notify_user": self._tool_notify},
+            "secretary": {"add_task": self._tool_sec_add,
+                          "notify_user": lambda a: self._tool_notify(a, "secretary")},
             "pm": {"commit_worktree": self._tool_commit, "merge_task": self._tool_merge,
-                   "notify_user": self._tool_notify},
+                   "notify_user": lambda a: self._tool_notify(a, "pm")},
         }.get(job, {}).get(name)
         if fn is None:
             return json.dumps({"ok": False, "error": f"unknown tool {name}"}, ensure_ascii=False)
@@ -1710,6 +1745,7 @@ class Studio:
                  on_progress: Any = None) -> tuple[str, str, str]:
         """One model turn for a studio role (lead/secretary), through the person's own providers and credentials."""
         agent: Agent | None = None
+        track = role != "subagent"              # subagents run in their own threads; they must not touch the main turn
         try:
             with tempfile.TemporaryDirectory(prefix="freehand-studio-") as td:
                 root = Path(td) / "request"
@@ -1721,7 +1757,8 @@ class Studio:
                 agent.log_to_stderr = False
                 agent.start()
                 with self.lock:
-                    self._current_agent = agent
+                    if track:
+                        self._current_agent = agent
                     self._model_cache[role] = (time.time(), str(cfg.get("model") or ""))
                 if cancel.is_set() or self._stop.is_set():
                     return "cancelled", "", ""
@@ -1734,7 +1771,8 @@ class Studio:
                 for step in range(steps):
                     if cancel.is_set() or self._stop.is_set():
                         return "cancelled", "", ""
-                    self._progress(step=step + 1, tools=list(called))
+                    if track:
+                        self._progress(step=step + 1, tools=list(called))
                     if on_progress is not None:
                         with contextlib.suppress(Exception):
                             on_progress(step + 1, list(called))
@@ -1752,7 +1790,8 @@ class Studio:
                             return "cancelled", "", ""
                         name = str(call.get("name") or "")
                         called.append(name)
-                        self._progress(tools=list(called))
+                        if track:
+                            self._progress(tools=list(called))
                         if on_progress is not None:
                             with contextlib.suppress(Exception):
                                 on_progress(step + 1, list(called))
@@ -1781,7 +1820,8 @@ class Studio:
         finally:
             meta = agent.meta if agent is not None else None
             with self.lock:
-                self._current_agent = None
+                if track:
+                    self._current_agent = None
                 if meta is not None:
                     self._add_usage_locked(meta)
 
@@ -1822,7 +1862,7 @@ class Studio:
             self.current = {"kind": "group_lead", "role": "lead", "since": time.time(), "step": 0, "tools": []}
             self._cancel_current = cancel = threading.Event()
             self._bump()
-        status, reply, error = self._llm_run("lead", SYSTEM_LEAD, content, LEAD_TOOLS,
+        status, reply, error = self._llm_run("group_lead", SYSTEM_LEAD, content, LEAD_TOOLS,
                                              lambda n, a: self._tool("chat", n, a), "group_lead", cancel)
         settings = session.load_settings()
         with self.lock:
@@ -1885,6 +1925,12 @@ class Studio:
                         self._task_event_locked(task, "review_retry", f"自动再验收（第 {tries + 1} 次）")
                         self._activity_locked("studio", "review_retry",
                                               f"{task_id} 还没结论，自动再验收（第 {tries + 1} 次）", task_id=task_id)
+                    else:
+                        reason = error if status == "error" else ((reply or "").strip()
+                                                                   or "总负责人没有给出结论")
+                        self._task_event_locked(task, "review_stalled", _clip(reason, 260))
+                        self._activity_locked("lead", "review_stalled",
+                                              f"{task_id} 验收需要你处理：{_clip(reason, 200)}", task_id=task_id)
             self._save()
             self._bump()
 
@@ -2225,6 +2271,7 @@ class Studio:
             if auto_source:
                 auto_created, auto_deferred = self._autopilot_auto_approve_locked(tasks)
                 if auto_created is not None:
+                    self._autopilot_note_goal_locked(auto_source, auto_created)
                     if self.current is not None:
                         self.current["planned"] = True
                     self._save()
@@ -2241,6 +2288,7 @@ class Studio:
                 if auto_source:
                     auto = self._autopilot_day_locked()
                     auto["tasks_today"] = _int(auto.get("tasks_today"), 0, 0, 10 ** 6) + len(created)
+                    self._autopilot_note_goal_locked(auto_source, created)
                 self._activity_locked("lead", "plan", _t(
                     settings, f"Created {len(created)} tasks: " + "; ".join(c["title"] for c in created[:4]),
                     f"新建 {len(created)} 个任务：" + "；".join(c["title"] for c in created[:4])))
@@ -2251,7 +2299,7 @@ class Studio:
                 self.cond.notify_all()
                 return json.dumps({"ok": True, "created": [c["id"] for c in created]}, ensure_ascii=False)
             approval = {"id": f"ap-{self.state['next_approval']}", "at": time.time(), "kind": "plan",
-                        "tasks": tasks, "note": note, "status": "pending"}
+                        "tasks": tasks, "note": note, "status": "pending", "auto_source": auto_source}
             self.state["next_approval"] += 1
             self.state["approvals"].append(approval)
             self.state["approvals"] = self.state["approvals"][-APPROVALS_KEEP:]
@@ -2334,11 +2382,11 @@ class Studio:
             self.cond.notify_all()
         return json.dumps({"ok": True, "into": result.get("into"), "branch": branch}, ensure_ascii=False)
 
-    def _tool_notify(self, args: dict[str, Any]) -> str:
+    def _tool_notify(self, args: dict[str, Any], actor: str = "lead") -> str:
         text = " ".join(str(args.get("text") or "").split())[:500]
         if not text:
             raise ValueError("text is required")
-        self._activity("lead", "notify", text)
+        self._activity(actor, "notify", text)
         return json.dumps({"ok": True}, ensure_ascii=False)
 
     def _tool_update(self, args: dict[str, Any]) -> str:
@@ -3100,6 +3148,8 @@ class Studio:
                 return {"ok": True, "status": "denied"}
             ap["status"] = "approved"
             created = self._create_plan_locked([t for t in (ap.get("tasks") or []) if isinstance(t, dict)])
+            if ap.get("auto_source"):
+                self._autopilot_note_goal_locked(str(ap.get("auto_source")), created)
             self._activity_locked("user", "approved", _t(
                 settings, f"Approved plan {ap['id']}: {len(created)} tasks created",
                 f"批准计划 {ap['id']}：新建 {len(created)} 个任务"))

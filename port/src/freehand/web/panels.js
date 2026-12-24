@@ -41,7 +41,8 @@
     const panelOpen = !$("drawer").hidden;
     panelToggle.disabled = false;
     panelToggle.title = `${panelOpen ? tr("Hide the side panel", "隐藏侧边面板")
-      : tr("Show the side panel: changes, files, Git, preview", "显示侧边面板：改动、文件、Git、预览")} (${MOD}${ALT}B)`;
+      : tr("Show the side panel: changes, files, Git, preview, Studio",
+        "显示侧边面板：改动、文件、Git、预览、工作室")} (${MOD}${ALT}B)`;
     panelToggle.setAttribute("aria-label", panelToggle.title);
     panelToggle.setAttribute("aria-pressed", String(panelOpen));
     const terminalLabel = document.querySelector(".workspace-overview .overview-terminal .menu-label");
@@ -451,7 +452,7 @@
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
   const TABS = [["changes", "Changes", "改动"], ["files", "Files", "文件"], ["git", "Git", "Git"],
-    ["preview", "Preview", "预览"]];
+    ["preview", "Preview", "预览"], ["studio", "Studio", "工作室"]];
   // in the panel's header, in its title's place: the tab says what the panel shows
   const tabs = el("nav", "drawer-tabs");
   tabs.setAttribute("aria-label", tr("Side panel", "侧边面板"));
@@ -464,6 +465,7 @@
   function openPanel(key) {
     if (!TABS.some(([tab]) => tab === key) || (key === "changes" && !view.session)) key = "files";
     keep("freehand.panelTab", key);
+    if (key === "studio") return window.freehandStudio?.openPanel?.();
     if (key === "changes") return guard(showChanges)();
     return window.freehandWorkbench.open(key);
   }
@@ -474,6 +476,7 @@
     tabs.hidden = !TABS.some(([key]) => key === active);
     back.hidden = kind !== "files";
     $("drawer").classList.toggle("tabbed", !tabs.hidden);
+    window.freehandStudio?.panelChanged?.(kind === "studio");
     if (active === "tasks") $("inbox").setAttribute("aria-current", "page");
     else $("inbox").removeAttribute("aria-current");
     tabs.replaceChildren(...TABS.map(([key, en, cn]) => {
@@ -492,7 +495,7 @@
     // changes only in a conversation; else what this conversation changed, if anything, or its files
     const sid = view.session, saved = recall("freehand.panelTab", null);
     const shows = { changes: Boolean(sid), files: true, git: Boolean(summary?.repo),
-      preview: Boolean(sid && recall("freehand.previewURLs", {})[sid]) };
+      preview: Boolean(sid && recall("freehand.previewURLs", {})[sid]), studio: true };
     openPanel(saved && shows[saved] ? saved : sid && view.changes?.files?.length ? "changes" : "files");
   }
   panelToggle.addEventListener("click", togglePanel);

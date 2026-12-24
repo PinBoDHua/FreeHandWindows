@@ -4614,7 +4614,7 @@ function clearSession(loading = false, folderTarget = null) {
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
   setWorking(false);
-  closeDrawer();
+  if (view.drawer !== "studio") closeDrawer();      // the Studio panel stays across conversations
   if (location.hash) history.pushState(null, "", location.pathname);
   log.replaceChildren(welcome());
   toBottom();
@@ -4692,7 +4692,7 @@ async function openSession(id, carry = false, focus = true) {
   const switching = view.session !== id;
   if (switching) {
     hideCuaPreview();
-    closeDrawer();
+    if (view.drawer !== "studio") closeDrawer();    // Studio is global; the other tabs belong to the old session
     if (carry) {
       const from = draftKey();
       delete drafts[from];

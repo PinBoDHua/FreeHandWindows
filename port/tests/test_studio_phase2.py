@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 
 import pytest
 
@@ -261,3 +262,60 @@ def test_edit_task_and_automatic_review_retry(client, tmp_path, monkeypatch):
         assert "edited" in [a["kind"] for a in state_of(client)["activity"]]
     finally:
         srv.close()
+
+
+def test_subagent_does_not_overwrite_the_main_turn_progress_or_stop_target(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    gate = threading.Event()
+    counts = {"lead": 0, "sub": 0}
+
+    def route(body):
+        ins = str(body.get("instructions") or "")
+        if "You are a subagent" in ins:
+            counts["sub"] += 1
+            if counts["sub"] == 1:
+                return [call("list_files", 1, pattern="*.py")]
+            if counts["sub"] == 2:
+                return [call("finish", 2, report="found things")]
+            return [say("sub done")]
+        if "The person tells you" in ins:
+            counts["lead"] += 1
+            if counts["lead"] == 1:
+                return [call("spawn_subagent", 1, goal="look around"), say("spawned")]
+            gate.wait(20)
+            return [say("lead done")]
+        return [say("unexpected")]
+
+    srv = FakeResponses([route] * 20)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        assert client.request("/api/studio/chat", {"text": "investigate"})[0] == 200
+        wait_until(lambda: any(s["status"] == "done" for s in state_of(client)["subagents"]),
+                   what="the subagent report while the lead is still mid-turn")
+        with sup.lock:
+            current = dict(sup.current or {})
+            tracked = sup._current_agent
+        assert current.get("kind") == "chat" and current.get("role") == "lead", current
+        assert current.get("step") == 2 and current.get("tools") == ["spawn_subagent"], current
+        assert tracked is not None, "stop_current() would cancel nothing while the lead is mid-turn"
+        gate.set()
+        wait_until(lambda: any(m.get("role") == "lead" and m.get("text") == "lead done"
+                               for m in state_of(client)["chat"]), what="the lead's reply")
+    finally:
+        gate.set()
+        srv.close()
+
+
+def test_notify_user_keeps_the_role_that_called_it(client):
+    sup = client.hub.studio
+    for job, text in (("chat", "lead note"), ("review", "review note"),
+                      ("secretary", "secretary note"), ("pm", "pm note")):
+        result = json.loads(sup._tool(job, "notify_user", {"text": text}))
+        assert result["ok"] is True
+    found = {(a["actor"], a["text"]) for a in sup.state["activity"] if a["kind"] == "notify"}
+    expected = {("lead", "lead note"), ("lead", "review note"),
+                ("secretary", "secretary note"), ("pm", "pm note")}
+    assert expected <= found, found

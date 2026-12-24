@@ -329,3 +329,123 @@ def test_propose_rejects_non_integer_after_index(client):
     assert sup.act({"action": "prefs", "plan_approval": False})["ok"] is True
     ok = json.loads(sup._tool_propose({"tasks": [{"title": "A"}, {"title": "B", "after": [0]}]}))
     assert ok["ok"] is True and ok["created"] == ["T1", "T2"]
+
+
+def test_pinned_worker_is_not_bypassed_while_busy(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    gate = threading.Event()
+
+    def on_worker(tid, text, seen):
+        if tid == "T1":
+            gate.wait(20)
+
+    route, _, _ = router({"T1": "T1 done.", "T2": "T2 done."}, on_worker=on_worker)
+    srv = FakeResponses([route] * 16)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        assert sup.act({"action": "prefs", "plan_approval": False, "concurrency": 2,
+                        "groups": [{"name": "work-group-1", "workers": 1},
+                                   {"name": "work-group-2", "workers": 1}]})["ok"] is True
+        first = client.request("/api/studio/act", {"action": "add_task", "title": "Pinned one",
+                                                   "assignee": "worker-1-1"})[1]["id"]
+        wait_until(lambda: any(t["id"] == first and t["status"] == "doing" and t["worker"] == "worker-1-1"
+                               for t in state_of(client)["tasks"]), what="T1 running on the pinned worker")
+        second = client.request("/api/studio/act", {"action": "add_task", "title": "Pinned two",
+                                                    "assignee": "worker-1-1"})[1]["id"]
+        time.sleep(0.3)
+        waiting = next(t for t in state_of(client)["tasks"] if t["id"] == second)
+        assert waiting["assignee"] == "worker-1-1"
+        assert waiting["status"] == "todo" and not waiting["worker"], waiting
+        gate.set()
+        wait_until(lambda: len(state_of(client)["tasks"]) == 2
+                   and all(t["status"] == "done" for t in state_of(client)["tasks"]),
+                   what="both pinned tasks done")
+        tasks = {t["id"]: t for t in state_of(client)["tasks"]}
+        assert tasks[first]["worker"] == "worker-1-1" and tasks[second]["worker"] == "worker-1-1"
+        dispatched = [a["task_id"] for a in state_of(client)["activity"] if a["kind"] == "dispatched"]
+        assert dispatched == [first, second], dispatched
+    finally:
+        gate.set()
+        srv.close()
+
+
+def test_return_task_reason_reaches_the_next_worker_prompt(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    worker_prompts, reviews = [], []
+
+    def route(body):
+        raw = json.dumps(body, ensure_ascii=False)
+        ins = str(body.get("instructions") or "")
+        if "decide whether the task is done" in ins:
+            if "function_call_output" in raw:
+                return [say("已回复。")]
+            reviews.append(raw)
+            if len(reviews) == 1:
+                return [call("return_task", 1, task_id="T1", reason="请补充边界测试"), say("退回修改。")]
+            return [call("accept_task", 1, task_id="T1", summary="补上了测试"), say("通过。")]
+        text = request_text(body)
+        match = re.search(r"\[工作室任务 (T\d+)\]", text)
+        assert match and match.group(1) == "T1", text
+        worker_prompts.append(text)
+        return [say(f"worker reply {len(worker_prompts)}")]
+
+    srv = FakeResponses([route] * 16)
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        assert sup.act({"action": "prefs", "plan_approval": False, "concurrency": 1,
+                        "groups": [{"name": "work-group-1", "workers": 1}], "review_retries": 0})["ok"] is True
+        added = client.request("/api/studio/act", {"action": "add_task", "title": "Fix the edge"})[1]
+        assert added["id"] == "T1"
+
+        def done():
+            tasks = state_of(client)["tasks"]
+            return bool(tasks) and tasks[0]["status"] == "done"
+
+        wait_until(done, what="T1 returned, redone and accepted")
+        state = state_of(client)
+        task = state["tasks"][0]
+        assert task["review_note"] == "补上了测试"
+        assert len(worker_prompts) == 2
+        assert "请补充边界测试" in worker_prompts[1]
+        kinds = [e["kind"] for e in task["events"]]
+        for kind in ("returned", "dispatched", "turn_finished", "accepted"):
+            assert kind in kinds, kinds
+        assert any(a["kind"] == "returned" and a["actor"] == "lead" for a in state["activity"])
+        wait_until(lambda: state_of(client)["busy"] is None, what="all model turns finished")
+    finally:
+        srv.close()
+
+
+def test_review_without_a_verdict_records_review_stalled(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    srv = FakeResponses([[say("did the work")], [say("再看看，没结论")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        assert sup.act({"action": "prefs", "plan_approval": False, "concurrency": 1,
+                        "groups": [{"name": "work-group-1", "workers": 1}],
+                        "review_retries": 0})["ok"] is True
+        added = client.request("/api/studio/act", {"action": "add_task", "title": "No verdict"})[1]
+
+        def stalled():
+            state = state_of(client)
+            return state["tasks"][0]["status"] == "review" and any(
+                a["kind"] == "review_stalled" for a in state["activity"])
+
+        wait_until(stalled, what="the review stalled activity")
+        state = state_of(client)
+        task = state["tasks"][0]
+        assert task["review_pending"] is False and task["review_tries"] == 0
+        act = [a for a in state["activity"] if a["kind"] == "review_stalled"][-1]
+        assert act["task_id"] == added["id"] and "再看看" in act["text"]
+        assert "review_stalled" in [e["kind"] for e in task["events"]]
+    finally:
+        srv.close()

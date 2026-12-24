@@ -44,14 +44,17 @@ def press_enter(page):
                                          "windowsVirtualKeyCode": 13})
 
 
-def assert_three_header_controls(page):
+def assert_header_controls(page):
     assert page.eval("(() => {const buttons = [...document.querySelectorAll('.head-tools button')]; "
                      "const boxes = buttons.map(b => b.getBoundingClientRect()); "
-                     "return buttons.length === 3 && buttons.every(b => b.checkVisibility()) "
-                     "&& !buttons[0].textContent && buttons[1].textContent === 'Workspace' && !buttons[2].textContent "
+                     "return buttons.length === 4 && buttons.every(b => b.checkVisibility()) "
+                     "&& buttons[0].classList.contains('stu-head-pill') && buttons[1].id === 'more' "
+                     "&& buttons[2].classList.contains('workspace-menu') "
+                     "&& buttons[3].classList.contains('panel-toggle') "
+                     "&& buttons[2].textContent.trim() === 'Workspace' "
                      "&& boxes.every(b => b.height === 30 && b.top === boxes[0].top) "
-                     "&& boxes[1].left - boxes[0].right === boxes[2].left - boxes[1].right "
-                     "&& boxes[2].right <= innerWidth && $('title').getBoundingClientRect().right <= boxes[0].left})()")
+                     "&& boxes.every((b, i) => i === 0 || Math.abs((b.left - boxes[i - 1].right) - 4) < 0.01) "
+                     "&& boxes[3].right <= innerWidth && $('title').getBoundingClientRect().right <= boxes[0].left})()")
 
 
 def test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened(client, chrome_page):
@@ -226,7 +229,7 @@ def test_settings_dismisses_only_a_complete_backdrop_click(client, chrome_page):
     assert not chrome_page.exceptions
 
 
-def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrome_page):
+def test_header_controls_align_with_and_without_a_project(client, chrome_page):
     project = wb.create(client)
     conversation = wb.create(client, True)
     start(chrome_page, client, project)
@@ -235,7 +238,7 @@ def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrom
         chrome_page.eval("setChanges({files:[{path:'example.txt'}], label:'Current turn'})")
         for width, height in [(1440, 900), (800, 700), (390, 700), (320, 620)]:
             chrome_page.set_viewport(width, height)
-            assert_three_header_controls(chrome_page)
+            assert_header_controls(chrome_page)
         workspace_menu(chrome_page)
         assert chrome_page.eval("document.querySelector('.overview-changes .overview-hint').textContent") == "1 file"
         menu_item(chrome_page, "Terminal")
@@ -246,10 +249,10 @@ def test_header_has_three_aligned_icons_with_and_without_a_project(client, chrom
         chrome_page.set_viewport(1440, 900)
         chrome_page.eval("document.querySelector('.panel-toggle').click()")
         chrome_page.wait_for("!$('drawer').hidden")
-        assert_three_header_controls(chrome_page)
+        assert_header_controls(chrome_page)
         assert chrome_page.eval("document.querySelector('.panel-toggle').getAttribute('aria-pressed')") == "true"
         chrome_page.eval("document.querySelector('.panel-toggle').click(); clearSession()")
-        assert_three_header_controls(chrome_page)
+        assert_header_controls(chrome_page)
         assert chrome_page.eval("$('more').disabled && view.changes === null")
         if sid == project:
             chrome_page.eval("keep('freehand.panelTab', 'changes'); document.querySelector('.panel-toggle').click()")
