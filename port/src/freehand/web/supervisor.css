@@ -159,3 +159,63 @@ main.sup-open > :not(#supervisor-view) { display: none !important; }
 @media (prefers-reduced-motion: reduce) {
   #supervisor-view *, #supervisor .badge { animation: none !important; }
 }
+
+/* ---- v2: mode control, settings, approvals, filters, feed ---- */
+.sup-seg { display: inline-flex; border: 1px solid var(--hair); border-radius: 9px; overflow: hidden;
+  background: var(--raised); }
+.sup-seg button { border: none; background: none; padding: 4px 9px; font: inherit; font-size: 12px;
+  color: var(--muted); cursor: pointer; }
+.sup-seg button + button { border-left: 1px solid var(--hair); }
+.sup-seg button:hover { background: var(--hover); color: var(--ink); }
+.sup-seg button[aria-pressed="true"] { background: var(--selected); color: var(--ink); font-weight: 600; }
+.sup-seg button:focus-visible { outline: none; box-shadow: var(--ring); }
+.sup-gear .i { width: 16px; height: 16px; }
+.sup-state.warn { color: var(--amber); }
+
+.sup-settings { position: absolute; top: 58px; right: 18px; z-index: 8; width: min(430px, calc(100% - 32px));
+  display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--hair);
+  border-radius: 14px; background: var(--raised); box-shadow: var(--shadow); font-size: 13px; }
+.sup-settings[hidden] { display: none; }
+.sup-set-title { font-size: 12px; font-weight: 600; color: var(--faint); }
+.sup-set-row { display: flex; align-items: center; gap: 12px; }
+.sup-set-label { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sup-set-hint { font-size: 11.5px; color: var(--muted); }
+.sup-select, .sup-input-num { font: inherit; font-size: 12.5px; color: var(--soft); background: var(--bg);
+  border: 1px solid var(--hair); border-radius: 8px; padding: 4px 7px; max-width: 235px; }
+.sup-input-num { width: 90px; }
+.sup-select:focus-visible, .sup-input-num:focus-visible { outline: none; box-shadow: var(--ring); }
+.sup-checks { display: flex; flex-direction: column; gap: 6px; }
+.sup-usage { font-size: 12px; color: var(--muted); border-top: 1px solid var(--hair); padding-top: 8px; }
+
+.sup-approval { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px 10px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--violet) 55%, var(--hair));
+  background: color-mix(in srgb, var(--violet) 8%, var(--raised)); }
+.sup-approval-top { display: flex; align-items: center; gap: 8px; }
+.sup-approval-time { font-size: 11.5px; color: var(--muted); }
+.sup-approval-text { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; white-space: pre-wrap; }
+
+.sup-alert-acts { display: flex; flex-direction: column; gap: 2px; flex: none; }
+.sup-alert.snoozed { opacity: .7; }
+
+.sup-find { display: flex; flex-direction: column; gap: 6px; }
+.sup-search { width: 100%; font: inherit; font-size: 12.5px; color: var(--ink); background: var(--raised);
+  border: 1px solid var(--hair); border-radius: 8px; padding: 5px 9px; }
+.sup-search:focus { outline: none; border-color: var(--muted); box-shadow: var(--ring); }
+.sup-filters { display: flex; flex-wrap: wrap; gap: 5px; }
+.sup-chip { font: inherit; font-size: 11.5px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--hair);
+  background: var(--raised); color: var(--muted); cursor: pointer; }
+.sup-chip:hover { color: var(--ink); background: var(--hover); }
+.sup-chip[aria-pressed="true"] { background: var(--selected); color: var(--ink); border-color: transparent;
+  font-weight: 600; }
+.sup-chip:focus-visible { outline: none; box-shadow: var(--ring); }
+
+.sup-feed-row { display: flex; gap: 7px; align-items: baseline; font-size: 12px; color: var(--soft);
+  overflow-wrap: anywhere; }
+.sup-feed-row time { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
+.sup-feed-row b { flex: none; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.sup-feed-row.assess b { color: var(--violet); }
+
+.sup-card-files { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.sup-card-mode { font: inherit; font-size: 11.5px; color: var(--soft); background: var(--bg);
+  border: 1px solid var(--hair); border-radius: 7px; padding: 2px 5px; max-width: 150px; }
+.sup-pill.stale { opacity: .6; border: 1px dashed currentColor; background: none; }

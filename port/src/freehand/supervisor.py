@@ -20,17 +20,20 @@ in the actions log the panel shows. The conversation, watches, judgements, alert
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import re
 import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
-from freehand import session
+from freehand import connections, session
 from freehand.control import ControlError, history
+from freehand.runtime import providers
 from freehand.runtime.agent import Agent, Cancelled, ModelError
 from freehand.runtime.compaction import SummaryRequest
 
@@ -50,6 +53,14 @@ SID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 HEALTH = ("working", "ok", "done", "needs_user", "stuck", "off_track", "error")
 ATTENTION = ("needs_user", "stuck", "off_track", "error")
 URGENCY = ("info", "attention", "urgent")
+MODES = ("readonly", "confirm", "auto")      # what the supervisor may do to a session without the person
+FAILED_STATUSES = ("error", "interrupted", "stopped_usage_limit", "context_full", "stopped_max_turns",
+                   "stopped_refusal", "stopped_max_cost")
+APPROVALS_KEEP = 40
+APPROVAL_TTL_S = 3600.0                      # a pending request older than this expires
+ACTIVITY_KEEP = 40                           # live events kept per listened session
+CHANGES_TTL_S = 15.0
+USAGE_KEEP_DAYS = 14
 
 SYSTEM_PROMPT = """You are the Supervisor (监工) inside Freehand: a second model that watches the person's other
 Freehand sessions on this machine in real time, keeps them on track and acts for the person when asked.
@@ -91,6 +102,15 @@ You are called in two ways.
    watch_session with a precise instruction; confirm what you set up and what you will do. When they ask you to
    do something to a session (send a message, stop it, answer a question), do it with the tools and report the
    result. If they ask about progress, read the session (read_session) before answering; never invent state.
+
+## What you may do to a session
+The person sets a permission mode (global, and optionally per session):
+- "readonly": you never act on a session. send_to_session, interrupt_session and answer_session_question are
+  refused; call notify_user with what you recommend instead.
+- "confirm": those tools queue the action as a request; the person sees it in the panel and it runs only if they
+  approve. The tool result says pending_confirmation; tell the person what you asked for and why.
+- "auto": actions run at once when a watch instruction or the person's request authorises them.
+The mode is listed in your snapshot. Never try to work around a refused action.
 
 ## Tools
 - list_sessions: every session with its live state, health and watch.
@@ -158,7 +178,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"type": "function", "name": "send_to_session",
      "description": "Send a message to a session as the person. mode 'steer' (default) injects it into the running "
                     "turn, or starts a new turn when the session is idle; 'queue' runs it after the current turn. "
-                    "Use only when the person asked you to act or a watch instruction authorises it.",
+                    "Use only when the person asked you to act or a watch instruction authorises it. In the "
+                    "confirm permission mode it waits for the person's approval.",
      "parameters": {"type": "object", "properties": {
          "session_id": {"type": "string"}, "text": {"type": "string"},
          "mode": {"type": "string", "enum": ["steer", "queue"]}},
@@ -166,14 +187,15 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"type": "function", "name": "interrupt_session",
      "description": "Stop the running turn of a session (as if the person pressed Stop). Use only when the person "
                     "asked you to, or a watch instruction clearly authorises it (the session is stuck or doing "
-                    "something destructive).",
+                    "something destructive). In the confirm permission mode it waits for the person's approval.",
      "parameters": {"type": "object", "properties": {"session_id": {"type": "string"}},
                     "required": ["session_id"], "additionalProperties": False}},
     {"type": "function", "name": "answer_session_question",
      "description": "Answer a pending request_user_input question of a session on the person's behalf: one answer "
                     "string per question, or skip=true to decline. Only when the person asked you to answer or a "
                     "watch instruction authorises it, and only when the choice is clearly what the person would "
-                    "want; otherwise call notify_user and let them decide.",
+                    "want; otherwise call notify_user and let them decide. In the confirm permission mode it waits "
+                    "for the person's approval.",
      "parameters": {"type": "object", "properties": {
          "session_id": {"type": "string"}, "question_id": {"type": "string"},
          "answers": {"type": "array", "items": {"type": "string"},
@@ -245,6 +267,19 @@ def _turn_summary(row: dict[str, Any]) -> str:
     return _clip(str(row.get("summary") or ""), 400)
 
 
+def _questions_text(qs: Any) -> str:
+    parts: list[str] = []
+    for q in qs if isinstance(qs, list) else []:
+        if not isinstance(q, dict):
+            continue
+        for item in q.get("questions") or []:
+            if not isinstance(item, dict):
+                continue
+            opts = f" options: {' / '.join(str(o) for o in item['options'])}" if item.get("options") else ""
+            parts.append(f"[{q.get('id')}] {item.get('title')}{opts}")
+    return " | ".join(parts)
+
+
 def _brief_from_row(row: dict[str, Any]) -> dict[str, Any]:
     doing = row.get("doing") if isinstance(row.get("doing"), dict) else None
     return {
@@ -261,6 +296,7 @@ def _brief_from_row(row: dict[str, Any]) -> dict[str, Any]:
         "turns": _int(row.get("calls"), 0, 0, 10**9), "turn_summary": _turn_summary(row),
         "questions": [], "queued": [], "retry": False, "elsewhere": False, "stopping": False,
         "context_tokens": 0, "context_window": 0, "context_share": 0.0,
+        "project_path": "", "workdir": "", "files": [],
     }
 
 
@@ -333,11 +369,23 @@ class Supervisor:
         self.last_turn_at = 0.0
         self._model_cache: tuple[float, str] = (0.0, "")
         self.monitor_since = 0.0
+        self._listen_lock = threading.Lock()
+        self.listeners: dict[str, Any] = {}
+        self.listen_loaded: dict[str, Any] = {}
+        self.activity: dict[str, deque] = {}
+        self.last_changes: dict[str, dict[str, Any]] = {}
+        self.turn_end_at: dict[str, float] = {}
+        self.overlap_noted: set[str] = set()
+        self.failure_noted: dict[str, float] = {}
+        self._budget_noted = ""
 
     # ---- state file --------------------------------------------------------------------------------------------- #
     def _default_state(self) -> dict[str, Any]:
-        return {"version": 1, "prefs": {"auto": True, "interval_s": DEFAULT_INTERVAL_S},
-                "chat": [], "watches": {}, "assessments": {}, "alerts": [], "actions": []}
+        return {"version": 2,
+                "prefs": {"auto": True, "interval_s": DEFAULT_INTERVAL_S, "mode": "confirm", "connection": "",
+                          "model": "", "effort": "low", "budget_usd": 0.0, "dnd": False, "sound": True},
+                "chat": [], "watches": {}, "assessments": {}, "alerts": [], "actions": [],
+                "session_modes": {}, "approvals": [], "usage": {"by_day": {}}}
 
     def _load(self) -> dict[str, Any]:
         state = self._default_state()
@@ -351,7 +399,21 @@ class Supervisor:
         if isinstance(prefs.get("auto"), bool):
             state["prefs"]["auto"] = prefs["auto"]
         state["prefs"]["interval_s"] = _interval(prefs.get("interval_s", DEFAULT_INTERVAL_S))
-        for key in ("chat", "alerts", "actions"):
+        if prefs.get("mode") in MODES:
+            state["prefs"]["mode"] = prefs["mode"]
+        for key in ("connection", "model"):
+            if isinstance(prefs.get(key), str):
+                state["prefs"][key] = prefs[key][:200]
+        if prefs.get("effort") in ("low", "medium", "high"):
+            state["prefs"]["effort"] = prefs["effort"]
+        try:
+            state["prefs"]["budget_usd"] = max(0.0, min(10000.0, float(prefs.get("budget_usd") or 0.0)))
+        except (TypeError, ValueError):
+            pass
+        for key in ("dnd", "sound"):
+            if isinstance(prefs.get(key), bool):
+                state["prefs"][key] = prefs[key]
+        for key in ("chat", "alerts", "actions", "approvals"):
             items = data.get(key)
             if isinstance(items, list):
                 state[key] = [x for x in items if isinstance(x, dict) and isinstance(x.get("text"), str)][-200:]
@@ -360,6 +422,13 @@ class Supervisor:
             if isinstance(items, dict):
                 state[key] = {k: v for k, v in items.items()
                               if isinstance(k, str) and SID_RE.fullmatch(k) and isinstance(v, dict)}
+        modes = data.get("session_modes")
+        if isinstance(modes, dict):
+            state["session_modes"] = {k: v for k, v in modes.items()
+                                      if isinstance(k, str) and SID_RE.fullmatch(k) and v in MODES}
+        usage = data.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("by_day"), dict):
+            state["usage"] = {"by_day": {str(k): v for k, v in usage["by_day"].items() if isinstance(v, dict)}}
         return state
 
     def _save(self) -> None:
@@ -389,9 +458,100 @@ class Supervisor:
         with self.lock:
             agent = self._current_agent
             self.cond.notify_all()
+        for sid in list(self.listen_loaded):
+            self._detach_listener(sid)
         if agent is not None:
             with contextlib.suppress(Exception):
                 agent.cancel()
+
+    # ---- permission modes ------------------------------------------------------------------------------------- #
+    def mode_for(self, sid: str = "") -> str:
+        with self.lock:
+            return self.state["session_modes"].get(sid) or self.state["prefs"]["mode"]
+
+    # ---- live events from the sessions being watched or worked on --------------------------------------------- #
+    def _attach_listener(self, c: Any) -> None:
+        sid = c.dir.name
+        with self._listen_lock:
+            if sid in self.listeners:
+                self.listen_loaded[sid] = c
+                return
+
+            def listener(event: dict[str, Any]) -> None:
+                with contextlib.suppress(Exception):
+                    self._on_event(sid, event)
+            with contextlib.suppress(Exception):
+                c.listeners.append(listener)
+                self.listeners[sid] = listener
+                self.listen_loaded[sid] = c
+                self.activity.setdefault(sid, deque(maxlen=ACTIVITY_KEEP))
+
+    def _detach_listener(self, sid: str) -> None:
+        with self._listen_lock:
+            cb = self.listeners.pop(sid, None)
+            c = self.listen_loaded.pop(sid, None)
+        if cb is not None and c is not None:
+            with contextlib.suppress(Exception):
+                if cb in c.listeners:
+                    c.listeners.remove(cb)
+
+    def _on_event(self, sid: str, event: dict[str, Any]) -> None:
+        kind = str(event.get("type") or "")
+        now = time.time()
+        item: dict[str, Any] | None = None
+        if kind == "tool_start":
+            args = event.get("args") if isinstance(event.get("args"), dict) else {}
+            hint = ", ".join(f"{k}={_clip(json.dumps(v, ensure_ascii=False), 70)}" for k, v in args.items())
+            item = {"at": now, "type": "tool_start", "name": str(event.get("name") or ""), "text": _clip(hint, 220)}
+        elif kind == "tool_end":
+            item = {"at": now, "type": "tool_end", "name": str(event.get("name") or ""),
+                    "ok": bool(event.get("ok", True)), "text": _clip(event.get("output") or "", 240)}
+        elif kind == "user":
+            item = {"at": now, "type": "user", "text": _clip(event.get("text") or "", 300)}
+        elif kind == "questions_changed":
+            text = _questions_text((event.get("state") or {}).get("questions")
+                                   if isinstance(event.get("state"), dict) else None)
+            if text:
+                item = {"at": now, "type": "questions", "text": _clip(text, 300)}
+        elif kind == "turn_end":
+            status, summary = str(event.get("status") or ""), _clip(event.get("summary") or "", 400)
+            item = {"at": now, "type": "turn_end", "status": status, "text": summary}
+            self.turn_end_at[sid] = now
+            self._event_ended(sid, status, summary)
+        elif kind == "external" and event.get("done"):
+            st = event.get("state") if isinstance(event.get("state"), dict) else {}
+            status, summary = str(st.get("status") or "replied"), _clip(st.get("summary") or "", 400)
+            item = {"at": now, "type": "turn_end", "status": status, "text": summary}
+            self.turn_end_at[sid] = now
+            self._event_ended(sid, status, summary)
+        elif kind == "changes":
+            files = [str(f.get("path") if isinstance(f, dict) else f) for f in (event.get("files") or [])][:20]
+            item = {"at": now, "type": "changes", "text": ", ".join(files)[:300]}
+            with self.lock:
+                self.last_changes[sid] = {"at": now, "files": files}
+        elif kind == "compaction":
+            item = {"at": now, "type": "compaction", "text": _clip(event.get("note") or "", 200)}
+        elif kind == "retry":
+            item = {"at": now, "type": "retry", "text": _clip(event.get("reason") or "", 200)}
+        if item is not None:
+            with self.lock:
+                self.activity.setdefault(sid, deque(maxlen=ACTIVITY_KEEP)).append(item)
+
+    def _event_ended(self, sid: str, status: str, summary: str) -> None:
+        """A turn_end (or another process's finished turn) seen live: signal it now, not at the next poll."""
+        with self.lock:
+            if not self.started:
+                return
+            e = self.live.get(sid) or {}
+            title = e.get("title") or sid
+            failed = status in FAILED_STATUSES
+            extra = f" — {summary}" if summary else ""
+            self.signals.append(self._signal("turn_error" if failed else "turn_finished", sid, title,
+                                             f"turn ended: {status or 'idle'}{extra}", status=status))
+            self.signals = self.signals[-SIGNALS_KEEP:]
+            self.signal_seq += 1
+            self.rev += 1
+            self.cond.notify_all()
 
     def working(self) -> bool:
         """A model turn of the supervisor is running (keeps a background server from ending mid-check)."""
@@ -432,6 +592,13 @@ class Supervisor:
             sid = str(row["id"])
             c = controllers.get(sid)
             entry = _brief_from_row(row)
+            info: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                info = session.info(session.sessions_dir() / sid)
+            if info:
+                entry["project_path"] = str(session.project_path(info) or "")
+                entry["workdir"] = str(info.get("cwd") or "")
+                entry["branch"] = str((info.get("worktree") or {}).get("branch") or entry.get("branch") or "")
             if c is not None:
                 try:
                     st = c.state()
@@ -458,6 +625,20 @@ class Supervisor:
                                      "updated": float(st.get("asked") or 0.0)})
             entry.update(_brief_from_state(st))
             live[sid] = entry
+        with self.lock:
+            for sid, entry in live.items():
+                ch = self.last_changes.get(sid)
+                entry["files"] = list(ch.get("files") or [])[:12] if ch else []
+        # Listen to sessions being watched or worked on (live turn ends, tools, changed files, questions); let the
+        # idle, unwatched ones go again so their controllers stay evictable.
+        keep = {sid for sid, e in live.items() if e["busy"] or sid in watched}
+        for sid in keep:
+            c = controllers.get(sid)
+            if c is not None:
+                self._attach_listener(c)
+        for sid in list(self.listen_loaded):
+            if sid not in keep:
+                self._detach_listener(sid)
         self._apply_scan(live, time.time())
 
     @staticmethod
@@ -484,8 +665,11 @@ class Supervisor:
                     prev_updated, prev_qids = p.get("updated", 0.0), p.get("qids") or []
                 started = p is not None and busy and not prev_busy
                 # A turn that ended, seen by its busy flag or - when it was shorter than a poll - by meta.json's
-                # mtime (the session's "updated") and its outcome having moved since the last look.
-                ended = (prev_busy and not busy) or (
+                # mtime (the session's "updated") and its outcome having moved since the last look. When the live
+                # listener already saw the turn_end event, that signal stands and this one is not repeated.
+                event_at = float(self.turn_end_at.get(sid, 0.0))
+                event_ended = event_at > float(p.get("event_at", 0.0) if p is not None else 0.0)
+                ended = event_ended or (prev_busy and not busy) or (
                     not prev_busy and not busy and e["status"] != "running" and e["updated"] >= self.monitor_since
                     and (e["updated"] != prev_updated or e["status"] != prev_status))
                 if started:
@@ -494,10 +678,9 @@ class Supervisor:
                     self.stall_notified.discard(sid)
                     self.progress_key[sid] = self._progress_key(e)
                     self.progress_at[sid] = now
-                if ended:
+                if ended and not event_ended:
                     status = e["status"] or "idle"
-                    failed = status in ("error", "stopped_usage_limit", "context_full", "stopped_max_turns",
-                                        "stopped_refusal")
+                    failed = status in FAILED_STATUSES
                     extra = f" — {e['turn_summary']}" if e.get("turn_summary") else ""
                     signals.append(self._signal("turn_error" if failed else "turn_finished", sid, title,
                                                 f"turn ended: {status}{extra}", status=status))
@@ -524,13 +707,25 @@ class Supervisor:
                         signals.append(self._signal("stalled", sid, title,
                                                     f"no progress for {mins} min (now: "
                                                     f"{doing_text(e.get('doing')) or e['status']}, step {e['steps']})"))
-                prev[sid] = {"busy": busy, "status": e["status"], "qids": qids, "updated": e["updated"]}
+                prev[sid] = {"busy": busy, "status": e["status"], "qids": qids, "updated": e["updated"],
+                             "event_at": event_at}
             for sid in list(prev):
                 if sid not in live:
                     prev.pop(sid, None)
                     self.progress_key.pop(sid, None)
                     self.progress_at.pop(sid, None)
                     self.stall_notified.discard(sid)
+                    self.turn_end_at.pop(sid, None)
+            overlaps = self._overlaps(live)
+            for key, text in overlaps.items():
+                if key not in self.overlap_noted:
+                    signals.append(self._signal("overlap", "", "", text))
+            self.overlap_noted = set(overlaps)
+            for ap in self.state["approvals"]:
+                if ap.get("status") == "pending" and now - float(ap.get("at") or 0.0) > APPROVAL_TTL_S:
+                    ap["status"] = "expired"
+                    ap["decided_at"] = now
+                    self.rev += 1
             if signals:
                 self.signals.extend(signals)
                 self.signals = self.signals[-SIGNALS_KEEP:]
@@ -539,16 +734,20 @@ class Supervisor:
             self._scanned_at = now
             sig = json.dumps([[e["id"], e["busy"], e["status"], e["steps"], e["commands"], e["questions"],
                                doing_text(e.get("doing")), round(e["cost"], 5), e["updated"], e["title"],
-                               e["since"] if e["busy"] else None, e["turn_summary"], e["queued"]]
+                               e["since"] if e["busy"] else None, e["turn_summary"], e["queued"], e["files"]]
                               for e in live.values()], ensure_ascii=False, default=str, sort_keys=True)
             if sig != self._sig:
                 self._sig = sig
                 self.rev += 1
             prefs = self.state["prefs"]
             active = any(e["busy"] for e in live.values()) or bool(self.state["watches"])
-            if not prefs["auto"]:
+            over = self._over_budget_locked()
+            if not prefs["auto"] or over:
                 self.assess_due = None
                 self.next_tick = 0.0
+                if over and self.signal_seq > self.assess_scheduled_seq:
+                    # signals that arrive while the daily budget is spent are not replayed in a burst later
+                    self.assess_scheduled_seq = self.signal_seq
             else:
                 # New signals are assessed even when nothing is busy any more (a turn ended, a session failed):
                 # a scheduled check survives until it runs, while the periodic one only runs while work is there.
@@ -569,6 +768,56 @@ class Supervisor:
                     self.next_tick = now + prefs["interval_s"]
                     self._queue_assess("periodic")
             self.cond.notify_all()
+
+    def _usage_today_locked(self) -> dict[str, Any]:
+        by_day = self.state["usage"].setdefault("by_day", {})
+        day = time.strftime("%Y-%m-%d")
+        entry = by_day.get(day)
+        if not isinstance(entry, dict):
+            entry = by_day[day] = {"turns": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+                                   "cost_known": True}
+            for old in sorted(by_day)[:-USAGE_KEEP_DAYS]:
+                by_day.pop(old, None)
+        return {"date": day, "turns": _int(entry.get("turns"), 0, 0, 10**9),
+                "input_tokens": _int(entry.get("input_tokens"), 0, 0, 10**12),
+                "output_tokens": _int(entry.get("output_tokens"), 0, 0, 10**12),
+                "cost_usd": round(float(entry.get("cost_usd") or 0.0), 6),
+                "cost_known": entry.get("cost_known", True) is not False}
+
+    def _over_budget_locked(self) -> bool:
+        budget = float(self.state["prefs"].get("budget_usd") or 0.0)
+        return budget > 0 and self._usage_today_locked()["cost_usd"] >= budget
+
+    def _overlaps(self, live: dict[str, dict[str, Any]]) -> dict[str, str]:
+        """Sessions working over each other: same folder at once, or the same files changed, while both run."""
+        busy = [(sid, e) for sid, e in live.items() if e["busy"] and not e.get("archived")]
+        out: dict[str, str] = {}
+        by_folder: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for sid, e in busy:
+            folder = str(e.get("project_path") or e.get("workdir") or "")
+            if folder:
+                by_folder.setdefault(folder.casefold(), []).append((sid, e))
+        for folder, group in by_folder.items():
+            if len(group) < 2:
+                continue
+            ids = sorted(sid for sid, _ in group)
+            names = "; ".join(f"{e['title'] or sid} ({sid}, step {e['steps']})" for sid, e in group)
+            out["folder:" + folder + ":" + ",".join(ids)] = (
+                f"{len(group)} sessions are working in the same folder at once: {names}")
+        with_files = [(sid, e) for sid, e in busy if e.get("files")]
+        for i in range(len(with_files)):
+            for j in range(i + 1, len(with_files)):
+                a_sid, a_e = with_files[i]
+                b_sid, b_e = with_files[j]
+                common = sorted({f.casefold() for f in a_e.get("files") or []}
+                                & {f.casefold() for f in b_e.get("files") or []})
+                if not common:
+                    continue
+                pair = sorted([a_sid, b_sid])
+                out["files:" + ",".join(pair) + ":" + ",".join(common)] = (
+                    f"sessions {a_e['title'] or a_sid} ({a_sid}) and {b_e['title'] or b_sid} ({b_sid}) both changed: "
+                    + ", ".join(common[:8]))
+        return out
 
     def _signal(self, kind: str, sid: str, title: str, text: str, **extra: Any) -> dict[str, Any]:
         return {"id": uuid.uuid4().hex[:10], "at": time.time(), "kind": kind, "session_id": sid,
@@ -606,6 +855,8 @@ class Supervisor:
             try:
                 if job[0] == "chat":
                     self._run_chat(job[1], job[2])
+                elif job[0] == "look":
+                    self._run_assess("look", job[1])
                 else:
                     self._run_assess(job[1])
             except Exception as exc:  # noqa: BLE001 -- one bad turn must not stop the worker
@@ -672,13 +923,17 @@ class Supervisor:
             self._save()
             self._bump()
 
-    def _run_assess(self, reason: str) -> None:
+    def _run_assess(self, reason: str, focus: str = "") -> None:
         with self.lock:
-            if not self.state["prefs"]["auto"] and reason != "manual":
+            manual = reason in ("manual", "look")
+            if not self.state["prefs"]["auto"] and not manual:
+                return
+            if not manual and self._over_budget_locked():
                 return
             signals = [dict(s) for s in self.signals]
-            content = self._turn_content("assess", reason, signals)
-            self.current = {"kind": "assess", "reason": reason, "since": time.time(), "step": 0, "tools": []}
+            content = self._turn_content("assess", reason, signals, focus=focus)
+            self.current = {"kind": "assess", "reason": reason, "sid": focus, "since": time.time(),
+                            "step": 0, "tools": []}
             self._cancel_current = cancel = threading.Event()
             self._stop_note = ""
             self._bump()
@@ -692,7 +947,7 @@ class Supervisor:
                 self.signals = [s for s in self.signals if s["id"] not in ids]
                 reply = reply.strip()
                 note = reply or _t(settings, "Check done: nothing needs attention.", "巡检完成：一切正常。")
-                self._record("note", note, "assess", reason=reason)
+                self._record("note", note, "assess", reason=reason, **({"session_id": focus} if focus else {}))
             elif status == "cancelled":
                 if self._stop_note:
                     self._record("note", self._stop_note, "cancelled")
@@ -718,12 +973,28 @@ class Supervisor:
 
     # ---- the model turn ----------------------------------------------------------------------------------------- #
     def _config(self, workdir: str) -> dict[str, Any]:
+        """The supervisor's own model: the active connection unless prefs name another one and a model."""
         cfg = session.new_config(self.hub.cwd, interactive=False)
+        with self.lock:
+            prefs = dict(self.state["prefs"])
+        cid, model = str(prefs.get("connection") or ""), str(prefs.get("model") or "")
+        if cid:
+            profile = None
+            with contextlib.suppress(Exception):
+                profile = next((p for p in connections.overview().get("items", []) if p.get("id") == cid), None)
+            if profile and isinstance(profile.get("config"), dict):
+                cfg.update(copy.deepcopy(profile["config"]))
+                cfg["connection_id"] = cid
+        if model:
+            cfg["model"] = model
+            cfg.update(session.model_changes(cfg, model))
+        effort = str(prefs.get("effort") or "low")
         efforts = session.model_efforts(cfg)
         cfg.update({"workdir": workdir, "status_line": False, "progress_updates": False, "request_extra": {},
-                    "parallel_tool_calls": True, "reasoning_effort": session.fit_effort("low", efforts),
+                    "parallel_tool_calls": True, "reasoning_effort": session.fit_effort(effort, efforts),
                     "stream_idle_timeout_ms": 180_000, "max_turns": 1, "compaction": {"enabled": False}})
         cfg["max_cost_usd"] = None
+        cfg["api_key_env"] = providers.key_env(cfg, providers.get(cfg.get("provider")))
         return cfg
 
     def _system_prompt(self, settings: dict[str, Any]) -> str:
@@ -762,6 +1033,8 @@ class Supervisor:
                     token, kind = agent.credentials()
                     agent._summary_request = request
                     resp = agent._send_once(token, kind)
+                    with contextlib.suppress(Exception):
+                        agent.account(resp)
                     new_items, calls, reply = agent.provider.digest(resp, False)
                     request.items.extend(new_items)
                     if not calls:
@@ -792,8 +1065,33 @@ class Supervisor:
                     return "error", "", agent.failure_text(exc)
             return "error", "", f"{type(exc).__name__}: {exc}"
         finally:
+            meta = agent.meta if agent is not None else None
             with self.lock:
                 self._current_agent = None
+                if meta is not None:
+                    self._add_usage_locked(meta)
+
+    def _add_usage_locked(self, meta: dict[str, Any]) -> None:
+        inp = _int(meta.get("input_tokens"), 0, 0, 10**15)
+        out = _int(meta.get("output_tokens"), 0, 0, 10**15)
+        cost = float(meta.get("cost_usd") or 0.0)
+        if not inp and not out and not cost:
+            return
+        by_day = self.state["usage"].setdefault("by_day", {})
+        day = time.strftime("%Y-%m-%d")
+        entry = by_day.get(day)
+        if not isinstance(entry, dict):
+            entry = by_day[day] = {"turns": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
+                                   "cost_known": True}
+            for old in sorted(by_day)[:-USAGE_KEEP_DAYS]:
+                by_day.pop(old, None)
+        entry["turns"] = _int(entry.get("turns"), 0, 0, 10**9) + 1
+        entry["input_tokens"] = _int(entry.get("input_tokens"), 0, 0, 10**15) + inp
+        entry["output_tokens"] = _int(entry.get("output_tokens"), 0, 0, 10**15) + out
+        entry["cost_usd"] = round(float(entry.get("cost_usd") or 0.0) + cost, 6)
+        if meta.get("cost_known") is False:
+            entry["cost_known"] = False
+        self.rev += 1
 
     def _progress(self, **fields: Any) -> None:
         with self.lock:
@@ -802,32 +1100,62 @@ class Supervisor:
                 self.rev += 1
                 self.cond.notify_all()
 
-    def _turn_content(self, kind: str, text: str, signals: list[dict[str, Any]] | None = None) -> str:
+    def _turn_content(self, kind: str, text: str, signals: list[dict[str, Any]] | None = None,
+                      focus: str = "") -> str:
         now = time.time()
         with self.lock:
             briefs = self._briefs(limit=40)
             chat = self.state["chat"]
+            global_mode = self.state["prefs"]["mode"]
+            overrides = dict(self.state["session_modes"])
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
         lines: list[str] = []
         shown: set[str] = set()
         if kind == "assess":
-            what = {"signals": "event-triggered check", "periodic": "periodic check", "manual": "manual check"}.get(
-                text if isinstance(text, str) else "", str(text))
+            what = {"signals": "event-triggered check", "periodic": "periodic check", "manual": "manual check",
+                    "look": "look at one session"}.get(text if isinstance(text, str) else "", str(text))
             lines.append(f"[AUTOMATIC CHECK · {what}] {stamp}")
         else:
             lines.append(f"[CONVERSATION WITH THE PERSON] {stamp}")
         lines.append("")
+        lines.append("## Permission mode")
+        over = ", ".join(f"{sid}: {mode}" for sid, mode in sorted(overrides.items())[:20]) or "none"
+        lines.append(f"global: {global_mode}; per-session overrides: {over}")
+        if focus:
+            brief = next((b for b in briefs if b["id"] == focus), None)
+            if brief and not brief["archived"]:
+                shown.add(focus)
+                lines.append("")
+                lines.append("## The session the person asked you to look at now")
+                lines.append(_snapshot_line(brief, now))
+        lines.append("")
         lines.append("## Sessions (busy = a turn is running; watched = you are watching it; "
                      f"now {_clock(now)})")
-        for b in briefs:
-            if b["archived"]:
+        ordered = sorted(briefs, key=lambda b: (b["id"] != focus, not b["busy"], not b["watched"],
+                                                b["health"] not in ATTENTION))
+        for b in ordered:
+            if b["archived"] or b["id"] in shown:
                 continue
-            recent = (b["busy"] or b["watched"] or b["health"] in ATTENTION
-                      or (now - float(b["updated"] or 0)) < 6 * 3600)
+            recent = (b["busy"] or b["watched"] or b["health"] in ATTENTION or bool(b["questions"])
+                      or bool(b["files"]) or (now - float(b["updated"] or 0)) < 6 * 3600)
             if not recent:
                 continue
             shown.add(b["id"])
             lines.append(_snapshot_line(b, now))
+        idle_attention = [b for b in briefs if not b["busy"] and b["id"] not in shown and not b["archived"]
+                          and (bool(b["questions"]) or b["status"] in FAILED_STATUSES
+                               or (b["health"] in ATTENTION and b["health_stale"]))]
+        if idle_attention:
+            lines.append("")
+            lines.append("## Idle sessions that may still need attention (not assessed since they changed)")
+            for b in idle_attention[:6]:
+                bits = [b["id"], f'"{b["title"] or "untitled"}"', f"idle, last turn: {b['status'] or 'unknown'}"]
+                if b["health"]:
+                    bits.append(f"judgement{' (stale)' if b['health_stale'] else ''}: "
+                                f"{b['health']} — {b['health_summary']}")
+                if b["questions"]:
+                    bits.append("waiting for an answer: " + _questions_text(b["questions"]))
+                lines.append("- " + " | ".join(bits))
         if not shown:
             lines.append("(no session is busy, watched or recently active; use list_sessions for the rest)")
         if signals:
@@ -855,6 +1183,10 @@ class Supervisor:
                              "trouble or off-track work with assess_session, do not repeat unchanged alerts, then "
                              "end with one or two short sentences in the person's language (or state briefly that "
                              "all is well).")
+            elif reason == "look":
+                lines.append("The person asked you to look at one session now: read it (read_session) before "
+                             "judging, call assess_session with a health and a one-line summary, alert or act when "
+                             "warranted, then answer briefly in the person's language.")
             else:
                 lines.append("The person asked for a check now: assess every busy and watched session with "
                              "assess_session, alert or act when warranted, then summarize briefly in the person's "
@@ -876,9 +1208,16 @@ class Supervisor:
                 item = dict(e)
                 a = assessments.get(e["id"]) or {}
                 w = watches.get(e["id"]) or {}
+                ch = self.last_changes.get(e["id"]) or {}
                 item.update({"health": str(a.get("health") or ""), "health_summary": str(a.get("summary") or ""),
                              "health_at": float(a.get("at") or 0.0), "watched": e["id"] in watches,
                              "watch_instruction": str(w.get("instruction") or ""),
+                             "health_stale": bool(a.get("at") and
+                                                  float(a.get("at") or 0.0) < float(e.get("updated") or 0.0)),
+                             "mode": self.state["session_modes"].get(e["id"]) or self.state["prefs"]["mode"],
+                             "mode_override": self.state["session_modes"].get(e["id"]) or "",
+                             "files": list(ch.get("files") or e.get("files") or [])[:12],
+                             "activity": [dict(x) for x in list(self.activity.get(e["id"]) or [])[-4:]],
                              "doing_text": doing_text(e.get("doing"))})
                 rows.append(item)
             rows.sort(key=lambda r: (not r["busy"], not r["watched"], r["health"] not in ATTENTION,
@@ -967,6 +1306,10 @@ class Supervisor:
             elif t in ("compaction", "refusal", "changes"):
                 lines.append(f"{at} {str(t).upper()}: {_clip(json.dumps(ev, ensure_ascii=False), 300)}")
         out["recent"] = _clip("\n".join(lines), 14000)
+        with self.lock:
+            live_activity = [dict(x) for x in list(self.activity.get(sid) or [])[-12:]]
+        if live_activity:
+            out["live_activity"] = live_activity
         if notes:
             out["notes"] = notes
         return json.dumps(out, ensure_ascii=False)
@@ -1030,6 +1373,110 @@ class Supervisor:
             self._save()
         return json.dumps({"ok": True, "removed": removed}, ensure_ascii=False)
 
+    def _title_of(self, sid: str) -> str:
+        with self.lock:
+            return str((self.live.get(sid) or {}).get("title") or sid)
+
+    def _request_action(self, kind: str, c: Any, args: dict[str, Any], summary: str) -> str:
+        """A tool that changes a session: run it, ask the person first, or refuse, as the permission mode says."""
+        sid = c.dir.name
+        mode = self.mode_for(sid)
+        if mode == "readonly":
+            self._log_action(kind, sid, summary, "blocked (read-only)")
+            with self.lock:
+                self._bump()
+                self._save()
+            return json.dumps({"ok": False, "blocked": "read-only",
+                               "note": "The supervisor is read-only for this session. Do not try again; call "
+                                       "notify_user to tell the person what you recommend."}, ensure_ascii=False)
+        if mode == "confirm":
+            with self.lock:
+                approval = {"id": uuid.uuid4().hex[:12], "at": time.time(), "kind": kind, "session_id": sid,
+                            "args": args, "summary": summary, "status": "pending"}
+                self.state["approvals"].append(approval)
+                self.state["approvals"] = self.state["approvals"][-APPROVALS_KEEP:]
+                self._bump()
+                self._save()
+            return json.dumps({"ok": True, "executed": False, "pending_confirmation": True,
+                               "approval_id": approval["id"],
+                               "note": "Queued for the person's confirmation; it runs only if they approve. Tell the "
+                                       "person what you asked to do and why."}, ensure_ascii=False)
+        result = self._do_action(kind, sid, args)
+        if result.get("ok"):
+            rest = {k: v for k, v in result.items() if k != "ok"}
+            return json.dumps({"ok": True, "executed": True, **rest}, ensure_ascii=False)
+        return json.dumps({"ok": False, "executed": False, "error": result.get("error") or "the action failed"},
+                          ensure_ascii=False)
+
+    def _do_action(self, kind: str, sid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Run one action against its session (called with no lock held)."""
+        out: dict[str, Any]
+        try:
+            c = self._controller(sid)
+            if kind == "send":
+                text, mode = str(args.get("text") or ""), str(args.get("mode") or "steer")
+                # Right after a text-only turn Freehand finishes its checkpoint under the session lock for a
+                # moment, and send() reports that as "working in another window": retry briefly before believing it.
+                deadline = time.monotonic() + 3.0
+                while True:
+                    try:
+                        result = c.send(text, [], mode=mode)
+                        break
+                    except ControlError as exc:
+                        if "another Freehand" not in str(exc) or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                self._log_action("send", sid, f"[{mode}] {text}", str(result))
+                out = {"ok": True, "result": result}
+            elif kind == "interrupt":
+                c.interrupt()
+                self._log_action("interrupt", sid, "stop the running turn", "ok")
+                out = {"ok": True}
+            elif kind == "answer":
+                qid = str(args.get("question_id") or "")
+                answers = args.get("answers")
+                c.answer(qid, None if args.get("skip") is True else answers)
+                said = "skip" if args.get("skip") is True else " / ".join(answers or [])[:300]
+                self._log_action("answer", sid, f"question {qid}: {said}", "ok")
+                out = {"ok": True}
+            else:
+                out = {"ok": False, "error": f"unknown action {kind}"}
+        except (ControlError, ValueError) as exc:
+            self._log_action(kind, sid, _clip(args.get("text") or kind, 200), f"failed: {exc}")
+            out = {"ok": False, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            self._log_action(kind, sid, kind, f"failed: {exc}")
+            out = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        with self.lock:
+            self._bump()
+            self._save()
+        return out
+
+    def decide_approval(self, approval_id: Any, allow: bool) -> dict[str, Any]:
+        """The person answered a pending request: run it now, or mark it denied."""
+        want = str(approval_id or "")
+        with self.lock:
+            ap = next((a for a in self.state["approvals"] if a.get("id") == want), None)
+            if ap is None:
+                raise ValueError("No such request.")
+            if ap.get("status") != "pending":
+                return {"ok": False, "status": ap.get("status")}
+            if not allow:
+                ap["status"], ap["decided_at"] = "denied", time.time()
+                self._bump()
+                self._save()
+                return {"ok": True, "status": "denied"}
+            ap["status"], ap["decided_at"] = "approved", time.time()
+            sid, kind, args = str(ap.get("session_id") or ""), str(ap.get("kind") or ""), dict(ap.get("args") or {})
+        result = self._do_action(kind, sid, args)
+        with self.lock:
+            ap["result"] = "ok" if result.get("ok") else _clip(result.get("error") or "failed", 200)
+            ap["status"] = "done" if result.get("ok") else "failed"
+            ap["decided_at"] = time.time()
+            self._bump()
+            self._save()
+        return {"ok": True, "status": ap["status"], "result": ap.get("result")}
+
     def _tool_send(self, args: dict[str, Any]) -> str:
         c = self._controller(args.get("session_id"))
         text = str(args.get("text") or "").strip()[:4000]
@@ -1038,31 +1485,19 @@ class Supervisor:
         mode = str(args.get("mode") or "steer")
         if mode not in ("steer", "queue"):
             raise ValueError("mode must be steer or queue")
-        # Right after a text-only turn Freehand finishes its checkpoint under the session lock for a moment, and
-        # send() reports that as "working in another window": retry briefly before believing it.
-        deadline = time.monotonic() + 3.0
-        while True:
-            try:
-                result = c.send(text, [], mode=mode)
-                break
-            except ControlError as exc:
-                if "another Freehand" not in str(exc) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.1)
-        self._log_action("send", c.dir.name, f"[{mode}] {text}", str(result))
-        with self.lock:
-            self._bump()
-            self._save()
-        return json.dumps({"ok": True, "result": result, "session_id": c.dir.name}, ensure_ascii=False)
+        title = self._title_of(c.dir.name)
+        settings = session.load_settings()
+        how = _t(settings, "steer" if mode == "steer" else "queue", "插话" if mode == "steer" else "排队")
+        summary = _t(settings, f"Send a message to “{title}” ({how}): {_clip(text, 140)}",
+                     f"给会话“{title}”发消息（{how}）：{_clip(text, 140)}")
+        return self._request_action("send", c, {"text": text, "mode": mode}, summary)
 
     def _tool_interrupt(self, args: dict[str, Any]) -> str:
         c = self._controller(args.get("session_id"))
-        c.interrupt()
-        self._log_action("interrupt", c.dir.name, "stop the running turn", "ok")
-        with self.lock:
-            self._bump()
-            self._save()
-        return json.dumps({"ok": True, "session_id": c.dir.name}, ensure_ascii=False)
+        title = self._title_of(c.dir.name)
+        settings = session.load_settings()
+        summary = _t(settings, f"Stop the running turn of “{title}”", f"停止会话“{title}”正在运行的回合")
+        return self._request_action("interrupt", c, {}, summary)
 
     def _tool_answer(self, args: dict[str, Any]) -> str:
         c = self._controller(args.get("session_id"))
@@ -1081,13 +1516,14 @@ class Supervisor:
             count = len(pending[0].get("questions") or [])
             if len(answers) != count:
                 raise ValueError(f"this question has {count} part(s); give exactly {count} answer(s) in order")
-        c.answer(qid, answers)
-        said = "skip" if answers is None else " / ".join(answers)[:300]
-        self._log_action("answer", c.dir.name, f"question {qid}: {said}", "ok")
-        with self.lock:
-            self._bump()
-            self._save()
-        return json.dumps({"ok": True, "session_id": c.dir.name}, ensure_ascii=False)
+        title = self._title_of(c.dir.name)
+        settings = session.load_settings()
+        said = _t(settings, "skip", "跳过") if answers is None else " / ".join(answers)[:200]
+        summary = _t(settings, f"Answer “{title}”'s question [{qid}]: {said}",
+                     f"替会话“{title}”回答问题 [{qid}]：{said}")
+        payload: dict[str, Any] = ({"question_id": qid, "answers": answers} if answers is not None
+                                   else {"question_id": qid, "skip": True})
+        return self._request_action("answer", c, payload, summary)
 
     # ---- the panel's API ---------------------------------------------------------------------------------------- #
     def snapshot(self, since: Any = None) -> dict[str, Any]:
@@ -1100,17 +1536,26 @@ class Supervisor:
                 self._scan()
         model = self._model()
         with self.lock:
+            now = time.time()
             alerts = [dict(a) for a in self.state["alerts"][-40:]]
             chat = [dict(c) for c in self.state["chat"][-120:]]
             sessions = self._briefs(include_archived=False, limit=200)
+            approvals = [dict(a) for a in self.state["approvals"] if a.get("status") == "pending"]
+            decided = [dict(a) for a in self.state["approvals"] if a.get("status") != "pending"][-8:]
+            usage = self._usage_today_locked()
+            budget = float(self.state["prefs"].get("budget_usd") or 0.0)
+            unread = sum(1 for a in alerts if not a.get("read")
+                         and float(a.get("snoozed_until") or 0.0) <= now)
             return {
-                "rev": self.rev, "unchanged": False, "now": time.time(), "model": model,
+                "rev": self.rev, "unchanged": False, "now": now, "model": model,
                 "prefs": dict(self.state["prefs"]),
                 "busy": dict(self.current) if self.current else None,
                 "queued": [j[0] for j in self.jobs],
                 "last_error": self.last_error, "last_turn_at": self.last_turn_at,
-                "sessions": sessions, "alerts": alerts,
-                "unread": sum(1 for a in alerts if not a.get("read")),
+                "sessions": sessions, "alerts": alerts, "unread": unread,
+                "approvals": approvals, "decided_approvals": decided,
+                "session_modes": dict(self.state["session_modes"]),
+                "usage": usage, "budget_blocked": budget > 0 and usage["cost_usd"] >= budget,
                 "chat": chat, "actions": [dict(a) for a in self.state["actions"][-30:]],
                 "signals": [dict(s) for s in self.signals[-10:]],
             }
@@ -1121,7 +1566,7 @@ class Supervisor:
             if name and time.time() - cached_at < 8.0:
                 return name
         try:
-            name = str(session.new_config(self.hub.cwd, interactive=False).get("model") or "")
+            name = str(self._config("").get("model") or "")
         except Exception:  # noqa: BLE001
             name = ""
         with self.lock:
@@ -1144,7 +1589,66 @@ class Supervisor:
             return self.remove_watch(data.get("session_id"))
         if action == "interrupt":
             return self.interrupt(data.get("session_id"))
+        if action == "approve":
+            return self.decide_approval(data.get("id"), True)
+        if action == "deny":
+            return self.decide_approval(data.get("id"), False)
+        if action == "look":
+            return self.look(data.get("session_id"))
+        if action == "snooze":
+            return self.snooze(data.get("id"), data.get("minutes"))
+        if action == "modes":
+            return self.set_modes(data)
         raise ValueError("Unknown supervisor action.")
+
+    def look(self, session_id: Any) -> dict[str, Any]:
+        """Have the supervisor look at one session now, whatever the automatic checks are doing."""
+        sid = self._known(session_id)
+        self.ensure_started()
+        with self.lock:
+            if not any(j[0] == "look" and j[1] == sid for j in self.jobs):
+                index = next((i for i, j in enumerate(self.jobs) if j[0] == "assess"), len(self.jobs))
+                self.jobs.insert(index, ("look", sid))
+            self._bump()
+            self.cond.notify_all()
+        return {"ok": True, "session_id": sid}
+
+    def snooze(self, alert_id: Any, minutes: Any) -> dict[str, Any]:
+        try:
+            mins = max(1.0, min(24 * 60.0, float(minutes)))
+        except (TypeError, ValueError):
+            mins = 15.0
+        want = str(alert_id or "")
+        with self.lock:
+            alert = next((a for a in self.state["alerts"] if a.get("id") == want), None)
+            if alert is None:
+                raise ValueError("No such alert.")
+            alert["snoozed_until"] = time.time() + mins * 60.0
+            alert["read"] = False
+            self._bump()
+            self._save()
+        return {"ok": True, "snoozed_until": alert["snoozed_until"]}
+
+    def set_modes(self, data: dict[str, Any]) -> dict[str, Any]:
+        with self.lock:
+            if "mode" in data:
+                if data["mode"] not in MODES:
+                    raise ValueError("mode must be readonly, confirm or auto.")
+                self.state["prefs"]["mode"] = data["mode"]
+            sid = str(data.get("session_id") or "")
+            if sid:
+                if not SID_RE.fullmatch(sid):
+                    raise ValueError("Invalid session id.")
+                mode = data.get("session_mode") or ""
+                if mode in MODES:
+                    self.state["session_modes"][sid] = mode
+                elif mode in ("", "inherit", "default"):
+                    self.state["session_modes"].pop(sid, None)
+                else:
+                    raise ValueError("session_mode must be readonly, confirm, auto or empty to inherit.")
+            self._bump()
+            self._save()
+        return {"ok": True}
 
     def interrupt(self, session_id: Any) -> dict[str, Any]:
         """Stop a session's running turn from the panel (the person pressed its Stop button)."""
@@ -1196,6 +1700,25 @@ class Supervisor:
             if "interval_s" in data:
                 prefs["interval_s"] = _interval(data.get("interval_s"))
                 self.next_tick = 0.0
+            if data.get("mode") in MODES:
+                prefs["mode"] = data["mode"]
+            for key in ("connection", "model"):
+                if key in data:
+                    prefs[key] = str(data.get(key) or "")[:200]
+                    self._model_cache = (0.0, "")
+            if data.get("effort") in ("low", "medium", "high"):
+                prefs["effort"] = data["effort"]
+            if "budget_usd" in data:
+                try:
+                    prefs["budget_usd"] = max(0.0, min(10000.0, float(data.get("budget_usd") or 0.0)))
+                except (TypeError, ValueError):
+                    raise ValueError("budget_usd must be a number.") from None
+                self.next_tick = 0.0
+                if self.signals and not self._over_budget_locked():
+                    self.assess_due = self.assess_due or time.time() + DEBOUNCE_S
+            for key in ("dnd", "sound"):
+                if isinstance(data.get(key), bool):
+                    prefs[key] = data[key]
             self._bump()
             self._save()
         return {"ok": True, "prefs": dict(prefs)}
@@ -1255,8 +1778,11 @@ def _brief_json(b: dict[str, Any]) -> dict[str, Any]:
         "context_tokens": b.get("context_tokens") or 0, "context_window": b.get("context_window") or 0,
         "context_share": b.get("context_share") or 0.0,
         "health": b.get("health") or "", "health_summary": b.get("health_summary") or "",
-        "health_at": b.get("health_at") or 0.0, "watched": bool(b.get("watched")),
-        "watch": b.get("watch_instruction") or "", "turn_summary": b.get("turn_summary") or "",
+        "health_at": b.get("health_at") or 0.0, "health_stale": bool(b.get("health_stale")),
+        "watched": bool(b.get("watched")), "watch": b.get("watch_instruction") or "",
+        "turn_summary": b.get("turn_summary") or "", "mode": b.get("mode") or "",
+        "project_path": b.get("project_path") or "", "files": b.get("files") or [],
+        "activity": b.get("activity") or [],
     }
     return out
 
@@ -1283,9 +1809,26 @@ def _snapshot_line(b: dict[str, Any], now: float) -> str:
     line = "- " + " | ".join(parts)
     extra: list[str] = []
     if b.get("health"):
-        extra.append(f"your judgement: {b['health']} — {b.get('health_summary') or ''}")
+        stale = " (stale: older than the last change)" if b.get("health_stale") else ""
+        extra.append(f"your judgement{stale}: {b['health']} — {b.get('health_summary') or ''}")
     if b.get("watched"):
         extra.append(f"WATCH: {b.get('watch') or ''}")
+    if b.get("files") and (b["busy"] or b.get("watched")):
+        extra.append("changed files so far: " + ", ".join(b["files"][:8]))
+    if b["busy"] or b.get("watched"):
+        for a in (b.get("activity") or [])[-2:]:
+            kind, at = a.get("type"), _clock(a.get("at"))
+            if kind == "tool_start":
+                extra.append(f"recent {at}: tool {a.get('name')} {_clip(a.get('text') or '', 100)}")
+            elif kind == "tool_end":
+                extra.append(f"recent {at}: {a.get('name')} -> {'ok' if a.get('ok') else 'failed'}: "
+                             f"{_clip(a.get('text') or '', 120)}")
+            elif kind == "user":
+                extra.append(f"recent {at}: person said: {_clip(a.get('text') or '', 160)}")
+            elif kind == "turn_end":
+                extra.append(f"recent {at}: turn ended {a.get('status')}: {_clip(a.get('text') or '', 160)}")
+            elif kind == "changes":
+                extra.append(f"recent {at}: changes {_clip(a.get('text') or '', 160)}")
     for q in b.get("questions") or []:
         for item in q["questions"]:
             opts = f" options: {' / '.join(item['options'])}" if item.get("options") else ""
