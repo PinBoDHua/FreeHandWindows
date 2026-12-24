@@ -353,6 +353,8 @@ class Controller:
         self.shell_proc: list[Any] | None = None       # the `!command` running, for Esc to stop
         self.shell_cancel: threading.Event | None = None
         self.pending: dict[str, Any] = {}       # settings chosen mid-turn take effect once it is over
+        # Several file-revert notices can be visible at once. Never use the forced rewind's recovery slot.
+        self._file_reverts: dict[str, tuple[str, list[str]]] = {}
         self.tail: threading.Event | None = None          # set to stop reading the running command's output
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/branch
         self._last_checkpoint: threading.Event | None = None    # raw checkpoint event, used to order checkpoints
@@ -1189,7 +1191,27 @@ class Controller:
         return self._restore_files(None, expected)
 
     def revert_files(self, paths: list[str], *, expected: tuple[str, str]) -> dict[str, Any]:
-        return self._restore_files(paths, expected)
+        """Unlike undo, restore the entire selected files, including any edits made after the turn."""
+        with self._edit(files=True):
+            if self.snaps.disabled:
+                raise ControlError(self.snaps.disabled)
+            entries = self.snaps.entries()
+            if not entries or entries[-1]["commit"] != expected[0]:
+                raise session.StalePreview()
+            last = entries[-1]
+            before, done = self.snaps.restore_selected(last["commit"], paths, expected=expected[1])
+            self.invalidate_suggestion()
+            recovery = None
+            if done:
+                recovery = before
+                self._file_reverts[before] = (last["commit"], [p for _, p in done])
+                if len(self._file_reverts) > 16:
+                    del self._file_reverts[next(iter(self._file_reverts))]
+                files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
+                self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
+                                        f"“{last['label']}”; these files are back to their earlier state: {files}.")
+            return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done],
+                    "recovery": recovery}
 
     def _restore_files(self, paths: list[str] | None, expected: tuple[str, str] | None) -> dict[str, Any]:
         with self._edit(files=True):
@@ -1301,14 +1323,27 @@ class Controller:
         return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
                 "overwritten": overwritten}
 
-    def put_back(self) -> dict[str, Any]:
-        """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
+    def put_back(self, recovery: str | None = None) -> dict[str, Any]:
+        """Put back changes replaced by a single-file revert or forced rewind."""
         with self._edit(files=True):
-            if not self.snaps.overwritten:
+            anchor = None
+            if recovery is not None:
+                if recovery not in self._file_reverts:
+                    raise ControlError("This file recovery is no longer available.")
+                before = recovery
+                anchor, paths = self._file_reverts[recovery]
+            elif self.snaps.overwritten:
+                before, paths = self.snaps.overwritten
+            else:
                 raise ControlError("There are no overwritten changes to put back.")
-            before, paths = self.snaps.overwritten
-            done = self.snaps.restore_paths(before, paths)
-            self.snaps.overwritten = None
+            if recovery is not None:
+                _, done = self.snaps.restore_selected(before, paths, anchor=anchor)
+            else:
+                done = self.snaps.restore_paths(before, paths)
+            if recovery is not None:
+                self._file_reverts.pop(recovery, None)
+            else:
+                self.snaps.overwritten = None
             self.invalidate_suggestion()
             if done:
                 files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")

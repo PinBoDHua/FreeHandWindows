@@ -40,6 +40,67 @@ def test_long_session_loads_recent_history_then_earlier_turns(client, chrome_pag
     assert not chrome_page.eval("Boolean(log.querySelector('.earlier'))")
 
 
+def test_closed_csv_preview_skips_localization_until_reopened(client, chrome_page):
+    page = chrome_page
+    sid = create(client)
+    (client.hub.cwd / 'data.csv').write_text('name,value\nsample,42\n')
+    start(page, client, sid)
+    page.eval("previewFile(view.session, 'data.csv')")
+    page.wait_for("Boolean(document.querySelector('#drawer .data-table'))")
+    page.eval("$('drawer-close').click()")
+    assert page.eval("$('drawer').hidden && Boolean(document.querySelector('#drawer .data-table'))")
+
+    frozen = page.eval("""JSON.stringify({
+        title: $('drawer-title').textContent,
+        lede: document.querySelector('#drawer .lede').textContent,
+        tabs: document.querySelector('#drawer .file-tabs').getAttribute('aria-label'),
+        table: document.querySelector('#drawer .data-table td').textContent,
+    })""")
+    assert "File preview" in frozen and "Read only" in frozen and "Previewed files" in frozen
+    # Count walks rather than timing them: even a tiny table exposes the extra work on every UI update.
+    page.eval("""window.drawerWalks = 0;
+        const walk = document.createTreeWalker.bind(document);
+        document.createTreeWalker = (root, ...args) => {
+            if (root === $('drawer')) window.drawerWalks++;
+            return walk(root, ...args);
+        };
+        freehandLanguage('zh')""")
+    assert page.eval('window.drawerWalks') == 0
+    # Observable behavior: the mounted preview DOM is untouched while the drawer is hidden.
+    assert page.eval("""JSON.stringify({
+        title: $('drawer-title').textContent,
+        lede: document.querySelector('#drawer .lede').textContent,
+        tabs: document.querySelector('#drawer .file-tabs').getAttribute('aria-label'),
+        table: document.querySelector('#drawer .data-table td').textContent,
+    })""") == frozen
+    assert page.eval("$('drawer-title').textContent") == "File preview"
+    assert page.eval("document.querySelector('#drawer .lede').textContent") ==         "Read only · first 1,000 rows / 100 columns"
+    assert page.eval("document.querySelector('#drawer .file-tabs').getAttribute('aria-label')") == "Previewed files"
+    page.eval("previewFile(view.session, 'data.csv')")
+    page.wait_for("$('drawer-title').textContent === '文件预览' && "
+                  "document.querySelector('#drawer .lede').textContent === '只读预览 · 最多显示 1,000 行、100 列' && "
+                  "document.querySelector('#drawer .file-tabs').getAttribute('aria-label') === '已打开的文件'")
+    assert page.eval("document.querySelector('#drawer .data-table td').textContent") == 'sample'
+
+
+def test_open_csv_preview_follows_localization(client, chrome_page):
+    page = chrome_page
+    sid = create(client)
+    (client.hub.cwd / 'data.csv').write_text('name,value\nsample,42\n')
+    start(page, client, sid)
+    page.eval("previewFile(view.session, 'data.csv')")
+    page.wait_for("Boolean(document.querySelector('#drawer .data-table'))")
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("$('drawer-title').textContent === '文件预览' && "
+                  "document.querySelector('#drawer .lede').textContent === '只读预览 · 最多显示 1,000 行、100 列' && "
+                  "document.querySelector('#drawer .file-tabs').getAttribute('aria-label') === '已打开的文件'")
+    assert page.eval("document.querySelector('#drawer .data-table td').textContent") == 'sample'
+    page.eval("freehandLanguage('en')")
+    page.wait_for("$('drawer-title').textContent === 'File preview' && "
+                  "document.querySelector('#drawer .lede').textContent === 'Read only · first 1,000 rows / 100 columns' && "
+                  "document.querySelector('#drawer .file-tabs').getAttribute('aria-label') === 'Previewed files'")
+
+
 def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
     sid = create(client)
     cwd = client.hub.cwd
