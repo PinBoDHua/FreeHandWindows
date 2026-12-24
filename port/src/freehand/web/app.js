@@ -6768,9 +6768,9 @@ const showContext = guard(async () => {
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["computer", "Computer Use"],
-              ["skills", "Skills"], ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"],
-              ["about", "About"]];
+              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["plugins", "Plugins"],
+              ["computer", "Computer Use"], ["skills", "Skills"], ["usage", "Usage"],
+              ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
 const SETTINGS_HEADS = {
@@ -6780,6 +6780,8 @@ const SETTINGS_HEADS = {
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
+  plugins: ["Plugins", "Extend Freehand with plugins: status-bar items, side-panel tabs, slash commands, "
+    + "skills, hooks, MCP servers and tools."],
   computer: ["Computer Use", "How Freehand's native Windows desktop automation behaves while the model works."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
   usage: ["Usage", "What your conversations cost, estimated from the tokens they used."],
@@ -7200,6 +7202,10 @@ async function openSettings(tab = null, adding = null) {
           add();
         });
         pane.append(form);
+      },
+      plugins() {
+        if (window.freehandPlugins?.renderSettings) window.freehandPlugins.renderSettings(pane);
+        else pane.append(el("p", "lede", "Plugins are not available in this page."));
       },
       skills() {
         // the person's own skills are listed (and edited) above, by the workbench; a project's come from its folder

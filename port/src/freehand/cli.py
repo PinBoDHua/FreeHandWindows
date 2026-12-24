@@ -1063,6 +1063,65 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 MAX_CONTEXT_IMAGE_BYTES = 32 * 1024 * 1024
 
 
+def cmd_plugin(args: argparse.Namespace) -> int:
+    from freehand import plugins
+    action = args.action or "list"
+    try:
+        if action == "list":
+            if getattr(args, "json", False):
+                print(json.dumps(plugins.state(Path.cwd()), indent=2, ensure_ascii=False))
+                return 0
+            records = plugins.discover(Path.cwd(), project=True)
+            if not records:
+                print(f"No plugins in {plugins.user_dir()}")
+                return 0
+            for record in records:
+                mark = "+" if record["enabled"] else "-"
+                scope = f" [{record['scope']}]" if record["scope"] != "user" else ""
+                badge = "" if record["valid"] else "  [invalid]"
+                about = f"  {record['description']}" if record["description"] else ""
+                print(f"[{mark}] {record['id']} {record['version']}{scope}{about}{badge}")
+                for error in record["errors"]:
+                    print(f"    error: {error}")
+                for warning in record["warnings"]:
+                    print(f"    warning: {warning}")
+            return 0
+        if action == "new":
+            folder = plugins.create(args.name, Path(args.dir).expanduser() if args.dir else None)
+            print(f"Created plugin '{args.name}' at {folder}")
+            print("Edit its files, then reload the Freehand page or restart `freehand web`.")
+            return 0
+        if action == "validate":
+            result = plugins.validate_target(args.target)
+            for row in result["records"]:
+                for error in row["errors"]:
+                    print(f"{row['id']}: error: {error}")
+                for warning in row.get("warnings", []):
+                    print(f"{row['id']}: warning: {warning}")
+            if result["ok"]:
+                print(f"{len(result['records'])} plugin(s) OK")
+                return 0
+            return 1
+        if action in ("enable", "disable"):
+            plugins.toggle(args.name, action == "enable", Path.cwd())
+            print(f"{'Enabled' if action == 'enable' else 'Disabled'} plugin '{args.name}'")
+            return 0
+        if action == "call":
+            raw = sys.stdin.read() if args.payload == "-" else (args.payload or "{}")
+            try:
+                payload = json.loads(raw)
+            except ValueError as exc:
+                print(f"The payload must be JSON: {exc}", file=sys.stderr)
+                return 2
+            result = plugins.call_action(args.name, args.action_name, payload, cwd=Path.cwd())
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+    except plugins.PluginError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 2
+
+
 def cmd_image(args: argparse.Namespace) -> int:
     """Add local images to a session's transcript so the model sees them on its next call (e.g. MCP screenshots)."""
     raw_session = args.session or os.environ.get("FREEHAND_SESSION")
@@ -1729,6 +1788,24 @@ def main(argv: list[str] | None = None) -> int:
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=None,
                        help="seconds to wait for the server (default: its timeout, else 120)")
+    p = sub.add_parser("plugin", help="plugins: list, new, validate, enable, disable, call")
+    p.set_defaults(func=cmd_plugin)
+    ps = p.add_subparsers(dest="action")
+    ps.add_parser("list", help="installed plugins in ~/.freehand/plugins and the current project").add_argument(
+        "--json", action="store_true", help="everything Settings -> Plugins shows, as JSON")
+    n = ps.add_parser("new", help="create a starter plugin folder")
+    n.add_argument("name", metavar="NAME")
+    n.add_argument("--dir", help="create it under this folder instead of ~/.freehand/plugins")
+    v = ps.add_parser("validate", help="check a plugin folder, an installed id, or every plugin here")
+    v.add_argument("target", nargs="?", metavar="PATH|NAME")
+    for verb in ("enable", "disable"):
+        q = ps.add_parser(verb, help=f"{verb} an installed plugin")
+        q.add_argument("name", metavar="NAME")
+    c = ps.add_parser("call", help="run one of a plugin's actions and print its JSON reply (`-` reads stdin)")
+    c.add_argument("name", metavar="NAME")
+    c.add_argument("action_name", metavar="ACTION")
+    c.add_argument("payload", nargs="?", default="{}", metavar="JSON",
+                   help="JSON arguments for the action (default: {})")
     p = sub.add_parser("image", help="add local images (such as MCP screenshots) to a session's transcript")
     p.add_argument("paths", nargs="+", metavar="PATH")
     p.add_argument("--session", help="session directory (default: $FREEHAND_SESSION)")

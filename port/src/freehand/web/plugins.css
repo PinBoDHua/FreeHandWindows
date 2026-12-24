@@ -1,0 +1,44 @@
+/* Plugin widgets, side-panel tabs and the Settings -> Plugins page. */
+.plugin-status { display: flex; align-items: center; gap: 6px 10px; min-width: 0; flex-wrap: wrap; font-size: 12px; }
+.plugin-status:empty { display: none; }
+.plugin-status-item { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); min-width: 0; }
+.plugin-status-item button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.plugin-status-item button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.plugin-status-item .plugin-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.plugin-panel { padding: 6px 2px 20px; min-width: 0; }
+
+.plugin-settings { display: grid; gap: 12px; max-width: 760px; }
+.plugin-settings-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plugin-settings-head p { flex: 1 1 260px; margin: 0; }
+.plugin-create { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; }
+.plugin-create input { flex: 1 1 220px; min-width: 0; font: inherit; color: var(--ink); background: var(--raised);
+  border: 1px solid var(--hair); border-radius: 8px; padding: 6px 9px; }
+.plugin-create input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.plugin-card { border: 1px solid var(--hair); border-radius: 10px; padding: 10px 12px; background: var(--raised);
+  display: grid; gap: 6px; }
+.plugin-card-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plugin-name { font-weight: 600; }
+.plugin-badge { font-size: 11px; color: var(--muted); border: 1px solid var(--hair); border-radius: 999px;
+  padding: 1px 7px; white-space: nowrap; }
+.plugin-badge.off { color: var(--muted); opacity: .8; }
+.plugin-badge.on { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--hair)); }
+.plugin-desc { margin: 0; color: var(--soft); font-size: 13px; }
+.plugin-errors, .plugin-warnings { margin: 0; padding-left: 18px; font-size: 12px; }
+.plugin-errors { color: var(--red); }
+.plugin-warnings { color: var(--amber); }
+.plugin-caps { color: var(--muted); font-size: 12px; }
+.plugin-path { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--muted); font-size: 12px;
+  min-width: 0; }
+.plugin-path code { overflow-wrap: anywhere; }
+.plugin-settings-form { display: grid; gap: 6px; border-top: 1px solid var(--hair); padding-top: 8px; }
+.plugin-field { display: grid; gap: 3px; font-size: 12px; color: var(--soft); }
+.plugin-field input[type="text"], .plugin-field input[type="number"], .plugin-field select, .plugin-field textarea {
+  font: inherit; font-size: 13px; color: var(--ink); background: var(--bg); border: 1px solid var(--hair);
+  border-radius: 7px; padding: 5px 8px; width: 100%; }
+.plugin-field input[type="checkbox"] { width: fit-content; }
+.plugin-field input:focus-visible, .plugin-field select:focus-visible, .plugin-field textarea:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; }
+.plugin-field small { color: var(--muted); }
+.plugin-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plugin-error { color: var(--red); font-size: 13px; margin: 0; }
+.plugin-note { color: var(--muted); font-size: 12px; margin: 0; }

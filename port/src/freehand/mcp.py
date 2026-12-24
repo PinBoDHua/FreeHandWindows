@@ -74,8 +74,12 @@ def expand(value: Any) -> str:
 
 def servers(settings: dict[str, Any]) -> dict[str, dict[str, Any]]:
     found = settings.get("mcp_servers")
-    return {str(k): v for k, v in found.items() if isinstance(v, dict) and (v.get("command") or v.get("url"))} \
-        if isinstance(found, dict) else {}
+    out = {str(k): v for k, v in found.items()
+           if isinstance(v, dict) and (v.get("command") or v.get("url"))} if isinstance(found, dict) else {}
+    from freehand import plugins
+    for name, spec in plugins.mcp_servers(settings).items():
+        out.setdefault(name, spec)
+    return out
 
 
 def _seconds(value: Any, default: float) -> float:

@@ -1460,6 +1460,9 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
             name = meta.get("name") or f.parent.name
             found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
                            "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
+    from freehand import plugins
+    for skill in plugins.skills(cwd, project):
+        found.setdefault(skill["name"], skill)
     return list(found.values())
 
 

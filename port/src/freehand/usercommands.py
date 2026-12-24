@@ -49,6 +49,9 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
         if NAME.fullmatch(name):
             found[name] = {"name": name, "description": skill["description"][:200] or "a skill",
                            "kind": "skill", "path": skill["path"]}
+    from freehand import plugins
+    for command in plugins.commands(cwd, project):
+        found[command["name"]] = command
     for root in command_dirs(cwd, project):
         for f in sorted(root.glob("*.md")) if root.is_dir() else []:
             name = f.stem.lower()

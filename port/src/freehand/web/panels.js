@@ -451,8 +451,10 @@
   });
 
   // ---- the side panel's tabs ----------------------------------------------------------------------------------------
-  const TABS = [["changes", "Changes", "改动"], ["files", "Files", "文件"], ["git", "Git", "Git"],
+  const BASE_TABS = [["changes", "Changes", "改动"], ["files", "Files", "文件"], ["git", "Git", "Git"],
     ["preview", "Preview", "预览"], ["studio", "Studio", "工作室"]];
+  const allTabs = () => [...BASE_TABS, ...(window.freehandPlugins?.panels?.() || [])
+    .map((panel) => [panel.key, panel.title, panel.titleZh || panel.title])];
   // in the panel's header, in its title's place: the tab says what the panel shows
   const tabs = el("nav", "drawer-tabs");
   tabs.setAttribute("aria-label", tr("Side panel", "侧边面板"));
@@ -463,8 +465,9 @@
   back.addEventListener("click", () => openPanel("files"));
   tabs.before(back);
   function openPanel(key) {
-    if (!TABS.some(([tab]) => tab === key) || (key === "changes" && !view.session)) key = "files";
+    if (!allTabs().some(([tab]) => tab === key) || (key === "changes" && !view.session)) key = "files";
     keep("freehand.panelTab", key);
+    if (key.startsWith("plugin:")) return window.freehandPlugins?.openPanel?.(key);
     if (key === "studio") return window.freehandStudio?.openPanel?.();
     if (key === "changes") return guard(showChanges)();
     return window.freehandWorkbench.open(key);
@@ -473,13 +476,13 @@
     const focused = tabs.contains(document.activeElement) ? document.activeElement.dataset.panel : null;
     // a document open from the list is not the list: the panel goes back to it instead
     const active = kind === "workbench" ? window.freehandWorkbench?.selected() : kind === "files" ? null : kind;
-    tabs.hidden = !TABS.some(([key]) => key === active);
+    tabs.hidden = !allTabs().some(([key]) => key === active);
     back.hidden = kind !== "files";
     $("drawer").classList.toggle("tabbed", !tabs.hidden);
     window.freehandStudio?.panelChanged?.(kind === "studio");
     if (active === "tasks") $("inbox").setAttribute("aria-current", "page");
     else $("inbox").removeAttribute("aria-current");
-    tabs.replaceChildren(...TABS.map(([key, en, cn]) => {
+    tabs.replaceChildren(...allTabs().map(([key, en, cn]) => {
       const b = button(key === active ? "on" : "", "", tr(en, cn));
       b.dataset.panel = key;
       b.setAttribute("aria-current", String(key === active));
@@ -495,7 +498,8 @@
     // changes only in a conversation; else what this conversation changed, if anything, or its files
     const sid = view.session, saved = recall("freehand.panelTab", null);
     const shows = { changes: Boolean(sid), files: true, git: Boolean(summary?.repo),
-      preview: Boolean(sid && recall("freehand.previewURLs", {})[sid]), studio: true };
+      preview: Boolean(sid && recall("freehand.previewURLs", {})[sid]), studio: true,
+      ...Object.fromEntries((window.freehandPlugins?.panels?.() || []).map((panel) => [panel.key, true])) };
     openPanel(saved && shows[saved] ? saved : sid && view.changes?.files?.length ? "changes" : "files");
   }
   panelToggle.addEventListener("click", togglePanel);
@@ -817,6 +821,7 @@
     drawHeader();
   });
   addEventListener("focus", () => soon(100));
-  window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, summary: () => summary };
+  window.freehandPanels = { drawTabs, openPanel, togglePanel, terminal, refresh, summary: () => summary,
+    refreshTabs: () => drawTabs(view.drawer) };
   drawAll();
 })();

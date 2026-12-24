@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from freehand import (__version__, attachments, builtins as builtin_catalog, connections, export, mcp,
-                      modelicons, session, studio, supervisor, ui, usercommands, workbench)
+                      modelicons, plugins, session, studio, supervisor, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, WATCH_EVERY_S, ControlError, Controller, history
 from freehand.file_index import PathMatches, git_files
 from freehand.file_response import CHUNK_SIZE, open_regular_file, send_file
@@ -1222,6 +1222,14 @@ class Handler(BaseHTTPRequestHandler):
                                                     "Content-Security-Policy": "sandbox; default-src 'none'; "
                                                                                "style-src 'unsafe-inline'"})
             return
+        if url.path.startswith("/plugin-assets/"):
+            parts = [urllib.parse.unquote(part) for part in url.path.split("/") if part]
+            found = plugins.asset(parts[1], "/".join(parts[2:])) if len(parts) >= 3 else None
+            if found is None:
+                self.reply(404, b"No such plugin asset.\n", "text/plain; charset=utf-8")
+                return
+            self.reply(200, found[0], found[1], {"Cache-Control": "no-cache"})
+            return
         if url.path in STATIC:
             if url.path == "/" and "token" in query:
                 ok = hmac.compare_digest(query["token"].encode(), self.hub.token.encode())
@@ -1330,6 +1338,8 @@ class Handler(BaseHTTPRequestHandler):
                           if active else {"active": False, "enabled": enabled})
             else:
                 raise ApiError(404, "Not found.")
+        elif parts == ["api", "plugins"]:
+            self.json(plugins.state(hub.location(query)))
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
         elif parts == ["api", "search"]:
@@ -1558,6 +1568,26 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 raise ApiError(400, str(exc)) from None
             return {"directories": [str(p) for p in directories]}
+        if len(parts) == 3 and parts[:2] == ["api", "plugins"]:
+            try:
+                if parts[2] == "toggle":
+                    cwd = hub.file_search_location(data)[0] or hub.cwd
+                    return plugins.toggle(str(data.get("id") or ""), data.get("enabled") is True, cwd)
+                if parts[2] == "settings":
+                    return plugins.save_settings(str(data.get("id") or ""), data.get("values"))
+                if parts[2] == "call":
+                    sid = data.get("session") if isinstance(data.get("session"), str) else ""
+                    if sid and not re.fullmatch(r"[A-Za-z0-9_.-]+", sid):
+                        sid = ""
+                    cwd = hub.file_search_location(data)[0] or hub.cwd
+                    return plugins.call_action(str(data.get("id") or ""), str(data.get("action") or ""),
+                                               data.get("args"), cwd=cwd, session_id=sid)
+                if parts[2] == "new":
+                    folder = plugins.create(str(data.get("name") or ""))
+                    return {"id": folder.name, "path": str(folder)}
+            except plugins.PluginError as exc:
+                raise ApiError(400, str(exc)) from None
+            raise ApiError(404, "Not found.")
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
             boolean_keys = ("progress_updates", "next_question", "computer_preview", "computer_animations",

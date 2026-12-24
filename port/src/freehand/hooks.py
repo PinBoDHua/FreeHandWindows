@@ -58,22 +58,20 @@ def _clamp_timeout(raw: Any, default: float = DEFAULT_TIMEOUT_S, *, minimum: flo
 
 
 def configured(event: str) -> list[dict[str, Any]]:
-    """Hook specs for *event* from user config.json: [{"command": str, "timeout_s": float}, ...]."""
+    """Hook specs for *event* from user config.json, then those enabled user plugins contribute."""
+    from freehand import plugins
     raw = session.load_settings().get("hooks")
-    if not isinstance(raw, dict):
-        return []
-    entries = raw.get(event)
+    out: list[dict[str, Any]] = []
+    entries = raw.get(event) if isinstance(raw, dict) else None
     if isinstance(entries, (str, dict)):
         entries = [entries]
-    if not isinstance(entries, list):
-        return []
-    out: list[dict[str, Any]] = []
-    for item in entries:
+    for item in entries if isinstance(entries, list) else []:
         if isinstance(item, str) and item.strip():
             out.append({"command": item.strip(), "timeout_s": DEFAULT_TIMEOUT_S})
         elif isinstance(item, dict) and isinstance(item.get("command"), str) and item["command"].strip():
             t = _clamp_timeout(item.get("timeout_s", DEFAULT_TIMEOUT_S), DEFAULT_TIMEOUT_S)
             out.append({"command": item["command"].strip(), "timeout_s": t})
+    out.extend(plugins.hook_specs(event))
     return out
 
 

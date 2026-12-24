@@ -58,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import calltrace as _trace
     from . import host as _host
     from . import imagefiles as _images
+    from . import plugins as _plugins
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -68,6 +69,7 @@ except ImportError:                    # run as a script (container mode): its o
     import calltrace as _trace  # noqa: E402
     import host as _host  # noqa: E402
     import imagefiles as _images  # noqa: E402
+    import plugins as _plugins  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -855,6 +857,7 @@ class Agent:
         specs = tool_specs(self.user, interactive=self._interactive)
         if self._interactive and self.user_input is not None:
             specs.append(self.user_input.spec)
+        specs.extend(_plugins.tool_specs())
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -2309,6 +2312,9 @@ class Agent:
                             elif name == "request_user_input" and interactive and self.user_input is not None:
                                 result = self.user_input(args, self._check_cancel)
                                 self.journal("tool_result", tool=name, result=result)
+                            elif isinstance(name, str) and _plugins.has_tool(name):
+                                result = _plugins.run_tool(name, args, cwd=self.cfg.get("workdir"),
+                                                           session_id=self.h.name)
                             else:
                                 result = f"unknown tool {name}"
                         except Cancelled:
