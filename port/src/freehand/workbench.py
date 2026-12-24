@@ -917,7 +917,16 @@ class Workbench:
         if action == "state":
             require("scope" not in data or data["scope"] == workbench_state.scope(),
                     "These drafts belong to another data folder.", 409)
-            return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            result = workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            # A failed save must leave the follow-up available on the next open.
+            receipts = data.get("returns")
+            if isinstance(receipts, dict):
+                for return_id, sid in receipts.items():
+                    controller = self.hub.controllers.get(sid) if isinstance(sid, str) else None
+                    if controller is not None:
+                        with controller.lock:
+                            controller.pending_returns.pop(return_id, None)
+            return result
         if action == "restore":
             name = data.get("id")
             source = managed_directory(auth.home() / "trash", name)
