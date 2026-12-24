@@ -1341,16 +1341,20 @@ class Studio:
             resolved = str(Path(path).resolve()) if path else ""
             owner = owners.get(resolved.lower()) if path else None
             task = self.task_for_session(owner[1]) if owner and owner[1] else None
-            dirty = 0
+            is_main = bool(resolved and resolved == str(root.resolve()))
+            dirty = untracked = 0
             if path and Path(path).is_dir():
                 with contextlib.suppress(Exception):
                     status = workbench.git(Path(path), "status", "--porcelain", timeout=5)
-                    dirty = len([ln for ln in status.splitlines() if ln.strip()])
+                    lines = [ln for ln in status.splitlines() if ln.strip()]
+                    untracked = len([ln for ln in lines if ln.startswith("??")])
+                    dirty = len(lines) - untracked       # untracked files do not block a merge
             out["worktrees"].append({"path": path, "branch": branch, "head": str(entry.get("HEAD") or "")[:7],
-                                     "main": bool(resolved and resolved == str(root.resolve())),
+                                     "main": is_main,
                                      "worker": owner[0] if owner else "", "task_id": (task or {}).get("id") or "",
                                      "task_title": (task or {}).get("title") or "",
-                                     "task_status": (task or {}).get("status") or "", "dirty": dirty})
+                                     "task_status": (task or {}).get("status") or "", "dirty": dirty,
+                                     "untracked": untracked})
         try:
             raw = workbench.git(root, "log", "--all", "--topo-order", "-n", "40", "--date=short",
                                 "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ad%x1f%D%x1e", timeout=8)
@@ -1949,6 +1953,8 @@ class Studio:
             for w in git.get("worktrees") or []:
                 bits = ["main" if w.get("main") else "worktree", w.get("branch") or "?",
                         f"head {w.get('head')}", f"dirty {w.get('dirty', 0)}"]
+                if not w.get("main") and w.get("untracked"):
+                    bits.append(f"untracked {w['untracked']}")
                 if w.get("task_id"):
                     bits.append(f"task {w['task_id']} [{w.get('task_status')}] {w.get('task_title')}")
                 if w.get("worker"):

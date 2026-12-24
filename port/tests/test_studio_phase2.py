@@ -179,6 +179,7 @@ def test_worktrees_pm_commits_merges_and_the_git_views(client, tmp_path, monkeyp
     try:
         session.save_setting("api_base", srv.url)
         session.set_trust(tmp_path, True)
+        (tmp_path / "local-notes.md").write_text("untracked notes" + chr(10), encoding="utf-8")
         sup = client.hub.studio
         client.request("/api/studio/state")
         assert sup.act({"action": "prefs", "plan_approval": False, "concurrency": 1})["ok"] is True
@@ -199,15 +200,18 @@ def test_worktrees_pm_commits_merges_and_the_git_views(client, tmp_path, monkeyp
 
         git = state_of(client)["git"]
         assert git["repo"] is True and git["branch"] == "main" and len(git["worktrees"]) >= 2
+        main_wt = next(w for w in git["worktrees"] if w["main"])
+        assert main_wt["dirty"] == 0 and main_wt["untracked"] >= 1
         mine = next(w for w in git["worktrees"] if w["worker"] == "worker-1-1")
-        assert mine["task_id"] == "T1" and mine["dirty"] >= 1 and mine["main"] is False
+        assert mine["task_id"] == "T1" and mine["dirty"] == 0 and mine["untracked"] >= 1
+        assert mine["main"] is False
         assert any(branch in g["refs"] for g in git["graph"]) and git["graph"][0]["short"]
 
         committed = json.loads(sup._tool("pm", "commit_worktree", {"task_id": "T1", "message": "Add work.txt"}))
         assert committed["ok"] is True and committed["committed"] is True
         git = state_of(client)["git"]
         mine = next(w for w in git["worktrees"] if w["worker"] == "worker-1-1")
-        assert mine["dirty"] == 0
+        assert mine["dirty"] == 0 and mine["untracked"] == 0
 
         merged = json.loads(sup._tool("pm", "merge_task", {"task_id": "T1"}))
         assert merged["ok"] is True and merged["into"] == "main"

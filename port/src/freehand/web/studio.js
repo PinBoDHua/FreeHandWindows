@@ -508,7 +508,9 @@
         card.append(top);
         const bits = [];
         if (w.task_status) bits.push(stateLabel(TASK_STATES, w.task_status));
-        bits.push(w.dirty ? tr(`${w.dirty} uncommitted file(s)`, `${w.dirty} 个未提交改动`) : tr("clean", "干净"));
+        const pending = (w.dirty || 0) + (w.untracked || 0);
+        bits.push(pending ? tr(`${pending} uncommitted file(s)`, `${pending} 个未提交改动`)
+          : tr("clean", "干净"));
         card.append(el("div", "stu-wt-meta", bits.join(" · ")));
         card.append(el("div", "stu-wt-path", w.path || ""));
         const t = w.task_id ? (data.tasks || []).find((x) => x.id === w.task_id) : null;
