@@ -1,4 +1,4 @@
-"""Plugin page scripts in a real browser: a status-bar item, a side-panel tab and Settings -> Plugins."""
+"""Plugin page scripts in a real browser: status bar, side panel, shared storage and Settings -> Plugins."""
 from __future__ import annotations
 
 import json
@@ -23,44 +23,87 @@ def make_ui_plugin(home: Path) -> Path:
         "settings": [{"key": "greeting", "type": "string", "default": "Hello"}],
         "actions": {"greet": {"command": [sys.executable, "action.py"]}},
     }), encoding="utf-8")
-    (folder / "action.py").write_text(
-        "import json, sys\n"
-        "request = json.load(sys.stdin)\n"
-        "salutation = request['settings']['greeting']\n"
-        "who = request['args'].get('who', 'plugin')\n"
-        "print(json.dumps({'message': salutation + ', ' + who}))\n", encoding="utf-8")
-    (folder / "ui.css").write_text(".greeter-panel { color: rgb(1, 2, 3); }\n", encoding="utf-8")
-    (folder / "ui.js").write_text(
-        "(() => {\n"
-        "  window.freehandPlugins.register({\n"
-        "    id: 'greeter',\n"
-        "    setup(ctx) {\n"
-        "      ctx.addStatusItem({\n"
-        "        id: 'chip', order: 5, title: 'Greeter',\n"
-        "        async mount(node) {\n"
-        "          const answer = await ctx.call('greet', { who: 'status' });\n"
-        "          node.textContent = answer.message;\n"
-        "        },\n"
-        "      });\n"
-        "      ctx.addPanel({\n"
-        "        id: 'main', title: 'Greeter', titleZh: '问候',\n"
-        "        render(container, pctx) {\n"
-        "          const box = document.createElement('div');\n"
-        "          box.className = 'greeter-panel';\n"
-        "          const echo = document.createElement('p');\n"
-        "          echo.textContent = 'Greeting: ' + pctx.settings.greeting;\n"
-        "          box.append(echo);\n"
-        "          container.append(box);\n"
-        "        },\n"
-        "      });\n"
-        "    },\n"
-        "  });\n"
-        "})();\n", encoding="utf-8")
+    (folder / "action.py").write_text("""import json, sys
+request = json.load(sys.stdin)
+salutation = request['settings']['greeting']
+who = request['args'].get('who', 'plugin')
+print(json.dumps({'message': salutation + ', ' + who}))
+""", encoding="utf-8")
+    (folder / "ui.css").write_text(".greeter-panel { color: rgb(1, 2, 3); }", encoding="utf-8")
+    (folder / "ui.js").write_text("""(() => {
+  window.freehandPlugins.register({
+    id: 'greeter',
+    setup(ctx) {
+      ctx.addStatusItem({
+        id: 'chip', order: 5, title: 'Greeter',
+        async mount(node) {
+          const paint = async () => {
+            const answer = await ctx.call('greet', { who: 'status' });
+            node.textContent = answer.message;
+          };
+          ctx.on('settings', (detail) => { if (detail.id === 'greeter') void paint(); });
+          await paint();
+        },
+      });
+      ctx.addPanel({
+        id: 'main', title: 'Greeter', titleZh: '问候',
+        render(container, pctx) {
+          const box = document.createElement('div');
+          box.className = 'greeter-panel';
+          const echo = document.createElement('p');
+          echo.className = 'greeter-echo';
+          echo.textContent = 'Greeting: ' + pctx.settings.greeting;
+          pctx.on('settings', (detail) => {
+            if (detail.id === 'greeter') echo.textContent = 'Greeting: ' + detail.values.greeting;
+          });
+          const count = document.createElement('p');
+          count.className = 'greeter-count';
+          const bump = document.createElement('button');
+          bump.type = 'button';
+          bump.className = 'btn greeter-bump';
+          bump.textContent = 'Count';
+          bump.addEventListener('click', async () => {
+            const next = ((await pctx.storage.get('count')) || 0) + 1;
+            await pctx.storage.set('count', next);
+            count.textContent = String(next);
+          });
+          const reset = document.createElement('button');
+          reset.type = 'button';
+          reset.className = 'btn greeter-reset';
+          reset.textContent = 'Reset';
+          reset.addEventListener('click', async () => {
+            await pctx.storage.delete('count');
+            count.textContent = '0';
+          });
+          void (async () => { count.textContent = String((await pctx.storage.get('count')) || 0); })();
+          box.append(echo, count, bump, reset);
+          container.append(box);
+        },
+      });
+    },
+  });
+})();
+""", encoding="utf-8")
+    return folder
+
+
+def make_broken_ui_plugin(home: Path) -> Path:
+    folder = home / "plugins" / "broken"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "plugin.json").write_text(json.dumps({
+        "id": "broken", "name": "Broken", "ui": {"script": "ui.js"},
+    }), encoding="utf-8")
+    (folder / "ui.js").write_text("""window.freehandPlugins.register({
+  id: 'broken',
+  setup() { throw new Error('boom in setup'); },
+});
+""", encoding="utf-8")
     return folder
 
 
 def test_plugin_status_item_side_panel_and_settings_page(client, chrome_page, isolated_home):
     make_ui_plugin(isolated_home)
+    make_broken_ui_plugin(isolated_home)
     page = chrome_page
     url = server.address(client.httpd, client.hub)
     page.navigate(url)
@@ -68,12 +111,16 @@ def test_plugin_status_item_side_panel_and_settings_page(client, chrome_page, is
                   " && Boolean(window.freehandPlugins && window.freehandPlugins.state.loaded)")
     page.wait_for("document.querySelector('#plugin-status .plugin-status-item')?.textContent === 'Hello, status'")
     assert page.eval("Boolean(document.querySelector('link[data-plugin=greeter]'))")
+    assert page.eval("window.freehandPlugins.state.uiErrors.broken[0]") == "boom in setup"
 
     page.eval("window.freehandPanels.openPanel('plugin:greeter:main')")
     page.wait_for("document.getElementById('drawer-title').textContent === 'Greeter'")
     page.wait_for("Boolean(document.querySelector('.plugin-panel .greeter-panel'))")
-    assert page.eval("document.querySelector('.plugin-panel .greeter-panel').textContent") == "Greeting: Hello"
+    assert page.eval("document.querySelector('.plugin-panel .greeter-echo').textContent") == "Greeting: Hello"
     assert page.eval("getComputedStyle(document.querySelector('.greeter-panel')).color") == "rgb(1, 2, 3)"
+    page.wait_for("document.querySelector('.plugin-panel .greeter-count').textContent === '0'")
+    page.eval("document.querySelector('.plugin-panel .greeter-bump').click()")
+    page.wait_for("document.querySelector('.plugin-panel .greeter-count').textContent === '1'")
     page.wait_for("document.querySelector('.drawer-tabs button[data-panel=\"plugin:greeter:main\"]')"
                   "?.classList.contains('on')")
 
@@ -82,6 +129,9 @@ def test_plugin_status_item_side_panel_and_settings_page(client, chrome_page, is
     page.eval("void openSettings('plugins')")
     page.wait_for("Boolean(document.querySelector('.plugin-card[data-plugin=greeter]'))")
     assert "1.2.0" in page.eval("document.querySelector('.plugin-card[data-plugin=greeter]').textContent")
+    page.wait_for("Boolean(document.querySelector('.plugin-card[data-plugin=broken]'))")
+    assert "Page script: boom in setup" in page.eval(
+        "document.querySelector('.plugin-card[data-plugin=broken]').textContent")
     page.eval("""(() => {
         const card = document.querySelector('.plugin-card[data-plugin=greeter]');
         const input = card.querySelector('input[data-key=greeting]');
@@ -92,9 +142,16 @@ def test_plugin_status_item_side_panel_and_settings_page(client, chrome_page, is
     page.wait_for("document.querySelector('.plugin-card[data-plugin=greeter] input[data-key=greeting]').value === 'Hi'"
                   " && window.freehandPlugins.state.plugins.find((p) => p.id === 'greeter')"
                   ".settings.values.greeting === 'Hi'")
+    page.wait_for("document.querySelector('#plugin-status .plugin-status-item')?.textContent === 'Hi, status'")
+    assert page.eval("document.querySelector('.plugin-panel .greeter-echo').textContent") == "Greeting: Hi"
+
     page.navigate(url)
     page.wait_for("Boolean(view.overview && view.overview.version)"
                   " && Boolean(window.freehandPlugins && window.freehandPlugins.state.loaded)")
     page.wait_for("document.querySelector('#plugin-status .plugin-status-item')?.textContent === 'Hi, status'")
+    page.eval("window.freehandPanels.openPanel('plugin:greeter:main')")
+    page.wait_for("document.querySelector('.plugin-panel .greeter-count')?.textContent === '1'")
+    page.eval("document.querySelector('.plugin-panel .greeter-reset').click()")
+    page.wait_for("document.querySelector('.plugin-panel .greeter-count').textContent === '0'")
     assert not page.exceptions, page.exceptions
     assert not page.console_errors, page.console_errors

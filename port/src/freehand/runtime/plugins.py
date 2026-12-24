@@ -43,10 +43,19 @@ DEFAULT_TOOL_TIMEOUT_S = 60.0
 DEFAULT_ACTION_TIMEOUT_S = 30.0
 MAX_TIMEOUT_S = 600.0
 MAX_OUTPUT_BYTES = 100_000
+STATE_FILE = "state.json"
+STATE_LOCK_FILE = "state.lock"
+STATE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+STATE_MAX_KEYS = 200
+STATE_MAX_BYTES = 256 * 1024
 
 
 class PluginRunError(Exception):
     """A plugin command could not run, timed out, or its runner could not be started."""
+
+
+class PluginStateError(ValueError):
+    """A plugin's stored state could not be read or updated as asked."""
 
 
 def home() -> Path:
@@ -61,6 +70,79 @@ def plugins_dir() -> Path:
 def data_dir(plugin_id: str) -> Path:
     """A folder a plugin may use for its own files; created on first use."""
     return home() / "plugin-data" / plugin_id
+
+
+def _valid_state_id(plugin_id: str) -> None:
+    if not isinstance(plugin_id, str) or not ID_RE.fullmatch(plugin_id):
+        raise PluginStateError("invalid plugin id")
+
+
+def state_path(plugin_id: str) -> Path:
+    """The JSON object a plugin's page script, actions and tools share under its data folder."""
+    _valid_state_id(plugin_id)
+    return data_dir(plugin_id) / STATE_FILE
+
+
+def load_state(plugin_id: str) -> dict[str, Any]:
+    """The plugin's stored key/value state; missing or unreadable files read as an empty object."""
+    _valid_state_id(plugin_id)
+    try:
+        target = state_path(plugin_id)
+        if target.stat().st_size > STATE_MAX_BYTES * 4:
+            return {}
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _checked_key(key: Any) -> str:
+    if not isinstance(key, str) or not STATE_KEY_RE.fullmatch(key):
+        raise PluginStateError(
+            f"storage key {key!r} must be letters, digits, '_', '-', '.' or ':' (1-64 characters).")
+    return key
+
+
+def update_state(plugin_id: str, *, set_values: "dict[str, Any] | None" = None,
+                 remove: "list[str] | None" = None, clear: Any = False) -> dict[str, Any]:
+    """Apply one atomic patch (clear, then remove, then set) to state.json and return the new values."""
+    _valid_state_id(plugin_id)
+    if set_values is not None and not isinstance(set_values, dict):
+        raise PluginStateError("set must be an object of key -> JSON value.")
+    if not isinstance(clear, bool):
+        raise PluginStateError("clear must be true or false.")
+    if remove is not None and not isinstance(remove, list):
+        raise PluginStateError("remove must be a list of keys.")
+    additions = {_checked_key(key): value for key, value in (set_values or {}).items()}
+    removals = [_checked_key(key) for key in (remove or [])]
+    folder = data_dir(plugin_id)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with host.FileLock(folder / STATE_LOCK_FILE):
+            values = {} if clear else load_state(plugin_id)
+            values.update(additions)
+            for key in removals:
+                values.pop(key, None)
+            if len(values) > STATE_MAX_KEYS:
+                raise PluginStateError(f"plugin state is limited to {STATE_MAX_KEYS} keys.")
+            try:
+                raw = json.dumps(values, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            except (TypeError, ValueError) as exc:
+                raise PluginStateError(f"plugin state must be JSON: {exc}") from None
+            if len(raw.encode("utf-8")) > STATE_MAX_BYTES:
+                raise PluginStateError(f"plugin state is limited to {STATE_MAX_BYTES // 1024} KB.")
+            fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=str(folder))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline=chr(10)) as handle:
+                    handle.write(raw)
+                host.replace_file(tmp, folder / STATE_FILE, timeout=2.0)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+    except OSError as exc:
+        raise PluginStateError(f"could not save plugin state: {exc}") from None
+    return values
 
 
 def load_config() -> dict[str, Any]:
@@ -554,6 +636,7 @@ def run_external(record: dict[str, Any], command: Any, payload: Any, *, cwd: "Pa
            "FREEHAND_PLUGIN_ID": plugin_id,
            "FREEHAND_PLUGIN_DIR": str(folder),
            "FREEHAND_PLUGIN_DATA": str(data),
+           "FREEHAND_PLUGIN_STATE": str(data / STATE_FILE),
            "FREEHAND_HOME": str(home()),
            "FREEHAND_PLUGIN_SETTINGS": json.dumps(settings, ensure_ascii=False)}
     timeout = max(1.0, min(float(timeout_s or DEFAULT_ACTION_TIMEOUT_S), MAX_TIMEOUT_S))

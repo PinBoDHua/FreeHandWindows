@@ -1340,6 +1340,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, "Not found.")
         elif parts == ["api", "plugins"]:
             self.json(plugins.state(hub.location(query)))
+        elif parts == ["api", "plugins", "storage"]:
+            try:
+                self.json(plugins.storage(str(query.get("id") or "")))
+            except plugins.PluginError as exc:
+                raise ApiError(400, str(exc)) from None
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
         elif parts == ["api", "search"]:
@@ -1575,6 +1580,9 @@ class Handler(BaseHTTPRequestHandler):
                     return plugins.toggle(str(data.get("id") or ""), data.get("enabled") is True, cwd)
                 if parts[2] == "settings":
                     return plugins.save_settings(str(data.get("id") or ""), data.get("values"))
+                if parts[2] == "storage":
+                    return plugins.update_storage(str(data.get("id") or ""), set_values=data.get("set"),
+                                                  remove=data.get("remove"), clear=data.get("clear", False))
                 if parts[2] == "call":
                     sid = data.get("session") if isinstance(data.get("session"), str) else ""
                     if sid and not re.fullmatch(r"[A-Za-z0-9_.-]+", sid):

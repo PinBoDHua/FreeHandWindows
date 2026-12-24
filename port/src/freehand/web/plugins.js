@@ -10,7 +10,7 @@
   const listeners = new Map();
   const info = new Map();
   const contexts = new Map();
-  const state = { loaded: false, plugins: [], error: null };
+  const state = { loaded: false, plugins: [], error: null, uiErrors: {} };
 
   const zh = () => document.documentElement.lang === "zh-CN";
   const node = (tag, cls, text) => {
@@ -26,6 +26,11 @@
     return current("cwd") ? { cwd: current("cwd") } : {};
   };
   const warn = (message, err) => console.warn(`plugin ${message}:`, err);
+  const noteUiError = (id, err) => {
+    const message = String((err && err.message) || err || "interface error");
+    const list = state.uiErrors[id] || (state.uiErrors[id] = []);
+    if (!list.includes(message)) list.push(message);
+  };
 
   // ---- events ----------------------------------------------------------------------------------------------------
   function on(event, handler) {
@@ -41,13 +46,36 @@
   for (const name of ["state", "changes", "session-created", "read-change", "storage"]) {
     window.addEventListener(`freehand-${name}`, (event) => emit(name, event.detail || event));
   }
+  window.addEventListener("error", (event) => {
+    const match = String(event.filename || "").match(/\/plugin-assets\/([^/]+)\//);
+    if (match) noteUiError(decodeURIComponent(match[1]), event.message || "script error");
+  });
 
   // ---- calls into a plugin's actions -----------------------------------------------------------------------------
   async function callAction(id, action, args) {
     return api("/api/plugins/call", { id, action, args: args || {}, ...place() });
   }
   async function savePluginSettings(id, values) {
-    return api("/api/plugins/settings", { id, values });
+    const result = await api("/api/plugins/settings", { id, values });
+    const saved = result && result.values ? { ...result.values } : {};
+    const entry = info.get(id);
+    if (entry) entry.settings = { ...(entry.settings || {}), values: saved };
+    emit("settings", { id, values: saved });
+    return result;
+  }
+  function storageFor(id) {
+    const load = async () => (await api(`/api/plugins/storage?id=${encodeURIComponent(id)}`)).values || {};
+    return {
+      get: async (key) => (await load())[key],
+      all: async () => ({ ...(await load()) }),
+      set: async (key, value) => {
+        if (typeof key !== "string" || !key) throw new Error("storage key must be a non-empty string");
+        const result = await api("/api/plugins/storage", { id, set: { [key]: value } });
+        return (result.values || {})[key];
+      },
+      delete: async (key) => { await api("/api/plugins/storage", { id, remove: [String(key)] }); },
+      clear: async () => { await api("/api/plugins/storage", { id, clear: true }); },
+    };
   }
 
   // ---- what a plugin script is handed in setup(ctx) ----------------------------------------------------------------
@@ -61,6 +89,7 @@
       get plugin() { return info.get(id) || null; },
       call: (action, args) => callAction(id, action, args),
       saveSettings: (values) => savePluginSettings(id, values),
+      storage: storageFor(id),
       addStatusItem: (item) => addStatusItem(id, item),
       addPanel: (panel) => addPanel(id, panel),
       addSettingsCard: (card) => addSettingsCard(id, card),
@@ -79,7 +108,7 @@
       throw new Error("addStatusItem needs {id, mount(node, ctx)}");
     }
     const entry = { plugin: id, id: String(item.id), order: Number(item.order) || 100, title: item.title || "",
-      mount: item.mount };
+      mount: item.mount, update: typeof item.update === "function" ? item.update : null };
     statusItems.push(entry);
     drawStatus();
     return entry;
@@ -103,6 +132,16 @@
         }
         try {
           const result = item.mount(slot, context(item.plugin));
+          if (result && typeof result.catch === "function") {
+            result.catch((err) => { warn(`status item ${item.id}`, err); slot.textContent = "!"; });
+          }
+        } catch (err) {
+          warn(`status item ${item.id}`, err);
+          slot.textContent = "!";
+        }
+      } else if (item.update) {
+        try {
+          const result = item.update(slot, context(item.plugin));
           if (result && typeof result.catch === "function") {
             result.catch((err) => { warn(`status item ${item.id}`, err); slot.textContent = "!"; });
           }
@@ -167,9 +206,12 @@
     def.__freehandStarted = true;
     try {
       const result = def.setup(context(String(def.id)));
-      if (result && typeof result.catch === "function") result.catch((err) => warn(`setup ${def.id}`, err));
+      if (result && typeof result.catch === "function") {
+        result.catch((err) => { warn(`setup ${def.id}`, err); noteUiError(String(def.id), err); });
+      }
     } catch (err) {
       warn(`setup ${def.id}`, err);
+      noteUiError(String(def.id), err);
     }
   }
 
@@ -186,6 +228,7 @@
     state.error = null;
     info.clear();
     for (const entry of state.plugins) info.set(entry.id, entry);
+    if (state.loaded) emit("plugins", { ids: state.plugins.map((entry) => entry.id) });
     return state.plugins;
   }
   const loadStyle = (id, href) => new Promise((resolve) => {
@@ -194,7 +237,11 @@
     link.href = href;
     link.dataset.plugin = id;
     link.addEventListener("load", resolve, { once: true });
-    link.addEventListener("error", () => { warn(`stylesheet ${id}`, href); resolve(); }, { once: true });
+    link.addEventListener("error", () => {
+      warn(`stylesheet ${id}`, href);
+      noteUiError(id, `stylesheet failed to load: ${href}`);
+      resolve();
+    }, { once: true });
     document.head.append(link);
   });
   const loadScript = (id, src) => new Promise((resolve) => {
@@ -203,7 +250,11 @@
     script.async = false;
     script.dataset.plugin = id;
     script.addEventListener("load", resolve, { once: true });
-    script.addEventListener("error", () => { warn(`script ${id}`, src); resolve(); }, { once: true });
+    script.addEventListener("error", () => {
+      warn(`script ${id}`, src);
+      noteUiError(id, `script failed to load: ${src}`);
+      resolve();
+    }, { once: true });
     document.body.append(script);
   });
   async function boot() {
@@ -288,7 +339,9 @@
     head.append(toggle);
     card.append(head);
     if (entry.description) card.append(node("p", "plugin-desc", entry.description));
-    for (const [cls, items] of [["plugin-errors", entry.errors || []], ["plugin-warnings", entry.warnings || []]]) {
+    const uiErrors = (state.uiErrors[entry.id] || []).map((message) => `Page script: ${message}`);
+    for (const [cls, items] of [["plugin-errors", [...(entry.errors || []), ...uiErrors]],
+      ["plugin-warnings", entry.warnings || []]]) {
       if (!items.length) continue;
       const list = node("ul", cls);
       for (const item of items) list.append(node("li", "", item));

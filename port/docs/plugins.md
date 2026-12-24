@@ -10,7 +10,7 @@ Windows):
 
 ```text
 ~/.freehand/plugins/<id>/plugin.json
-~/.freehand/plugin-data/<id>/          files a plugin's actions may write
+~/.freehand/plugin-data/<id>/          plugin state (state.json) and files a plugin may use
 ```
 
 A project may also ship `.freehand/plugins/<id>/` (only read in a folder the person trusts). Project plugins are
@@ -107,10 +107,11 @@ window.freehandPlugins.register({
 | Member | Meaning |
 | --- | --- |
 | `ctx.id`, `ctx.name`, `ctx.version` | The plugin's identity. |
-| `ctx.settings` | Current settings values (read-only copy; saved settings arrive after a reload/refresh). |
+| `ctx.settings` | Current settings values (read-only copy; updated when settings are saved). |
 | `ctx.call(action, args)` | Run one of the manifest's `actions`; returns its JSON reply. |
-| `ctx.saveSettings(values)` | Save declared settings for this plugin. |
-| `ctx.addStatusItem({id, order, title, mount(node)})` | A small item in the composer's status bar. |
+| `ctx.saveSettings(values)` | Save declared settings for this plugin; updates `ctx.settings` and emits `settings`. |
+| `ctx.storage` | Per-plugin JSON state shared with actions and tools: `get`, `all`, `set`, `delete`, `clear`. |
+| `ctx.addStatusItem({id, order, title, mount(node), update(node)})` | A small item in the composer's status bar; optional `update` runs again when the plugin list refreshes. |
 | `ctx.addPanel({id, title, titleZh, render(container, ctx)})` | A tab in the side panel. |
 | `ctx.addSettingsCard({id, render(container, ctx)})` | Extra settings UI on the plugin's card. |
 | `ctx.on(event, handler)` | Subscribe to page events; returns an unsubscribe function. |
@@ -118,9 +119,11 @@ window.freehandPlugins.register({
 | `ctx.toast(message)` | Show a short notification. |
 | `ctx.request(path, body)` | Call a same-origin `/api/...` endpoint (uses Freehand's auth headers). |
 
-The page emits `ready` after plugin scripts load, and forwards these existing page events: `state` (the open
-conversation or workspace changed), `changes` (file changes arrived), `session-created`, `read-change` and
-`storage`. A plugin can also inspect the page's `view` object or call `/api/...` endpoints through `ctx.request`.
+The page emits `ready` after plugin scripts load, `settings` (`{id, values}`) when settings are saved through
+`ctx.saveSettings` or Settings → Plugins, and `plugins` (`{ids}`) after the plugin list is refreshed. It also
+forwards these existing page events: `state` (the open conversation or workspace changed), `changes` (file changes
+arrived), `session-created`, `read-change` and `storage`. A plugin can also inspect the page's `view` object or call
+`/api/...` endpoints through `ctx.request`.
 
 ### Actions
 
@@ -141,8 +144,8 @@ The request on stdin is:
  "cwd": "D:\work", "session": "", "settings": {"greeting": "Hello"}}
 ```
 
-Environment variables `FREEHAND_PLUGIN_ID`, `FREEHAND_PLUGIN_DIR`, `FREEHAND_PLUGIN_DATA`, `FREEHAND_HOME` and
-`FREEHAND_PLUGIN_SETTINGS` (JSON) are set for the process. If stdout parses as a JSON object it is returned as-is;
+Environment variables `FREEHAND_PLUGIN_ID`, `FREEHAND_PLUGIN_DIR`, `FREEHAND_PLUGIN_DATA`, `FREEHAND_PLUGIN_STATE`
+(the plugin's `state.json`), `FREEHAND_HOME` and `FREEHAND_PLUGIN_SETTINGS` (JSON) are set for the process. If stdout parses as a JSON object it is returned as-is;
 other text comes back as `{"text": "..."}`. A non-zero exit or timeout is an error (`timeout_s` defaults to 30,
 max 600 seconds). `ctx.call` posts to `/api/plugins/call`; from a terminal use
 `freehand plugin call NAME ACTION '{"key": "value"}'`.
@@ -204,7 +207,25 @@ a server the person configured under the same name wins. User plugins only.
 Types are `string`, `text`, `boolean`, `number` and `select` (with `options`). Values are stored in
 `config.json` under `"plugins": {"settings": {"<id>": {...}}}` and are available to actions and tools in the
 request JSON and `FREEHAND_PLUGIN_SETTINGS`, to hooks in the environment (`FREEHAND_PLUGIN_SETTINGS`) and to page
-scripts as `ctx.settings`.
+scripts as `ctx.settings`. Saving settings updates `ctx.settings` immediately and emits the `settings` event.
+
+### Storage
+
+Each plugin has one JSON object at `~/.freehand/plugin-data/<id>/state.json` that its page script, actions and
+tools share. Page scripts use `ctx.storage`:
+
+| Call | Meaning |
+| --- | --- |
+| `await ctx.storage.get(key)` | The stored value, or `undefined`. |
+| `await ctx.storage.all()` | A copy of every key. |
+| `await ctx.storage.set(key, value)` | Store one JSON value. |
+| `await ctx.storage.delete(key)` | Remove one key. |
+| `await ctx.storage.clear()` | Remove every key. |
+
+Keys are 1–64 letters, digits, `_`, `-`, `.` or `:`; a plugin may keep up to 200 keys and 256 KB of serialized
+state. Updates are atomic and available only while the plugin is installed and enabled. Actions and tools receive
+the file's path as `FREEHAND_PLUGIN_STATE` and may read or write it directly (under the same lock file, `state.lock`,
+if they run alongside the page), so a long-running job can persist progress that `ctx.storage.get` reads back.
 
 ## Enabling, disabling and config
 
@@ -257,6 +278,8 @@ The local server (behind the same sign-in as every other `/api/` route) exposes:
 | `GET /api/plugins?cwd=...` | — | Everything Settings → Plugins shows. |
 | `POST /api/plugins/toggle` | `{"id", "enabled", "cwd"?}` | Enable or disable one plugin. |
 | `POST /api/plugins/settings` | `{"id", "values"}` | Validate and save declared settings. |
+| `GET /api/plugins/storage?id=...` | — | One plugin's stored state (`{"id", "values"}`). |
+| `POST /api/plugins/storage` | `{"id", "set"?, "remove"?, "clear"?}` | Apply one storage patch and return the new values. |
 | `POST /api/plugins/call` | `{"id", "action", "args"?, "cwd"?, "session"?}` | Run an action. |
 | `POST /api/plugins/new` | `{"name"}` | Create a starter plugin in `~/.freehand/plugins`. |
 | `GET /plugin-assets/<id>/<path>` | — | Static files from an enabled user plugin (same-origin, host-checked). |

@@ -379,3 +379,88 @@ def test_plugin_tool_runs_in_a_real_web_turn(tmp_path, isolated_home):
     finally:
         c.close()
         srv.close()
+
+
+def test_plugin_storage_is_shared_with_actions_and_bounded(tmp_path, isolated_home):
+    script = """
+import json, os, sys
+json.load(sys.stdin)
+with open(os.environ["FREEHAND_PLUGIN_STATE"], encoding="utf-8") as fh:
+    state = json.load(fh)
+print(json.dumps({"state": state, "path": os.environ["FREEHAND_PLUGIN_STATE"],
+                  "data": os.environ["FREEHAND_PLUGIN_DATA"]}))
+"""
+    make_plugin(isolated_home / "plugins", "keeper", {
+        "actions": {"show": {"command": [sys.executable, "show.py"]}},
+    }, {"show.py": script})
+    assert plugins.storage("keeper") == {"id": "keeper", "values": {}}
+    saved = plugins.update_storage("keeper", set_values={"count": 2, "nested": {"ok": True}})
+    assert saved == {"id": "keeper", "values": {"count": 2, "nested": {"ok": True}}}
+    state_file = rt.state_path("keeper")
+    assert json.loads(state_file.read_text(encoding="utf-8")) == saved["values"]
+    answer = plugins.call_action("keeper", "show", {})
+    assert answer["state"] == saved["values"]
+    assert Path(answer["path"]) == state_file and Path(answer["data"]) == rt.data_dir("keeper")
+    state_file.write_text(json.dumps({"from_action": 7}), encoding="utf-8")
+    assert plugins.storage("keeper")["values"] == {"from_action": 7}
+    assert plugins.update_storage("keeper", set_values={"a": 1}, remove=["from_action"])["values"] == {"a": 1}
+    assert plugins.update_storage("keeper", clear=True)["values"] == {}
+    with pytest.raises(plugins.PluginError, match="storage key"):
+        plugins.update_storage("keeper", set_values={"Bad Key": 1})
+    with pytest.raises(plugins.PluginError, match="must be JSON"):
+        plugins.update_storage("keeper", set_values={"n": float("nan")})
+    with pytest.raises(plugins.PluginError, match="limited to 256 KB"):
+        plugins.update_storage("keeper", set_values={"blob": "x" * rt.STATE_MAX_BYTES})
+    too_many = {f"k{index}": index for index in range(rt.STATE_MAX_KEYS + 1)}
+    with pytest.raises(plugins.PluginError, match="limited to 200 keys"):
+        plugins.update_storage("keeper", set_values=too_many)
+    with pytest.raises(plugins.PluginError, match="clear must be"):
+        plugins.update_storage("keeper", clear="yes")
+    with pytest.raises(plugins.PluginError, match="remove must be"):
+        plugins.update_storage("keeper", remove="a")
+    with pytest.raises(plugins.PluginError, match="set must be an object"):
+        plugins.update_storage("keeper", set_values=[1])
+    assert plugins.storage("keeper")["values"] == {}
+    state_file.write_text("{not json", encoding="utf-8")
+    assert plugins.storage("keeper")["values"] == {}
+    plugins.toggle("keeper", False, isolated_home)
+    with pytest.raises(plugins.PluginError, match="not installed or not enabled"):
+        plugins.storage("keeper")
+    with pytest.raises(plugins.PluginError, match="not installed or not enabled"):
+        plugins.update_storage("keeper", set_values={"a": 1})
+
+
+def test_web_plugin_storage_api(tmp_path, isolated_home):
+    script = """
+import json, os, sys
+json.load(sys.stdin)
+with open(os.environ["FREEHAND_PLUGIN_STATE"], encoding="utf-8") as fh:
+    state = json.load(fh)
+print(json.dumps({"state": state}))
+"""
+    make_plugin(isolated_home / "plugins", "store", {
+        "actions": {"show": {"command": [sys.executable, "show.py"]}},
+    }, {"show.py": script})
+    c = Client(tmp_path)
+    try:
+        assert c.request("/api/plugins/storage?id=store", token=False)[0] == 403
+        status, data = c.request("/api/plugins/storage?id=store")
+        assert status == 200 and data == {"id": "store", "values": {}}
+        status, data = c.request("/api/plugins/storage", {"id": "store", "set": {"count": 1, "mode": "a"}})
+        assert status == 200 and data["values"] == {"count": 1, "mode": "a"}
+        status, data = c.request("/api/plugins/storage",
+                                 {"id": "store", "set": {"count": 2}, "remove": ["mode"]})
+        assert status == 200 and data["values"] == {"count": 2}
+        status, data = c.request("/api/plugins/storage", {"id": "store", "clear": True})
+        assert status == 200 and data["values"] == {}
+        assert c.request("/api/plugins/storage", {"id": "store", "set": {"Bad Key": 1}})[0] == 400
+        assert c.request("/api/plugins/storage", {"id": "store", "set": {"blob": "x" * 300000}})[0] == 400
+        assert c.request("/api/plugins/storage", {"id": "ghost"})[0] == 400
+        status, data = c.request("/api/plugins/storage", {"id": "store", "set": {"n": 3}})
+        assert status == 200
+        status, answer = c.request("/api/plugins/call", {"id": "store", "action": "show"})
+        assert status == 200 and answer["state"] == {"n": 3}
+        c.request("/api/plugins/toggle", {"id": "store", "enabled": False, "cwd": str(tmp_path)})
+        assert c.request("/api/plugins/storage?id=store")[0] == 400
+    finally:
+        c.close()

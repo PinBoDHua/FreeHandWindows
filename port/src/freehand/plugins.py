@@ -308,6 +308,30 @@ def call_action(plugin_id: str, action: str, args: Any = None, cwd: Path | None 
     return parsed if isinstance(parsed, dict) else {"value": parsed}
 
 
+def _enabled_user(plugin_id: str) -> dict[str, Any]:
+    record = next((candidate for candidate in user_enabled() if candidate["id"] == plugin_id), None)
+    if record is None:
+        raise PluginError(f"Plugin '{plugin_id}' is not installed or not enabled.")
+    return record
+
+
+def storage(plugin_id: str) -> dict[str, Any]:
+    """The JSON object a plugin's page script, actions and tools share in its data folder."""
+    _enabled_user(plugin_id)
+    return {"id": plugin_id, "values": _rt.load_state(plugin_id)}
+
+
+def update_storage(plugin_id: str, *, set_values: Any = None, remove: Any = None,
+                   clear: Any = False) -> dict[str, Any]:
+    """Apply a storage patch from the page API; values are limited by runtime/plugins.update_state."""
+    _enabled_user(plugin_id)
+    try:
+        values = _rt.update_state(plugin_id, set_values=set_values, remove=remove, clear=clear)
+    except _rt.PluginStateError as exc:
+        raise PluginError(str(exc)) from None
+    return {"id": plugin_id, "values": values}
+
+
 def _asset_url(record: dict[str, Any], rel: str) -> str:
     target = _rt.relative_inside(Path(record["path"]), rel)
     try:
