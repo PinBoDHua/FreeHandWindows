@@ -53,7 +53,8 @@
     "Language": "语言", "Font": "字体", "Density": "密度", "Keyboard shortcuts": "快捷键",
     "Settings": "设置", "Account": "账户", "Defaults": "默认选项", "MCP servers": "MCP 服务",
     "Plugins": "插件", "Create": "创建",
-    "Extend Freehand with plugins: status-bar items, side-panel tabs, slash commands, skills, hooks, MCP servers and tools.":
+    ["Extend Freehand with plugins: status-bar items, side-panel tabs, slash commands, skills, hooks, MCP servers "
+      + "and tools."]:
       "用插件扩展 Freehand：状态栏组件、侧边面板标签、斜杠命令、技能、hooks、MCP 服务与模型工具。",
     "Enabled": "已启用", "Disabled": "已停用", "Enable": "启用", "Disable": "停用",
     "User": "用户", "Project": "项目", "Plugin widgets": "插件组件",
@@ -61,7 +62,8 @@
     "Plugin name": "插件名称", "Plugin name (lowercase letters, digits, - and _)": "插件名称（小写字母、数字、- 和 _）",
     "No plugins installed yet.": "还没有安装插件。",
     "Saved. Reload the page to apply interface changes.": "已保存。刷新页面后界面改动生效。",
-    "Project plugins can add commands and skills only; copy it to ~/.freehand/plugins to use its UI, tools, actions, hooks and MCP servers.":
+    ["Project plugins can add commands and skills only; copy it to ~/.freehand/plugins to use its UI, tools, "
+      + "actions, hooks and MCP servers."]:
       "项目插件只能添加命令和技能；复制到 ~/.freehand/plugins 后可使用其 UI、模型工具、动作、hooks 和 MCP 服务。",
     "Skills": "技能", "About": "关于", "Close": "关闭", "Cancel": "取消", "OK": "确定", "Save": "保存",
     "Remove": "移除", "Delete": "删除", "Replace": "替换", "Continue": "继续", "Open": "打开",
@@ -240,7 +242,7 @@
     "Back to latest ↓": "回到最新 ↓",
     "What should the model do?": "希望模型做些什么？",
     "Message to the model": "发给模型的消息",
-    "Model and reasoning effort": "模型与推理强度",
+    "Model and reasoning effort": "模型与推理强度", "(next turn)": "（下一轮）",
     "Attach images or files": "附加图片或文件",
     "Session menu": "会话菜单",
     "Rename (Enter or F2)": "重命名（Enter 或 F2）",

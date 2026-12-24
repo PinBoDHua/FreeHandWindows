@@ -69,8 +69,8 @@ body.stu-open #toasts { left: auto; right: 20px; bottom: 20px; transform: none; 
 .stu-side-head .stu-tabs { flex: 1; min-width: 0; padding: 0; border-bottom: none; }
 
 /* tab bars: the board's own views and the management views share one row; the side panel has two of its own */
-.stu-tabs { display: flex; align-items: center; gap: 2px; flex: none; padding: 0 24px; border-bottom: 1px solid var(--hair);
-  overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.stu-tabs { display: flex; align-items: center; gap: 2px; flex: none; padding: 0 24px;
+  border-bottom: 1px solid var(--hair); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .stu-tabs::-webkit-scrollbar { display: none; }
 .stu-main > .stu-tabs { position: sticky; top: 0; z-index: 3; margin-top: 12px; background: var(--bg); }
 .stu-tab { flex: none; padding: 10px 10px 11px; font-size: 13px; color: var(--muted); background: none; border: none;
@@ -444,7 +444,8 @@ body.stu-open #toasts { left: auto; right: 20px; bottom: 20px; transform: none; 
 .stu-auto-meta { font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .stu-auto-meta.error { color: var(--red); }
 .stu-auto-num { width: 76px; flex: none; }
-.stu-auto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; align-items: start; }
+.stu-auto-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px;
+  align-items: start; }
 
 /* the Studio's presence in the conversation header: a status pill that toggles the Studio side panel */
 .head-tools > .stu-head-pill { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 9px;
@@ -506,8 +507,8 @@ body.stu-open #toasts { left: auto; right: 20px; bottom: 20px; transform: none; 
   border: 1px solid var(--hair); border-radius: 10px; background: var(--raised); text-align: left; cursor: pointer;
   color: inherit; }
 .stu-rail-lastmsg:hover { background: var(--hover); }
-.stu-rail-lastmsg-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px;
-  color: var(--muted); }
+.stu-rail-lastmsg-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; color: var(--muted); }
 .stu-rail-lastmsg .stu-gmsg-from { padding: 0; }
 .stu-rail-lastmsg-text { font-size: 12.5px; line-height: 1.5; color: var(--soft); display: -webkit-box;
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
