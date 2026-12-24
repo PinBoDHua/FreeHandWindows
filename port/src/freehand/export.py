@@ -129,6 +129,24 @@ def asked_count(d: Path) -> int:
     return count
 
 
+def after_rewinds(entries: Iterable[dict[str, Any]], first: int = 0) -> Iterator[dict[str, Any]]:
+    """Apply the same turn boundaries to raw journal events and rendered timeline entries."""
+    out: list[dict[str, Any]] = []
+    starts: list[int] = []
+    for e in entries:
+        kind = e.get("kind")
+        if kind == "rewind":
+            n = max(0, int(e.get("users") or 0) - first)
+            if n < len(starts):
+                del out[starts[n]:]
+                del starts[n:]
+            continue
+        if kind == "user" and not e.get("queued") and not e.get("context_only"):
+            starts.append(len(out))
+        out.append(e)
+    yield from out
+
+
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0,
              *, with_pictures: bool = False, image_offset: int = 0) -> Iterator[dict[str, Any]]:
     """Read the visible events. A rewind (Esc Esc) takes back everything from the message it went back before.
@@ -136,21 +154,21 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
     A page starts at *first* visible questions and *image_offset* stored pictures. New journal entries name their
     images. Older entries keep their original offsets across rewinds.
     """
-    out: list[dict[str, Any]] = []
     picture_count = image_offset
-    for e in _timeline(d, journal(d) if events is None else events):
-        if e["kind"] != "rewind":
+
+    def numbered() -> Iterator[dict[str, Any]]:
+        nonlocal picture_count
+        for e in _timeline(d, journal(d) if events is None else events):
             if with_pictures and e["kind"] == "user" and e["images"] > 0:
                 e["picture_start"] = picture_count
                 picture_count += e["images"]
-            out.append(e)
-            continue
-        starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
-        n = max(0, int(e.get("users") or 0) - first)
-        del out[starts[n] if n < len(starts) else len(out):]
+            yield e
+
+    out = list(after_rewinds(numbered(), first))
     if picture_count != image_offset:
         stored = stored_images(d)
         named = {p.name: p for p in stored}
+        numbered_files = {int(p.stem): p for p in stored if p.stem.isdecimal()}
         for e in out:
             start = e.pop("picture_start", None)
             if start is not None:
@@ -158,7 +176,9 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
                 if isinstance(names, list):
                     e["pictures"] = [named[n] for n in names if isinstance(n, str) and n in named]
                 else:
-                    e["pictures"] = stored[start:start + e["images"]]
+                    # Bind by original file number: a missing file must not shift another message's attachment.
+                    e["pictures"] = [numbered_files[i] for i in range(start + 1, start + 1 + e["images"])
+                                     if i in numbered_files]
     yield from out
 
 
