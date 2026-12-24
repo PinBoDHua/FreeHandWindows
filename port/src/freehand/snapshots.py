@@ -588,10 +588,10 @@ class Snapshots:
                 return None
         return out.stdout if out.returncode == 0 else None
 
-    def changes_since(self, commit: str) -> list[tuple[str, str]]:
+    def changes_since(self, commit: str, now: str | None = None) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,
         D deleted since the checkpoint."""
-        return self._changes(commit, self._capture())
+        return self._changes(commit, now or self._capture())
 
     def _changes(self, commit: str, now: str) -> list[tuple[str, str]]:
         return self._pairs(self._git("diff", "--name-status", "--no-renames", "-z", commit, now))
@@ -736,6 +736,11 @@ class Snapshots:
 
     def restore_paths(self, commit: str, paths: list[str], *, expected: str | None = None) -> list[tuple[str, str]]:
         """Put back only *paths*, of the files that changed since *commit*; the checkpoint stays."""
+        return self.restore_selected(commit, paths, expected=expected)[1]
+
+    def restore_selected(self, commit: str, paths: list[str], *, expected: str | None = None,
+                         anchor: str | None = None) -> tuple[str, list[tuple[str, str]]]:
+        """Return the pre-restore snapshot too, so recovery can use exactly the version we checked."""
         wanted = set(paths)
         with self._locked():
             now = self._capture()
@@ -750,9 +755,14 @@ class Snapshots:
                     raise SnapshotError("Only completed turns from this conversation can restore files.")
                 if self._tree(expected, paths) != self._tree(now, paths):
                     raise StalePreview()
+            if anchor is not None and self._tree(anchor, paths) != self._tree(now, paths):
+                raise SnapshotError("The selected files changed. Review the latest changes and try again.")
             if self.overwritten == (commit, paths) and self._tree(now, paths) != self._replacement:
                 raise StalePreview()
-            return self._restore(commit, [c for c in self._changes(commit, now) if c[1] in wanted])
+            done = self._restore(commit, [c for c in self._changes(commit, now) if c[1] in wanted])
+            if done:
+                self._keep_tree(now)
+            return now, done
 
     def restore(self, commit: str) -> list[tuple[str, str]]:
         """Put back every file that changed since *commit*. Returns those changes."""
@@ -877,9 +887,17 @@ class Snapshots:
             self._git(*args)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
+        selected = changes is not None
         if changes is None:
             changes = self.changes_since(commit)
         self._check_restore(changes)
+        if selected:
+            for status, path in changes:
+                target = self.workdir / path
+                if not safepath.is_link(target) and target.is_dir():
+                    raise SnapshotError(f"Cannot restore {path}: a folder is in the way. No files were changed.")
+                if status == "D" and os.path.lexists(target):
+                    raise SnapshotError(f"Cannot restore {path}: the current file is not in the snapshot.")
         plan = self._checkout_plan(commit, [path for status, path in changes if status != "A"])
         self._prepare_paths(changes)
         for args in plan:

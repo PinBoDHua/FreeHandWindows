@@ -1659,7 +1659,7 @@ class Handler(BaseHTTPRequestHandler):
             if action in ("undo", "revert-files", "put-back"):
                 hub.workbench.idle_folder(c.snaps.workdir)
                 if action == "put-back":
-                    return {**c.put_back(), "state": c.state()}
+                    return {**c.put_back(str(data["recovery"]) if "recovery" in data else None), "state": c.state()}
                 expected = (str(data.get("commit")), str(data.get("to")))
                 if not all(re.fullmatch(r"[0-9a-f]{40,64}", value) for value in expected):
                     raise session.StalePreview()
