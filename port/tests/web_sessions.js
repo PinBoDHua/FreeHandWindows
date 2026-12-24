@@ -160,12 +160,13 @@ const cases = {
     Object.assign(b.context, {
       at: path => `/api/sessions/${b.view.session}/${path}`,
       async api(path) { sent.push(path); return { files: [] }; },
-      toast() {}, showChanges() {}, since() {}, confirmDialog: () => confirm.promise,
-      diffData: { data: { commit: "before", to: "after" } },
+      el: () => ({ style: {} }), toast() {}, plural() {}, showChanges() {}, since() {}, refreshChanged() {},
+      confirmDialog: () => confirm.promise,
     });
-    vm.runInContext(app.slice(app.indexOf("async function revertFiles"), app.indexOf("function drawChanges(")),
+    vm.runInContext(app.slice(app.indexOf("async function revertFile("), app.indexOf("function drawChanges(")),
                     b.context);
-    const pending = b.context.revertFiles(["file"]);
+    const data = { files: [{ path: "file", status: "M" }], commit: "before", to: "after" };
+    const pending = b.context.revertFile("file", data);
     b.context.stopListening();
     b.view.session = "B";
     confirm.resolve(true);

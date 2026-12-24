@@ -1352,7 +1352,8 @@
     };
     rules.append(toggle(tr("Auto-approve Autopilot plans", "自动批准自动运行的计划"),
       "auto_approve", ap.auto_approve !== false, tr(
-        "Plans from Autopilot turns become tasks directly (max 8 tasks, daily cap below); over a limit they wait for you.",
+        "Plans from Autopilot turns become tasks directly (max 8 tasks, daily cap below); "
+          + "over a limit they wait for you.",
         "自动运行回合提出的计划会直接变成任务（单次最多 8 个，受每日上限限制）；超过时留给你审批。")));
     rules.append(toggle(tr("Auto commit & merge accepted branches", "自动提交并合并已验收分支"),
       "auto_merge", ap.auto_merge !== false, tr(
