@@ -10,7 +10,6 @@
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/workbench.css">
 <link rel="stylesheet" href="/panels.css">
-<link rel="stylesheet" href="/supervisor.css">
 <link rel="stylesheet" href="/studio.css">
 <link rel="stylesheet" href="/file-icons.css">
 </head>
@@ -38,11 +37,6 @@
         <span>Activity</span>
         <span class="badge running" role="img" hidden></span>
         <span class="badge unread" role="img" hidden></span>
-      </button>
-      <button id="supervisor" class="nav-action" type="button"
-              title="Supervisor: a second model that watches your sessions and alerts you to trouble">
-        <span>Supervisor</span>
-        <span class="badge" role="img" hidden></span>
       </button>
       <button id="studio" class="nav-action" type="button"
               title="Studio: a team that plans, assigns and checks work across sessions">
@@ -162,7 +156,6 @@
                 title="Keys and commands"><span>Keys and commands</span></button>
       </div>
     </div>
-    <section id="supervisor-view" hidden aria-label="Supervisor"></section>
     <section id="studio-view" hidden aria-label="Studio"></section>
   </main>
 
@@ -187,7 +180,6 @@
 <script src="/workbench.js"></script>
 <script src="/terminal.js"></script>
 <script src="/panels.js"></script>
-<script src="/supervisor.js"></script>
 <script src="/studio.js"></script>
 </body>
 </html>

@@ -12,15 +12,23 @@
   let data = null, lastRev = "", open = false, inFlight = false, kick = false, timer = 0;
   let keys = {}, sending = false, tab = "", settingsDirty = {};
   let connections = null, connectionsLoading = false;
-  const knownApprovals = new Set();
-  const ROLE_LABELS = [["lead", "Lead", "总负责人"], ["secretary", "Secretary", "秘书"], ["pm", "Project manager", "项目管理"],
+  const knownApprovals = new Set(), knownAlerts = new Set();
+  const ROLE_LABELS = [["supervisor", "Supervisor", "监工"], ["lead", "Lead", "总负责人"],
+    ["secretary", "Secretary", "秘书"], ["pm", "Project manager", "项目管理"],
     ["worker", "Worker", "组员"], ["group_lead", "Group lead", "组长"], ["subagent", "Subagent", "子智能体"]];
+  const HEALTH = { working: ["working", "正常进行"], ok: ["ok", "正常"], done: ["done", "已完成"],
+    needs_user: ["needs you", "需要你"], stuck: ["stuck", "可能卡住"], off_track: ["off track", "跑偏了"],
+    error: ["error", "出错"] };
+  const healthLabel = (h) => (HEALTH[h] ? tr(...HEALTH[h]) : h || "");
+  const SV_MODES = [["readonly", "Read-only", "只读"], ["confirm", "Ask first", "先确认"], ["auto", "Auto", "自动"]];
+  const SV_KINDS = { send: ["send a message", "发消息"], interrupt: ["stop a turn", "停止回合"],
+    answer: ["answer a question", "回答问题"] };
   const WORKER_STATES = { idle: ["idle", "空闲"], running: ["working", "运行中"], queued: ["queued", "排队"],
     review: ["waiting review", "待验收"], offline: ["offline", "离线"] };
   const TASK_STATES = { todo: ["todo", "待办"], doing: ["working", "进行中"], review: ["to review", "待验收"],
     done: ["done", "已完成"] };
   const ACTOR = { lead: ["Lead", "总负责人"], secretary: ["Secretary", "秘书"], user: ["You", "你"],
-    studio: ["Studio", "工作室"] };
+    studio: ["Studio", "工作室"], supervisor: ["Supervisor", "监工"] };
 
   const button = (cls, text, fn, title = "") => {
     const b = el("button", cls, text);
@@ -50,6 +58,7 @@
     return v ? tr(...v) : a || "";
   };
   const stateLabel = (table, s) => (table[s] ? tr(...table[s]) : s || "");
+  const modeLabel = (m) => (m ? tr(m[1], m[2]) : "");
   const grow = (node) => {
     node.style.height = "auto";
     node.style.height = Math.min(150, node.scrollHeight) + "px";
@@ -124,7 +133,8 @@
     tabs.setAttribute("role", "tablist");
     ui.tabs = {};
     for (const [id, en, cn] of [["feed", "Messages", "消息"], ["approvals", "Approvals", "审批"],
-      ["monitor", "Monitor", "监控"], ["settings", "Settings", "设置"], ["history", "History", "历史"]]) {
+      ["monitor", "Monitor", "监控"], ["supervisor", "Supervisor", "监工"], ["settings", "Settings", "设置"],
+      ["history", "History", "历史"]]) {
       const b = button("stu-tab", tr(en, cn), () => {
         tab = id;
         keys.tab = "";
@@ -140,9 +150,11 @@
     ui.panelFeed = el("div", "stu-panel");
     ui.panelApprovals = el("div", "stu-panel");
     ui.panelMonitor = el("div", "stu-panel");
+    ui.panelSupervisor = el("div", "stu-panel");
     ui.panelSettings = el("div", "stu-panel");
     ui.panelHistory = el("div", "stu-panel");
-    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelSettings, ui.panelHistory);
+    panels.append(ui.panelFeed, ui.panelApprovals, ui.panelMonitor, ui.panelSupervisor, ui.panelSettings,
+      ui.panelHistory);
     side.append(tabs, panels, buildComposer());
     body.append(mainCol, side);
     root.append(bar, body);
@@ -191,10 +203,32 @@
 
   function drawTeam() {
     const t = data.team || {};
-    const key = JSON.stringify([t.lead, t.secretary, t.pm, t.groups]);
+    const key = JSON.stringify([t.supervisor, t.lead, t.secretary, t.pm, t.groups]);
     if (key === keys.team) return;
     keys.team = key;
     ui.team.replaceChildren();
+    const svc = t.supervisor || {};
+    const svCard = el("section", "stu-card stu-person supervisor");
+    const svHead = el("div", "stu-card-head");
+    svHead.append(el("span", "stu-dot " + (svc.state === "working" ? "running" : "idle")),
+      el("span", "stu-group-name", tr("Supervisor", "监工")));
+    if (svc.model) svHead.append(el("span", "stu-worker-model", svc.model));
+    if ((svc.unread || 0) > 0) {
+      svHead.append(el("span", "stu-pill h-warn", tr(`${svc.unread} alerts`, `${svc.unread} 条提醒`)));
+    }
+    svCard.append(svHead);
+    const svMode = (SV_MODES.find((m) => m[0] === (svc.mode || "confirm")) || SV_MODES[1]);
+    svCard.append(el("div", "stu-person-line", svc.state === "working"
+      ? svc.doing || tr("checking…", "巡检中…")
+      : `${tr("idle", "空闲")} · ${tr("mode", "模式")} ${tr(modeLabel(svMode))}`));
+    const svActs = el("div", "stu-mon-acts");
+    svActs.append(button("quiet stu-mini", tr("Open supervisor", "打开监工"), () => {
+      tab = "supervisor";
+      keys.tab = "";
+      render();
+    }));
+    svCard.append(svActs);
+    ui.team.append(svCard);
     const lead = t.lead || {};
     ui.team.append(personCard(tr("Lead", "总负责人"), lead.model || "",
       lead.state === "working" ? lead.doing || tr("working…", "处理中…") : tr("idle", "空闲"),
@@ -250,7 +284,7 @@
     ui.colDoing.count.textContent = String(doing.length);
     ui.colDone.count.textContent = String(done.length);
     const key = JSON.stringify(tasks.map((t) => [t.id, t.status, t.worker, t.assignee, t.title, t.result,
-      t.review_note, t.session, t.created, t.started, t.finished]));
+      t.review_note, t.session, t.created, t.started, t.finished, t.supervisor]));
     if (key === keys.board) return;
     keys.board = key;
     fillColumn(ui.colTodo.list, todo, tr("Nothing queued.", "没有待办任务。"));
@@ -280,6 +314,13 @@
     if (t.finished) bits.push(tr(`finished ${ago(t.finished)}`, `完成于 ${ago(t.finished)}`));
     if (t.turn_status && t.turn_status !== "replied" && t.status !== "done") bits.push(t.turn_status);
     card.append(el("div", "stu-task-meta", bits.join(" · ")));
+    if (t.supervisor && t.supervisor.health) {
+      const line = el("div", "stu-task-sup");
+      line.append(el("span", `stu-pill h-${t.supervisor.health}${t.supervisor.stale ? " stale" : ""}`,
+        `${tr("supervisor: ", "监工：")}${healthLabel(t.supervisor.health)}`));
+      if (t.supervisor.summary) line.append(el("span", "stu-task-sup-text", t.supervisor.summary));
+      card.append(line);
+    }
     if (t.detail) card.append(el("div", "stu-task-detail", t.detail));
     if (t.review_note && t.status === "review") {
       card.append(el("div", "stu-task-note", `${tr("Lead note: ", "总负责人：")}${t.review_note}`));
@@ -310,6 +351,292 @@
     }
     card.append(acts);
     return card;
+  }
+
+  // ---- side panel: the supervisor (monitoring, alerts, its own conversation) --------------------------------- //
+  async function svAct(payload) {
+    try {
+      await api("/api/supervisor/act", payload);
+      pollNow();
+    } catch (err) {
+      toast(err.message || String(err));
+    }
+  }
+
+  async function svChat() {
+    const input = ui.svInput;
+    const text = input.value.trim();
+    if (!text || sending) return;
+    sending = true;
+    ui.svSend.disabled = true;
+    try {
+      await api("/api/supervisor/chat", { text });
+      input.value = "";
+      grow(input);
+      pollNow();
+    } catch (err) {
+      toast(err.message || String(err));
+    } finally {
+      sending = false;
+      ui.svSend.disabled = false;
+    }
+  }
+
+  function ensureSupervisor() {
+    if (ui.svRoot) return;
+    const p = ui.panelSupervisor;
+    ui.svRoot = el("div", "stu-sv");
+    const head = el("div", "stu-sv-head");
+    ui.svState = el("div", "stu-sv-state");
+    ui.svRun = button("btn stu-mini", tr("Check now", "立即巡检"), () => svAct({ action: "run" }),
+      tr("Assess the sessions now", "马上评估一遍所有会话"));
+    ui.svStop = button("btn stu-mini danger", tr("Stop", "停止"), () => svAct({ action: "stop" }));
+    ui.svStop.hidden = true;
+    head.append(ui.svState, ui.svRun, ui.svStop);
+    const controls = el("div", "stu-sv-controls");
+    const autoLabel = el("label", "stu-toggle");
+    ui.svAuto = el("input");
+    ui.svAuto.type = "checkbox";
+    ui.svAuto.addEventListener("change", () => svAct({ action: "prefs", auto: ui.svAuto.checked }));
+    autoLabel.append(ui.svAuto, el("span", "", tr("Auto checks", "自动巡检")));
+    ui.svInterval = el("select", "stu-select stu-effort");
+    ui.svInterval.setAttribute("aria-label", tr("Check interval", "巡检间隔"));
+    for (const n of [15, 30, 60, 120, 300]) {
+      const o = el("option", "", tr(`${n}s`, `${n} 秒`));
+      o.value = String(n);
+      ui.svInterval.append(o);
+    }
+    ui.svInterval.addEventListener("change", () => svAct({ action: "prefs", interval_s: Number(ui.svInterval.value) }));
+    ui.svMode = el("div", "stu-seg");
+    ui.svMode.setAttribute("aria-label", "Supervisor permission mode");
+    for (const [value, en, cn] of SV_MODES) {
+      const b = button("", tr(en, cn), () => svAct({ action: "modes", mode: value }));
+      b.dataset.mode = value;
+      b.title = tr(`Permission mode: ${en}`, `权限模式：${cn}`);
+      ui.svMode.append(b);
+    }
+    controls.append(autoLabel, ui.svInterval, ui.svMode);
+    ui.svNote = el("div", "stu-muted");
+    ui.svNote.hidden = true;
+    const alertsSec = el("section", "stu-sv-sec");
+    alertsSec.append(el("h3", "stu-sec-head", tr("Alerts", "提醒")), ui.svAlerts = el("div", "stu-sv-list"));
+    const sessSec = el("section", "stu-sv-sec");
+    sessSec.append(el("h3", "stu-sec-head", tr("Sessions the supervisor watches", "监工关注的会话")),
+      ui.svSessions = el("div", "stu-sv-list"));
+    const chatSec = el("section", "stu-sv-sec");
+    chatSec.append(el("h3", "stu-sec-head", tr("Talk to the supervisor", "与监工的对话")),
+      ui.svChat = el("div", "stu-sv-chat"));
+    const form = el("form", "stu-sv-form");
+    ui.svInput = el("textarea", "stu-input stu-sv-input");
+    ui.svInput.rows = 2;
+    ui.svInput.placeholder = tr("Tell the supervisor what to watch… (Enter sends)", "告诉监工要盯什么……（Enter 发送）");
+    ui.svInput.setAttribute("aria-label", ui.svInput.placeholder);
+    ui.svInput.addEventListener("input", () => grow(ui.svInput));
+    ui.svInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+    ui.svSend = el("button", "round");
+    ui.svSend.type = "submit";
+    ui.svSend.title = tr("Send", "发送");
+    ui.svSend.setAttribute("aria-label", ui.svSend.title);
+    ui.svSend.append(icon("send"));
+    form.append(ui.svInput, ui.svSend);
+    form.addEventListener("submit", (event) => { event.preventDefault(); void svChat(); });
+    chatSec.append(form);
+    ui.svRoot.append(head, controls, ui.svNote, alertsSec, sessSec, chatSec);
+    p.append(ui.svRoot);
+  }
+
+  function drawSupervisor() {
+    const sv = data.supervisor || {};
+    const prefs = sv.prefs || {};
+    ensureSupervisor();
+    const key = JSON.stringify([sv.busy, sv.model, prefs, sv.alerts, sv.sessions, sv.chat, sv.unread,
+      sv.budget_blocked, zh() ? 1 : 0]);
+    if (key === keys.sv) return;
+    keys.sv = key;
+    ui.svState.replaceChildren();
+    ui.svState.classList.toggle("live", Boolean(sv.busy));
+    ui.svState.append(el("span", "stu-dot " + (sv.busy ? "running" : "idle")));
+    const text = el("span", "");
+    const head = `${tr("Supervisor", "监工")}${sv.model ? ` · ${sv.model}` : ""}`;
+    if (sv.busy) {
+      const what = sv.busy.kind === "chat" ? tr("replying…", "回复中…")
+        : tr(`checking (${sv.busy.reason || ""}), step ${sv.busy.step || 1}…`,
+          `巡检（${sv.busy.reason || ""}）第 ${sv.busy.step || 1} 步…`);
+      text.textContent = `${head} · ${what}`;
+    } else {
+      text.textContent = `${head} · ${tr("idle", "空闲")}`;
+    }
+    ui.svState.append(text);
+    ui.svStop.hidden = !sv.busy;
+    ui.svRun.disabled = Boolean(sv.busy);
+    ui.svAuto.checked = Boolean(prefs.auto);
+    const secs = Math.round(Number(prefs.interval_s) || 30);
+    if (![...ui.svInterval.options].some((o) => Number(o.value) === secs)) {
+      const o = el("option", "", tr(`${secs}s`, `${secs} 秒`));
+      o.value = String(secs);
+      ui.svInterval.append(o);
+    }
+    ui.svInterval.value = String(secs);
+    ui.svInterval.disabled = !prefs.auto;
+    for (const b of ui.svMode.querySelectorAll("button")) {
+      b.setAttribute("aria-pressed", String(b.dataset.mode === (prefs.mode || "confirm")));
+    }
+    if (sv.budget_blocked) {
+      ui.svNote.hidden = false;
+      ui.svNote.textContent = tr(
+        "Daily budget reached: automatic checks pause until tomorrow (manual checks still run).",
+        "今日预算已用完：自动巡检暂停（手动仍可用）。");
+    } else if (prefs.dnd) {
+      ui.svNote.hidden = false;
+      ui.svNote.textContent = tr("Do not disturb: notifications are silent.", "勿扰中：不弹通知。");
+    } else {
+      ui.svNote.hidden = true;
+    }
+    drawSvAlerts(sv);
+    drawSvSessions(sv);
+    drawSvChat(sv);
+  }
+
+  function drawSvAlerts(sv) {
+    const now = data.now || Date.now() / 1000;
+    const alerts = [...(sv.alerts || [])].reverse();
+    const akey = JSON.stringify(alerts.map((a) => [a.id, a.read, Math.round((a.snoozed_until || 0) / 60)]));
+    if (akey === keys.svAlerts) return;
+    keys.svAlerts = akey;
+    ui.svAlerts.replaceChildren();
+    if (!alerts.length) {
+      ui.svAlerts.append(el("div", "stu-muted", tr("No alerts.", "没有提醒。")));
+      return;
+    }
+    const shown = alerts.filter((a) => !a.read && !((a.snoozed_until || 0) > now))
+      .concat(alerts.filter((a) => a.read || (a.snoozed_until || 0) > now)).slice(0, 8);
+    for (const a of shown) {
+      const snoozed = !a.read && (a.snoozed_until || 0) > now;
+      const cls = `stu-sv-alert ${a.urgency || "attention"}${a.read ? " read" : ""}`;
+      const row = el("div", snoozed ? `${cls} snoozed` : cls);
+      const box = el("div", "stu-sv-alert-main");
+      box.append(el("div", "stu-sv-alert-text", a.text));
+      const bits = [];
+      if (snoozed) {
+        const mins = Math.max(1, Math.round((a.snoozed_until - now) / 60));
+        bits.push(tr(`snoozed · back in ${mins}m`, `已稍后 · ${mins} 分钟后提醒`));
+      } else if (a.urgency === "urgent") bits.push(tr("urgent", "紧急"));
+      else if (a.urgency === "attention") bits.push(tr("needs a look", "需关注"));
+      if (a.at) bits.push(ago(a.at));
+      const s = a.session_id ? (sv.sessions || []).find((x) => x.id === a.session_id) : null;
+      if (s) bits.push(s.task ? `${s.task.id} · ${s.title || s.id}` : (s.title || s.id));
+      box.append(el("div", "stu-sv-alert-meta", bits.join(" · ")));
+      row.append(box);
+      const acts = el("div", "stu-sv-alert-acts");
+      if (a.session_id) {
+        acts.append(button("quiet stu-mini", tr("Open", "打开"), () => {
+          svAct({ action: "ack", id: a.id });
+          openSessionFromPanel(a.session_id);
+        }));
+      }
+      if (!a.read && !snoozed) {
+        acts.append(button("quiet stu-mini", tr("Snooze", "稍后"),
+          () => svAct({ action: "snooze", id: a.id, minutes: 15 })));
+      }
+      if (!a.read) {
+        acts.append(button("quiet stu-mini", tr("Dismiss", "知道了"), () => svAct({ action: "ack", id: a.id })));
+      }
+      row.append(acts);
+      ui.svAlerts.append(row);
+    }
+  }
+
+  function drawSvSessions(sv) {
+    const list = (sv.sessions || []).filter((s) => !s.archived).slice(0, 10);
+    const skey = JSON.stringify(list.map((s) => [s.id, s.busy, s.status, s.health, s.health_summary,
+      s.health_stale, s.watched, (s.questions || []).length, s.task && s.task.id, s.task && s.task.status,
+      s.title, Math.round((s.cost || 0) * 100), s.doing && s.doing.text, s.since]));
+    if (skey === keys.svSessions) return;
+    keys.svSessions = skey;
+    ui.svSessions.replaceChildren();
+    if (!list.length) {
+      ui.svSessions.append(el("div", "stu-muted", tr("No sessions yet.", "还没有会话。")));
+      return;
+    }
+    for (const s of list) {
+      const row = el("div", "stu-sv-session" + (s.busy ? " busy" : ""));
+      const top = el("div", "stu-sv-session-top");
+      const dot = el("span", "stu-dot " + (s.busy ? "running" : s.health === "error" ? "offline"
+        : (s.questions || []).length ? "queued" : "idle"));
+      top.append(dot, button("stu-sv-session-name", s.title || tr("Untitled", "未命名"),
+        () => openSessionFromPanel(s.id), s.title || s.id));
+      if (s.task) top.append(el("span", "stu-pill lead", s.task.id));
+      if (s.health) {
+        top.append(el("span", `stu-pill h-${s.health}${s.health_stale ? " stale" : ""}`, healthLabel(s.health)));
+      }
+      if (s.watched) top.append(el("span", "stu-pill watch", tr("watched", "盯紧中")));
+      row.append(top);
+      const bits = [];
+      if (s.busy) {
+        const mins = Math.max(1, Math.round(((data.now || 0) - (s.since || data.now || 0)) / 60));
+        bits.push(tr(`working ${mins}m`, `运行中 ${mins} 分钟`));
+        if (s.doing && s.doing.text) bits.push(String(s.doing.text).slice(0, 60));
+      } else {
+        bits.push(s.status || tr("idle", "空闲"));
+      }
+      if (s.task) bits.push(`${s.task.id} ${s.task.title}`);
+      if ((s.questions || []).length) {
+        bits.push(tr(`${s.questions.length} question(s) waiting`, `${s.questions.length} 个待答问题`));
+      }
+      row.append(el("div", "stu-sv-session-meta", bits.join(" · ")));
+      if (s.health_summary) {
+        const line = el("div", "stu-sv-session-sum");
+        line.append(el("span", "", `${tr("Supervisor: ", "监工：")}${s.health_summary}`));
+        line.append(el("span", "stu-ago", ` · ${ago(s.health_at)}${s.health_stale ? tr(" · stale", " · 已过期") : ""}`));
+        row.append(line);
+      }
+      const acts = el("div", "stu-sv-session-acts");
+      acts.append(button("quiet stu-mini", tr("Look now", "看一眼"),
+        () => svAct({ action: "look", session_id: s.id })));
+      if (s.watched) {
+        acts.append(button("quiet stu-mini", tr("Unwatch", "取消盯紧"),
+          () => svAct({ action: "unwatch", session_id: s.id })));
+      } else {
+        acts.append(button("quiet stu-mini", tr("Watch", "盯紧"),
+          () => svAct({ action: "watch", session_id: s.id })));
+      }
+      if (s.busy) {
+        acts.append(button("quiet stu-mini", tr("Stop", "停止"),
+          () => svAct({ action: "interrupt", session_id: s.id })));
+      }
+      row.append(acts);
+      ui.svSessions.append(row);
+    }
+  }
+
+  function drawSvChat(sv) {
+    const chat = (sv.chat || []).filter((m) => !(m.role === "note" && m.kind === "assess"));
+    const last = chat[chat.length - 1];
+    const busy = sv.busy && sv.busy.kind === "chat" ? `chat:${sv.busy.step || 0}` : "";
+    const ckey = `${chat.length}:${last ? last.id : ""}:${zh() ? 1 : 0}:${busy}`;
+    if (ckey === keys.svChat) return;
+    keys.svChat = ckey;
+    ui.svChat.replaceChildren();
+    for (const m of chat) {
+      if (m.role === "user") ui.svChat.append(el("div", "stu-sv-msg user", m.text));
+      else if (m.role === "assistant") ui.svChat.append(el("div", "stu-sv-msg assistant", m.text));
+      else ui.svChat.append(el("div", "stu-sv-note", m.text));
+    }
+    if (busy) {
+      const row = el("div", "stu-typing");
+      row.append(el("span", "stu-spin"), el("span", "", tr("the supervisor is thinking…", "监工正在思考…")));
+      ui.svChat.append(row);
+    }
+    if (!chat.length && !busy) {
+      ui.svChat.append(el("div", "stu-muted", tr(
+        "Tell the supervisor what to watch, e.g. “tell me if the session fixing the login bug is stuck for 5 minutes”.",
+        "告诉监工要盯什么，比如「盯着修登录 bug 那个会话，卡住超过 5 分钟就告诉我」")));
+    }
   }
 
   // ---- side panel: monitor (read-only) and management settings ----------------------------------------------- //
@@ -459,7 +786,9 @@
   function drawSettings() {
     if (Object.keys(settingsDirty).length) return;
     const s = data.settings || {};
-    const key = JSON.stringify([s, data.workspace, data.usage, data.models, connections ? connections.length : -1]);
+    const sv = data.supervisor || {};
+    const key = JSON.stringify([s, data.workspace, data.usage, data.models, sv.prefs, sv.usage,
+      sv.budget_blocked, sv.model, connections ? connections.length : -1]);
     if (key === keys.settings) return;
     keys.settings = key;
     const p = ui.panelSettings;
@@ -503,6 +832,74 @@
       tr("Plans appear under Approvals first; nothing runs until you allow it",
         "总负责人拆出的计划会先出现在「审批」里，你允许后才开始执行")));
     p.append(roles);
+
+    const sp = sv.prefs || {};
+    const supCard = card(tr("Supervisor", "监工"));
+    const autoRow = el("div", "stu-field-row");
+    const autoLabel = el("label", "stu-toggle");
+    const autoBox = el("input");
+    autoBox.type = "checkbox";
+    autoBox.checked = Boolean(sp.auto);
+    autoBox.addEventListener("change", () => svAct({ action: "prefs", auto: autoBox.checked }));
+    autoLabel.append(autoBox, el("span", "", tr("Auto checks", "自动巡检")));
+    const iv = el("select", "stu-select stu-effort");
+    iv.setAttribute("aria-label", tr("Supervisor check interval", "监工巡检间隔"));
+    for (const n of [15, 30, 60, 120, 300]) {
+      const o = el("option", "", tr(`${n}s`, `${n} 秒`));
+      o.value = String(n);
+      iv.append(o);
+    }
+    const isecs = Math.round(Number(sp.interval_s) || 30);
+    if (![...iv.options].some((o) => Number(o.value) === isecs)) {
+      const o = el("option", "", tr(`${isecs}s`, `${isecs} 秒`));
+      o.value = String(isecs);
+      iv.append(o);
+    }
+    iv.value = String(isecs);
+    iv.disabled = !sp.auto;
+    iv.addEventListener("change", () => svAct({ action: "prefs", interval_s: Number(iv.value) }));
+    autoRow.append(autoLabel, iv);
+    supCard.append(field(tr("Automatic checks", "自动巡检"), autoRow,
+      tr("Watches running and watched sessions; checks after events and every interval",
+        "盯着运行中和被盯紧的会话：有事件就检查，并按间隔巡检")));
+    const modeSeg = seg(SV_MODES.map((m) => [m[0], tr(m[1], m[2])]), sp.mode || "confirm",
+      (v) => svAct({ action: "modes", mode: v }));
+    modeSeg.setAttribute("aria-label", "Supervisor permission mode");
+    supCard.append(field(tr("Permission mode", "监工权限"), modeSeg,
+      tr("read-only: alerts only · ask first: every action waits for you · auto: acts when authorised",
+        "只读：只提醒 · 先确认：任何操作都等你点允许 · 自动：授权内直接动手")));
+    const dndLabel = el("label", "stu-toggle");
+    const dndBox = el("input");
+    dndBox.type = "checkbox";
+    dndBox.checked = Boolean(sp.dnd);
+    dndBox.addEventListener("change", () => svAct({ action: "prefs", dnd: dndBox.checked }));
+    dndLabel.append(dndBox, el("span", "", tr("Do not disturb", "勿扰（不弹通知）")));
+    const sndLabel = el("label", "stu-toggle");
+    const sndBox = el("input");
+    sndBox.type = "checkbox";
+    sndBox.checked = sp.sound !== false;
+    sndBox.addEventListener("change", () => svAct({ action: "prefs", sound: sndBox.checked }));
+    sndLabel.append(sndBox, el("span", "", tr("Chime in the app", "应用内响铃")));
+    const flags = el("div", "stu-field-row");
+    flags.append(dndLabel, sndLabel);
+    supCard.append(field(tr("Notifications", "通知"), flags));
+    const budRow = el("div", "stu-field-row");
+    const bud = el("input", "stu-input");
+    bud.type = "number";
+    bud.min = "0";
+    bud.step = "0.01";
+    bud.value = sp.budget_usd ? String(sp.budget_usd) : "";
+    bud.setAttribute("aria-label", tr("Supervisor daily budget (USD)", "监工每日预算（美元）"));
+    budRow.append(bud, button("btn stu-apply", tr("Apply", "应用"),
+      () => svAct({ action: "prefs", budget_usd: Math.max(0, Number(bud.value) || 0) })));
+    supCard.append(field(tr("Daily budget (USD)", "每日预算（美元）"), budRow,
+      tr("0 = no limit; over it the automatic checks pause", "0 = 不限；用完后自动巡检暂停")));
+    const su = sv.usage || {};
+    const scost = su.cost_known === false ? tr("cost unknown", "费用未知") : `$${Number(su.cost_usd || 0).toFixed(3)}`;
+    supCard.append(field(tr("Today", "今日"), el("div", "stu-usage", tr(
+      `${su.turns || 0} checks · ${su.input_tokens || 0} in / ${su.output_tokens || 0} out tokens · ${scost}`,
+      `${su.turns || 0} 次巡检 · 输入 ${su.input_tokens || 0} / 输出 ${su.output_tokens || 0} tokens · ${scost}`))));
+    p.append(supCard);
 
     const work = card(tr("Workspace", "工作目录"));
     const ws = el("input", "stu-input");
@@ -570,6 +967,12 @@
   }
 
   // ---- side panel: approvals ---------------------------------------------------------------------------------- //
+  function decide(a, allow) {
+    const action = allow ? "approve" : "deny";
+    if (a.source === "supervisor") return svAct({ action, id: a.id });
+    return act({ action, id: a.id });
+  }
+
   function drawApprovals() {
     const pending = data.approvals || [];
     const decided = data.decided_approvals || [];
@@ -581,27 +984,33 @@
     p.append(el("h3", "stu-sec-head", tr("Waiting for your approval", "等你审批")));
     if (!pending.length) p.append(el("div", "stu-muted", tr("Nothing waits for approval.", "没有待审批的事项。")));
     for (const a of pending) {
-      const box = el("div", "stu-approval");
+      const box = el("div", `stu-approval${a.source === "supervisor" ? " supervisor" : ""}`);
+      box.dataset.source = a.source || "studio";
       const head = el("div", "stu-approval-head");
-      head.append(el("span", "stu-pill h-warn",
-        tr(`plan · ${(a.tasks || []).length} task${(a.tasks || []).length === 1 ? "" : "s"}`,
-          `计划 · ${(a.tasks || []).length} 个任务`)),
-        el("span", "stu-approval-time", ago(a.at)));
-      box.append(head);
-      if (a.note) box.append(el("div", "stu-approval-note", a.note));
-      const ol = el("ol", "stu-approval-tasks");
-      for (const t of a.tasks || []) {
-        const li = el("li", "");
-        li.append(el("b", "", t.title));
-        if (t.detail) li.append(el("span", "stu-approval-detail", t.detail));
-        ol.append(li);
+      if (a.source === "supervisor") {
+        const kind = SV_KINDS[a.kind] || [a.kind, a.kind];
+        head.append(el("span", "stu-pill h-warn", tr(`supervisor · ${kind[0]}`, `监工请求 · ${kind[1]}`)),
+          el("span", "stu-approval-time", ago(a.at)));
+        box.append(head, el("div", "stu-approval-note", a.summary || ""));
+      } else {
+        const n = (a.tasks || []).length;
+        head.append(el("span", "stu-pill h-warn", tr(`plan · ${n} task${n === 1 ? "" : "s"}`, `计划 · ${n} 个任务`)),
+          el("span", "stu-approval-time", ago(a.at)));
+        box.append(head);
+        if (a.note) box.append(el("div", "stu-approval-note", a.note));
+        const ol = el("ol", "stu-approval-tasks");
+        for (const t of a.tasks || []) {
+          const li = el("li", "");
+          li.append(el("b", "", t.title));
+          if (t.detail) li.append(el("span", "stu-approval-detail", t.detail));
+          ol.append(li);
+        }
+        box.append(ol);
       }
-      box.append(ol);
       const acts = el("div", "stu-task-acts");
-      acts.append(button("btn ink stu-allow", tr("Allow", "允许"), () => act({ action: "approve", id: a.id }),
-        tr("Create these tasks and let the studio schedule them", "创建这些任务并让工作室开始调度")),
-        button("btn stu-deny", tr("Deny", "拒绝"), () => act({ action: "deny", id: a.id }),
-          tr("Do not create these tasks", "不创建这些任务")));
+      acts.append(button("btn ink stu-allow", tr("Allow", "允许"), () => decide(a, true),
+          tr("Run this now", "允许并执行")),
+        button("btn stu-deny", tr("Deny", "拒绝"), () => decide(a, false), tr("Do not run this", "不执行")));
       box.append(acts);
       p.append(box);
     }
@@ -609,8 +1018,12 @@
       p.append(el("h3", "stu-sec-head stu-gap", tr("Decided", "已处理")));
       for (const a of [...decided].reverse()) {
         const row = el("div", "stu-decided");
+        const what = a.source === "supervisor"
+          ? (a.summary || (SV_KINDS[a.kind] ? tr(...SV_KINDS[a.kind]) : a.kind))
+          : tr(`${(a.tasks || []).length} tasks`, `${(a.tasks || []).length} 个任务`);
+        const who = a.source === "supervisor" ? tr("supervisor", "监工") : tr("plan", "计划");
         row.append(el("time", "", clock(a.decided_at || a.at)), el("b", "", decidedLabel(a.status)),
-          el("span", "", tr(`${(a.tasks || []).length} tasks`, `${(a.tasks || []).length} 个任务`)));
+          el("span", "", `${who} · ${what}`));
         p.append(row);
       }
     }
@@ -746,7 +1159,8 @@
   function drawBadge() {
     const pending = ((data && data.approvals) || []).length;
     const review = ((data && data.tasks) || []).filter((t) => t.status === "review").length;
-    const total = pending + review;
+    const svUnread = Number((data && data.supervisor && data.supervisor.unread) || 0);
+    const total = pending + review + svUnread;
     const badge = nav.querySelector(".badge");
     badge.hidden = !total;
     badge.textContent = total > 99 ? "99+" : String(total);
@@ -754,6 +1168,7 @@
     const parts = [];
     if (pending) parts.push(tr(`${pending} waiting for your approval`, `${pending} 条待审批`));
     if (review) parts.push(tr(`${review} to review`, `${review} 个待验收`));
+    if (svUnread) parts.push(tr(`${svUnread} supervisor alert${svUnread === 1 ? "" : "s"}`, `${svUnread} 条监工提醒`));
     const title = parts.length ? tr(`Studio: ${parts.join(", ")}`, `工作室：${parts.join("，")}`)
       : tr("Studio: a team that plans, assigns and checks work", "工作室：一个替你拆任务、派工、验收的团队");
     nav.title = title;
@@ -773,31 +1188,57 @@
     const first = data === null;
     data = got;
     lastRev = String(got.rev);
+    const sup = got.supervisor || {};
+    const svDnd = Boolean((sup.prefs || {}).dnd);
     const pending = got.approvals || [];
+    const svAlerts = sup.alerts || [];
+    const keyOf = (a) => `${a.source || "studio"}:${a.id}`;
     if (first) {
-      for (const a of pending) knownApprovals.add(a.id);
+      for (const a of pending) knownApprovals.add(keyOf(a));
+      for (const a of svAlerts) knownAlerts.add(a.id);
       if (!tab) tab = "feed";
     } else {
-      const fresh = pending.filter((a) => !knownApprovals.has(a.id));
-      for (const a of pending) knownApprovals.add(a.id);
-      for (const a of fresh.slice(-2)) {
-        const text = `${(a.tasks || []).length} ${tr("tasks", "个任务")}: `
-          + (a.tasks || []).slice(0, 3).map((t) => t.title).join("；");
-        toast(tr(`The lead proposes a plan: ${text}`, `总负责人提议计划：${text}`),
-          [tr("Review", "去审批"), () => {
-            openStudio(); tab = "approvals"; keys.tab = ""; settingsDirty = {}; render();
-          }]);
-        outward(tr("Studio: a plan waits for your approval", "工作室：有一份计划等你审批"), a.note || text);
+      const fresh = pending.filter((a) => !knownApprovals.has(keyOf(a)));
+      for (const a of pending) knownApprovals.add(keyOf(a));
+      for (const a of fresh.slice(-3)) {
+        if (a.source === "supervisor") {
+          if (svDnd) continue;
+          const text = a.summary || (SV_KINDS[a.kind] ? tr(...SV_KINDS[a.kind]) : a.kind);
+          toast(tr(`The supervisor asks: ${text}`, `监工请求确认：${text}`),
+            [tr("Review", "去确认"), () => showTab("approvals")]);
+          outward(tr("Supervisor: needs your OK", "监工：请求你确认"), text);
+        } else {
+          const text = `${(a.tasks || []).length} ${tr("tasks", "个任务")}: `
+            + (a.tasks || []).slice(0, 3).map((t) => t.title).join("；");
+          toast(tr(`The lead proposes a plan: ${text}`, `总负责人提议计划：${text}`),
+            [tr("Review", "去审批"), () => showTab("approvals")]);
+          outward(tr("Studio: a plan waits for your approval", "工作室：有一份计划等你审批"), a.note || text);
+        }
+      }
+      const freshAlerts = svAlerts.filter((a) => !knownAlerts.has(a.id));
+      for (const a of svAlerts) knownAlerts.add(a.id);
+      for (const a of freshAlerts.slice(-2)) {
+        if (a.read || (a.snoozed_until || 0) > (got.now || 0) || svDnd) continue;
+        toast(a.text, [tr("View", "查看"), () => showTab("supervisor")]);
+        outward(a.urgency === "urgent" ? tr("Supervisor: urgent", "监工：紧急") : tr("Supervisor", "监工"), a.text);
       }
     }
     drawBadge();
     if (open) render();
   }
 
+  function showTab(id) {
+    openStudio();
+    tab = id;
+    keys.tab = "";
+    settingsDirty = {};
+    if (data) render();
+  }
+
   function render() {
     if (!data || !ui.team) return;
     const panels = { feed: ui.panelFeed, approvals: ui.panelApprovals, monitor: ui.panelMonitor,
-      settings: ui.panelSettings, history: ui.panelHistory };
+      supervisor: ui.panelSupervisor, settings: ui.panelSettings, history: ui.panelHistory };
     for (const [id, node] of Object.entries(panels)) {
       node.hidden = id !== tab;
       ui.tabs[id].setAttribute("aria-selected", String(id === tab));
@@ -810,6 +1251,7 @@
     if (tab === "feed") drawFeed();
     else if (tab === "approvals") drawApprovals();
     else if (tab === "monitor") drawMonitor();
+    else if (tab === "supervisor") drawSupervisor();
     else if (tab === "settings") {
       drawSettings();
       if (!connections) void loadConnections();

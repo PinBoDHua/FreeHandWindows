@@ -36,7 +36,7 @@ CHAT_KEEP = 120
 APPROVALS_KEEP = 60
 APPROVAL_TTL_S = 6 * 3600.0
 MIN_CONCURRENCY, MAX_CONCURRENCY = 1, 6
-ROLES = ("lead", "secretary", "pm", "worker", "group_lead", "subagent")
+ROLES = ("supervisor", "lead", "secretary", "pm", "worker", "group_lead", "subagent")
 SECRETARY_MODES = ("chat", "minimal", "agent")
 SID_RE = re.compile(r"[A-Za-z0-9_.-]+")
 MAX_TOOL_RESULT = 10000
@@ -338,6 +338,17 @@ class Studio:
             for wi in range(1, g["workers"] + 1):
                 out.append(f"worker-{gi}-{wi}")
         return out
+
+    def task_for_session(self, sid: str) -> dict[str, Any] | None:
+        """The studio task a session is (or was last) working on: what the supervisor shows on its cards."""
+        if not sid:
+            return None
+        with self.lock:
+            for task in reversed(self.state["tasks"]):
+                if task.get("session") == sid:
+                    return {"id": task.get("id") or "", "title": task.get("title") or "",
+                            "worker": task.get("worker") or "", "status": task.get("status") or ""}
+        return None
 
     def _group_of(self, worker_id: str) -> str:
         parts = worker_id.split("-")
@@ -1161,6 +1172,17 @@ class Studio:
         recent = self._recent_events(sid, 16) if sid else []
         if recent:
             lines += ["", "## Recent activity in the worker's session"] + ["- " + r for r in recent]
+        sup = getattr(self.hub, "supervisor", None)
+        if sup is not None and sid:
+            with contextlib.suppress(Exception):
+                brief = sup.brief_for(sid)
+                if brief and (brief.get("health") or brief.get("health_summary")):
+                    lines += ["", "## The supervisor's notes on this session (one reviewer's view, not an order)",
+                              f"health: {brief.get('health') or '?'} — {brief.get('health_summary') or ''}"]
+                with sup.lock:
+                    alerts = [dict(a) for a in sup.state.get("alerts", []) if a.get("session_id") == sid][-3:]
+                for a in alerts:
+                    lines.append(f"supervisor alert ({a.get('urgency')}): {a.get('text')}")
         lines += ["", f"Decide: accept_task / continue_task / return_task for {task['id']} (and notify_user if the "
                       "person should look). End with one short sentence."]
         return "\n".join(lines)
@@ -1191,24 +1213,80 @@ class Studio:
             return ("replying… " + (tools[-1] if tools else "")).strip()
         return ""
 
+    @staticmethod
+    def _supervisor_feed(sv: dict[str, Any]) -> list[dict[str, Any]]:
+        """The supervisor's checks, actions and alerts as entries of the studio's activity feed."""
+        out: list[dict[str, Any]] = []
+        titles = {b["id"]: b.get("title") or b["id"] for b in sv.get("sessions") or []}
+        for m in sv.get("chat") or []:
+            if m.get("role") == "note" and m.get("kind") == "assess":
+                out.append({"at": m.get("at"), "actor": "supervisor", "kind": "assess",
+                            "text": str(m.get("text") or "")})
+        for a in sv.get("actions") or []:
+            who = titles.get(a.get("session_id"), a.get("session_id") or "")
+            result = f" → {a.get('result')}" if a.get("result") else ""
+            out.append({"at": a.get("at"), "actor": "supervisor", "kind": f"sv_{a.get('kind')}",
+                        "text": f"{who} — {a.get('text') or ''}{result}"})
+        for a in sv.get("alerts") or []:
+            if not a.get("read"):
+                out.append({"at": a.get("at"), "actor": "supervisor", "kind": "alert",
+                            "text": str(a.get("text") or "")})
+        return out
+
+    @staticmethod
+    def _sv_doing(busy: Any) -> str:
+        if not isinstance(busy, dict):
+            return ""
+        kind, step, tools = busy.get("kind"), busy.get("step") or 0, busy.get("tools") or []
+        tail = f" · {tools[-1]}" if tools else ""
+        if kind == "chat":
+            return f"回复中{tail}"
+        why = {"signals": "事件", "periodic": "周期", "manual": "手动", "look": "单个会话"}.get(busy.get("reason"), "")
+        return f"巡检（{why}）第 {step} 步{tail}"
+
     def snapshot(self, since: Any = None) -> dict[str, Any]:
         self.ensure_started()
+        sup = getattr(self.hub, "supervisor", None)
+        sv: dict[str, Any] = {}
+        sv_rev = 0
+        if sup is not None:
+            with contextlib.suppress(Exception):
+                sv = sup.snapshot() or {}
+                sv_rev = _int(sv.get("rev"), 0, 0, 10 ** 12)
+        combined = f"{self.rev}.{sv_rev}"
         with self.lock:
-            if since is not None and str(since) == str(self.rev) and self._scanned_at > 0.0:
-                return {"rev": self.rev, "unchanged": True}
+            if since is not None and str(since) == combined and self._scanned_at > 0.0:
+                return {"rev": combined, "unchanged": True}
         if self._scanned_at == 0.0:
             with contextlib.suppress(Exception):
                 self._tick()
+        sv_sessions = {b["id"]: b for b in sv.get("sessions") or []}
         with self.lock:
             now = time.time()
-            tasks = [dict(t) for t in self.state["tasks"]]
+            tasks = []
+            for t in self.state["tasks"]:
+                item = dict(t)
+                brief = sv_sessions.get(str(t.get("session") or ""))
+                if brief:
+                    item["supervisor"] = {"health": brief.get("health") or "",
+                                          "summary": brief.get("health_summary") or "",
+                                          "at": brief.get("health_at") or 0.0,
+                                          "stale": bool(brief.get("health_stale"))}
+                tasks.append(item)
             counts = {s: 0 for s in TASK_STATUSES}
             for t in tasks:
                 key = t.get("status") or "todo"
                 counts[key] = counts.get(key, 0) + 1
             total = len(tasks)
-            pending = [dict(a) for a in self.state["approvals"] if a.get("status") == "pending"]
-            decided = [dict(a) for a in self.state["approvals"] if a.get("status") != "pending"][-10:]
+            pending = [dict(a, source="studio") for a in self.state["approvals"] if a.get("status") == "pending"]
+            pending += [dict(a, source="supervisor") for a in sv.get("approvals") or []]
+            decided = [dict(a, source="studio") for a in self.state["approvals"] if a.get("status") != "pending"]
+            decided += [dict(a, source="supervisor") for a in sv.get("decided_approvals") or []]
+            decided.sort(key=lambda a: float(a.get("decided_at") or a.get("at") or 0.0))
+            decided = decided[-10:]
+            activity = [dict(a) for a in self.state["activity"]] + self._supervisor_feed(sv)
+            activity.sort(key=lambda a: float(a.get("at") or 0.0))
+            activity = activity[-120:]
             ids = self._worker_ids()
             groups = []
             for gi, g in enumerate(self.state["settings"]["groups"], 1):
@@ -1216,14 +1294,24 @@ class Studio:
                 groups.append({"name": g["name"], "workers": [self._worker_view(w, tasks) for w in mine]})
             cur = self.current or {}
             settings = copy.deepcopy(self.state["settings"])
+            sv_busy, sv_prefs = sv.get("busy"), dict(sv.get("prefs") or {})
+            models = copy.deepcopy(settings.get("models") or {})
+            models["supervisor"] = {"connection": str(sv_prefs.get("connection") or ""),
+                                    "model": str(sv_prefs.get("model") or ""),
+                                    "effort": str(sv_prefs.get("effort") or "low")}
+            unread = _int(sv.get("unread"), 0, 0, 10 ** 6)
             return {
-                "rev": self.rev, "unchanged": False, "now": now,
+                "rev": combined, "unchanged": False, "now": now,
                 "name": self.state["name"], "workspace": self.state["workspace"],
-                "settings": settings, "models": copy.deepcopy(settings.get("models") or {}),
+                "settings": settings, "models": models,
                 "busy": dict(cur) if cur else None, "queued": [j[0] for j in self.jobs],
                 "team": {
-                    "lead": {"state": "working" if cur.get("role") == "lead" else "idle", "doing": self._role_doing(),
-                             "model": self._model_label("lead")},
+                    "supervisor": {"state": "working" if sv_busy else "idle", "doing": self._sv_doing(sv_busy),
+                                   "model": str(sv.get("model") or ""), "unread": unread,
+                                   "mode": str(sv_prefs.get("mode") or "confirm"),
+                                   "auto": bool(sv_prefs.get("auto", True))},
+                    "lead": {"state": "working" if cur.get("role") == "lead" else "idle",
+                             "doing": self._role_doing(), "model": self._model_label("lead")},
                     "secretary": {"state": "working" if cur.get("role") == "secretary" else "idle",
                                   "mode": self.state["settings"]["secretary_mode"],
                                   "model": self._model_label("secretary")},
@@ -1234,10 +1322,19 @@ class Studio:
                               "percent": round(100 * counts["done"] / total) if total else 0},
                 "tasks": tasks, "approvals": pending, "decided_approvals": decided,
                 "chat": [dict(c) for c in self.state["chat"][-80:]],
-                "activity": [dict(a) for a in self.state["activity"][-100:]],
+                "activity": activity,
                 "usage": self._usage_today_locked(),
                 "concurrency": {"limit": settings["concurrency"], "running": counts["doing"],
                                 "queue": counts["todo"], "review": counts["review"]},
+                "supervisor": {
+                    "busy": sv_busy, "prefs": sv_prefs, "model": str(sv.get("model") or ""),
+                    "unread": unread, "alerts": sv.get("alerts") or [],
+                    "sessions": sv.get("sessions") or [],
+                    "chat": [dict(c) for c in (sv.get("chat") or [])[-60:]],
+                    "usage": sv.get("usage") or {}, "budget_blocked": bool(sv.get("budget_blocked")),
+                    "last_error": str(sv.get("last_error") or ""), "last_turn_at": sv.get("last_turn_at") or 0.0,
+                    "rev": sv_rev,
+                },
                 "last_error": self.last_error, "last_turn_at": self.last_turn_at,
             }
 
@@ -1332,6 +1429,11 @@ class Studio:
                         cur["model"] = str(cfg.get("model") or "")[:200]
                     if cfg.get("effort") in ("low", "medium", "high"):
                         cur["effort"] = cfg["effort"]
+                    if role == "supervisor":
+                        sup = getattr(self.hub, "supervisor", None)
+                        if sup is not None:
+                            with contextlib.suppress(Exception):
+                                sup.set_model_prefs(cur["connection"], cur["model"], cur["effort"])
                 self._model_cache.clear()
             self._save()
             self.rev += 1

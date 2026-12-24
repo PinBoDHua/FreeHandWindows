@@ -23,12 +23,14 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
     page = chrome_page
     try:
         page.wait_for("Boolean(document.querySelector('#studio .i'))")
+        assert page.eval("document.querySelector('#supervisor') === null")
         page.eval("$('studio').click()")
         page.wait_for("!$('studio-view').hidden && document.querySelector('main').classList.contains('stu-open')"
-                      " && document.querySelectorAll('.stu-team .stu-card').length >= 4")
+                      " && document.querySelectorAll('.stu-team .stu-card').length >= 5")
         assert page.eval("$('studio').getAttribute('aria-current')") == "page"
         team = page.eval("document.querySelector('.stu-team').innerText")
-        assert "Lead" in team and "Secretary" in team and "Project management" in team
+        assert "Supervisor" in team and "Lead" in team and "Secretary" in team
+        assert "Project management" in team
         assert "work-group-1" in team and "worker-1-1" in team and "worker-2-1" in team
         # the composer is pinned to the side panel and visible on the default tab
         assert page.eval("document.querySelectorAll('.stu-composer').length === 1")
@@ -66,8 +68,19 @@ def test_studio_panel_plan_approval_worker_and_board(tmp_path, isolated_home, ch
 
         # settings tab: roomy form cards, the workspace field has the path (not an element), selects filled
         assert "object HTMLInputElement" not in page.eval("document.body.innerText")
+        # the supervisor tab lives inside the studio now
+        page.eval("document.querySelector('.stu-tab[data-tab=\"supervisor\"]').click()")
+        page.wait_for("Boolean(document.querySelector('.stu-sv'))")
+        sv_text = page.eval("document.querySelector('.stu-tab[data-tab=\"supervisor\"]') !== null"
+                            " ? document.querySelector('.stu-sv-head').innerText : ''")
+        assert "Supervisor" in sv_text
+        assert page.eval("document.querySelectorAll('.stu-sv-controls .stu-seg button').length") == 3
+        assert "object HTMLInputElement" not in page.eval("document.body.innerText")
+
         page.eval("document.querySelector('.stu-tab[data-tab=\"settings\"]').click()")
-        page.wait_for("document.querySelectorAll('.stu-role-row').length === 6")
+        page.wait_for("document.querySelectorAll('.stu-role-row').length === 7")
+        assert page.eval("document.querySelector('.stu-role-row select[data-role=\"supervisor\"]') !== null")
+        assert page.eval("document.querySelector('.stu-seg[aria-label=\"Supervisor permission mode\"]') !== null")
         page.wait_for("document.querySelector('.stu-role-row select[data-role=\"lead\"]').options.length >= 2")
         assert page.eval("document.querySelector('.stu-role-row select[data-role=\"lead\"]').value") == ""
         ws_val = page.eval("(() => { const i = [...document.querySelectorAll('.stu-input')].find("

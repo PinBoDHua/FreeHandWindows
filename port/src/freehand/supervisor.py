@@ -296,7 +296,7 @@ def _brief_from_row(row: dict[str, Any]) -> dict[str, Any]:
         "turns": _int(row.get("calls"), 0, 0, 10**9), "turn_summary": _turn_summary(row),
         "questions": [], "queued": [], "retry": False, "elsewhere": False, "stopping": False,
         "context_tokens": 0, "context_window": 0, "context_share": 0.0,
-        "project_path": "", "workdir": "", "files": [],
+        "project_path": "", "workdir": "", "files": [], "task": None,
     }
 
 
@@ -465,6 +465,22 @@ class Supervisor:
                 agent.cancel()
 
     # ---- permission modes ------------------------------------------------------------------------------------- #
+    def brief_for(self, sid: str) -> dict[str, Any] | None:
+        """One session's brief as the panel shows it (health, watch, task, files…), or None."""
+        return next((dict(b) for b in self._briefs(include_archived=True, limit=10**6) if b["id"] == sid), None)
+
+    def set_model_prefs(self, connection: Any, model: Any, effort: Any) -> None:
+        """The Studio owns the model strategy table; the supervisor's own strategy is kept in step from there."""
+        with self.lock:
+            prefs = self.state["prefs"]
+            prefs["connection"] = str(connection or "")[:200]
+            prefs["model"] = str(model or "")[:200]
+            if effort in ("low", "medium", "high"):
+                prefs["effort"] = effort
+            self._model_cache = (0.0, "")
+            self._bump()
+            self._save()
+
     def mode_for(self, sid: str = "") -> str:
         with self.lock:
             return self.state["session_modes"].get(sid) or self.state["prefs"]["mode"]
@@ -625,6 +641,13 @@ class Supervisor:
                                      "updated": float(st.get("asked") or 0.0)})
             entry.update(_brief_from_state(st))
             live[sid] = entry
+        studio = getattr(hub, "studio", None)
+        if studio is not None:
+            for sid, entry in live.items():
+                with contextlib.suppress(Exception):
+                    ref = studio.task_for_session(sid)
+                    if ref:
+                        entry["task"] = ref
         with self.lock:
             for sid, entry in live.items():
                 ch = self.last_changes.get(sid)
@@ -1531,7 +1554,7 @@ class Supervisor:
         with self.lock:
             if since is not None and str(since) == str(self.rev) and self._scanned_at > 0.0:
                 return {"rev": self.rev, "unchanged": True}
-        if self._scanned_at == 0.0:
+        if time.time() - self._scanned_at >= POLL_S:        # keep a snapshot fresh even between poll ticks
             with contextlib.suppress(Exception):
                 self._scan()
         model = self._model()
@@ -1782,7 +1805,7 @@ def _brief_json(b: dict[str, Any]) -> dict[str, Any]:
         "watched": bool(b.get("watched")), "watch": b.get("watch_instruction") or "",
         "turn_summary": b.get("turn_summary") or "", "mode": b.get("mode") or "",
         "project_path": b.get("project_path") or "", "files": b.get("files") or [],
-        "activity": b.get("activity") or [],
+        "activity": b.get("activity") or [], "task": b.get("task") or None,
     }
     return out
 
@@ -1813,6 +1836,10 @@ def _snapshot_line(b: dict[str, Any], now: float) -> str:
         extra.append(f"your judgement{stale}: {b['health']} — {b.get('health_summary') or ''}")
     if b.get("watched"):
         extra.append(f"WATCH: {b.get('watch') or ''}")
+    if b.get("task"):
+        task = b["task"]
+        extra.append(f"studio task {task.get('id')} \"{task.get('title')}\" (worker {task.get('worker')}, "
+                     f"{task.get('status')})")
     if b.get("files") and (b["busy"] or b.get("watched")):
         extra.append("changed files so far: " + ", ".join(b["files"][:8]))
     if b["busy"] or b.get("watched"):

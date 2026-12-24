@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -18,8 +19,9 @@ def client(tmp_path):
     c.close()
 
 
-def state_of(client):
-    return client.request("/api/studio/state")[1]
+def state_of(client, since=None):
+    path = "/api/studio/state" + (f"?since={since}" if since else "")
+    return client.request(path)[1]
 
 
 def test_lead_plan_approval_dispatches_a_real_worker_session_and_review_finishes_it(client, tmp_path, monkeypatch):
@@ -236,5 +238,108 @@ def test_secretary_brief_and_studio_settings(client, tmp_path, monkeypatch):
         assert client.request("/api/studio/act", {"action": "prefs", "workspace": str(tmp_path / "nope")})[0] == 400
         assert client.request("/api/studio/act", {"action": "prefs", "workspace": str(tmp_path)})[0] == 200
         assert state_of(client)["settings"]["models"]["lead"]["effort"] == "low"
+    finally:
+        srv.close()
+
+
+def test_supervisor_sees_the_task_and_the_review_hears_it(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    srv = FakeResponses([
+        [call("bash", 1, command="echo begun; sleep 30")],           # the worker: a long command
+        [say("ok")],                                                 # review after the stop (no tool -> stays in review)
+    ])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sup_sup = client.hub.supervisor
+        sup = client.hub.studio
+        client.request("/api/studio/state")
+        client.request("/api/studio/act", {"action": "prefs", "plan_approval": False, "concurrency": 1})
+        assert json.loads(sup._tool_propose({"tasks": [{"title": "Long task"}]}))["ok"] is True
+
+        def doing():
+            tasks = state_of(client)["tasks"]
+            return bool(tasks) and tasks[0]["status"] == "doing" and bool(tasks[0].get("session"))
+        wait_until(doing, what="the task dispatched")
+        sid = state_of(client)["tasks"][0]["session"]
+
+        wait_until(lambda: any(b["id"] == sid and b.get("task") for b in sup_sup.snapshot()["sessions"]),
+                   what="the supervisor to see the task")
+        brief = sup_sup.brief_for(sid)
+        assert brief["task"] == {"id": "T1", "title": "Long task", "worker": "worker-1-1", "status": "doing"}
+
+        judged = json.loads(sup_sup._tool("assess_session", {"session_id": sid, "health": "stuck",
+                                                             "summary": "看起来卡住了"}))
+        assert judged["ok"] is True
+        state = state_of(client)
+        task = state["tasks"][0]
+        assert task["supervisor"]["health"] == "stuck" and task["supervisor"]["summary"] == "看起来卡住了"
+        assert state["team"]["supervisor"]["state"] in ("idle", "working")
+
+        content = sup._review_content(task)
+        assert "The supervisor's notes on this session" in content and "看起来卡住了" in content
+        assert client.request("/api/studio/act", {"action": "stop_task", "task_id": "T1"})[0] == 200
+    finally:
+        srv.close()
+
+
+def test_studio_merges_supervisor_approvals_activity_and_model_strategy(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(studio, "POLL_S", 0.05)
+    srv = FakeResponses([[say("Done.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "do the thing"})[0] == 200
+        c = client.hub.controller(sid)
+        wait_until(lambda: not c.busy and c.agent.meta["model_calls"] >= 1, what="the session turn")
+        sup_sup = client.hub.supervisor
+        sup = client.hub.studio
+        state = state_of(client)
+        assert "." in str(state["rev"])                                # combined studio.supervisor rev
+        deadline = time.time() + 3
+        while time.time() < deadline and not state_of(client, since=state["rev"]).get("unchanged"):
+            time.sleep(0.1)
+        state = state_of(client)
+        deadline = time.time() + 3
+        stable = False
+        while time.time() < deadline:
+            if state_of(client, since=state["rev"]).get("unchanged"):
+                stable = True
+                break
+            time.sleep(0.1)
+            state = state_of(client)
+        assert stable
+
+        asked = json.loads(sup_sup._tool("send_to_session", {"session_id": sid, "text": "hello"}))
+        assert asked["pending_confirmation"] is True                  # the supervisor stays in confirm mode
+        state = state_of(client)
+        merged = state["approvals"]
+        assert len(merged) == 1 and merged[0]["source"] == "supervisor" and merged[0]["kind"] == "send"
+        assert "hello" in merged[0]["summary"]
+
+        assert sup_sup.act({"action": "deny", "id": merged[0]["id"]}) == {"ok": True, "status": "denied"}
+        state = state_of(client)
+        assert state["approvals"] == []
+        assert state["decided_approvals"][-1]["source"] == "supervisor"
+        assert state["decided_approvals"][-1]["status"] == "denied"
+
+        sup_sup._tool("notify_user", {"text": "monitor note", "urgency": "attention", "session_id": sid})
+        state = state_of(client)
+        assert any(a["actor"] == "supervisor" and a["kind"] == "alert" and a["text"] == "monitor note"
+                   for a in state["activity"])
+        assert state["team"]["supervisor"]["unread"] == 1 and state["supervisor"]["unread"] == 1
+
+        # the studio settings own the supervisor's model strategy
+        assert sup.act({"action": "prefs", "models": {"supervisor": {
+            "connection": "", "model": "sv-model", "effort": "medium"}}})["ok"] is True
+        assert sup_sup.state["prefs"]["model"] == "sv-model" and sup_sup.state["prefs"]["effort"] == "medium"
+        assert sup_sup._config("/tmp/x")["model"] == "sv-model"
+        state = state_of(client)
+        assert state["models"]["supervisor"]["model"] == "sv-model"
+        assert state["team"]["supervisor"]["model"] == "sv-model"
+        assert sup.act({"action": "prefs", "models": {"supervisor": {
+            "connection": "", "model": "", "effort": "low"}}})["ok"] is True
+        assert sup_sup._config("/tmp/x")["model"] == session.DEFAULT_MODEL
     finally:
         srv.close()
