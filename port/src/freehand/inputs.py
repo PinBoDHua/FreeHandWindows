@@ -33,19 +33,114 @@ GENERATED = re.compile(r"(^|/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_ca
 # names screenshots "Screenshot 2026-11-03 at 11.27.37\u202fAM.png", and a terminal escapes the plain spaces of a
 # dragged-in file but not that one. Windows keeps backslashes (folder separators); POSIX lets a backslash escape
 # the next character, which is how a dragged file's spaces arrive.
-_UNQUOTED_TITLE = (r"(?:[^\s'\"\\]|[\u00a0\u202f]|\\.)+" if os.name != "nt"
-                  else r"(?:[^\s'\"]|\\[ \t]|[\u00a0\u202f])+")
-IMAGE_SUFFIX = re.compile(r"\.(?:png|jpe?g|gif|webp)", re.I)
-IMAGE_RE = re.compile(r"""'([^']+?\.(?:png|jpe?g|gif|webp))'|"([^"]+?\.(?:png|jpe?g|gif|webp))"|"""
-                      rf"""({_UNQUOTED_TITLE}\.(?:png|jpe?g|gif|webp))(?=$|[\s,.;:)!?])""", re.I)
+IMAGE_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp)", re.I)
+_UNQUOTED_EXT_RE = re.compile(r"\.(?:png|jpe?g|gif|webp)(?=$|[\s,.;:)!?])", re.I)
+if os.name == "nt":
+    # A Windows backslash separates folders and escapes only a following plain space or tab.
+    _BARRIER_RE = re.compile(r"[\r\n]|['\"]|(?<!\\)(?:(?!\u00a0|\u202f)\s)")
+else:
+    _BARRIER_RE = re.compile(r"\n|(?<!\\)(?:['\"]|(?:(?!\u00a0|\u202f)\s))")
+_WS_RE = re.compile(r"[^\S\u00a0\u202f]+")
+_IMAGE_TRAILERS = frozenset(",.;:)!?")
 
 
 def _unescape_shell(raw: str) -> str:
     """The filename a terminal wrote with shell escapes. On POSIX every backslash escapes the next character; on
     Windows a backslash usually separates folders, and only a backslash-space (a dragged file's space) escapes."""
     if os.name != "nt":
-        return re.sub(r"\\(.)", r"\1", raw)
+        return re.sub(r"\(.)", r"\1", raw)
     return re.sub(r"\\([ '\"])", r"\1", raw)
+
+
+def _path_step(text: str, i: int, end: int) -> int:
+    """Where the unquoted path character at *i* leads, or -1 at a barrier. On Windows a backslash usually separates
+    folders and escapes only a following space or tab; on POSIX it escapes the next character."""
+    c = text[i]
+    if c == "\\":
+        if i + 1 < end and (os.name != "nt" or text[i + 1] in " \t"):
+            return i + 2
+        return i + 1 if os.name == "nt" else -1
+    if c in ("'", '"') or (c.isspace() and c not in ("\u00a0", "\u202f")):
+        return -1
+    return i + 1
+
+
+def _iter_image_candidates(text: str) -> Iterable[tuple[str, bool]]:
+    """Scan image paths in O(n) while keeping left-to-right quoted and unquoted matching exact."""
+    if not IMAGE_EXT_RE.search(text):
+        return
+    n = len(text)
+    pos = 0
+    next_q = {"'": text.find("'"), '"': text.find('"')}
+    next_ext = _UNQUOTED_EXT_RE.search(text)
+    seg_start = seg_end = 0
+    best: list[int] | None = None
+
+    def advance_q(quote: str, at: int) -> int:
+        q = next_q[quote]
+        if q != -1 and q < at:
+            q = text.find(quote, at)
+            next_q[quote] = q
+        return q
+
+    def next_any_q(at: int, limit: int) -> int:
+        q_pos = limit
+        for quote in ("'", '"'):
+            q = advance_q(quote, at)
+            if q != -1 and q < q_pos:
+                q_pos = q
+        return q_pos
+
+    while pos < n:
+        ch = text[pos]
+        if ch in ("'", '"'):
+            close = advance_q(ch, pos + 1)
+            if close - pos >= 6:
+                ext = IMAGE_EXT_RE.search(text, max(pos + 2, close - 5), close)
+                if ext and ext.end() == close:
+                    yield text[pos + 1:close], False
+                    pos = close + 1
+                    continue
+            pos += 1
+            continue
+        if ch.isspace() and ch not in "\u00a0\u202f":
+            ws = _WS_RE.match(text, pos)
+            pos = ws.end() if ws else pos + 1
+            continue
+        if next_ext is not None and next_ext.start() < pos:
+            next_ext = _UNQUOTED_EXT_RE.search(text, pos)
+        if next_ext is None:
+            pos = next_any_q(pos, n)
+            continue
+        if pos >= seg_end:
+            seg_start = pos
+            barrier = _BARRIER_RE.search(text, pos)
+            seg_end = barrier.start() if barrier else n
+            best = None
+        if next_ext.start() >= seg_end:
+            pos = next_any_q(pos, seg_end)
+            if pos == seg_end and pos < n and text[pos] not in ("'", '"'):
+                pos += 1
+            continue
+        if best is None:
+            # Inside a barrier-free segment, each unquoted step advances by 1 char or 2 chars (\x).
+            # A reverse pass computes the rightmost reachable valid extension from every position once.
+            best = [0] * (seg_end - seg_start + 1)
+            for ext in IMAGE_EXT_RE.finditer(text, seg_start, seg_end):
+                e = ext.end()
+                if e == n or text[e].isspace() or text[e] in _IMAGE_TRAILERS:
+                    best[ext.start() - seg_start] = e
+            for i in range(seg_end - 1, seg_start - 1, -1):
+                nxt = _path_step(text, i, seg_end)
+                if nxt != -1 and best[nxt - seg_start] > best[i - seg_start]:
+                    best[i - seg_start] = best[nxt - seg_start]
+        nxt = _path_step(text, pos, seg_end)
+        end = best[nxt - seg_start] if nxt != -1 else 0
+        if end:
+            yield text[pos:end], True
+            pos = end
+            continue
+        pos += 1
 
 
 def existing(raw: str, cwd: Path) -> Path | None:
@@ -216,15 +311,11 @@ class InputCompleter(Completer):
 def find_images(text: str, cwd: Path, max_bytes: int = attachments.OUTPUT_MAX, *,
                 remaining: int = attachments.IMAGES_MAX) -> tuple[list[tuple[Path, bytes]], list[str]]:
     """Return the prepared bytes, so sending never reopens the unoptimized file."""
-    # Avoid trying a whole path pattern at every character of a long paste without image filenames.
-    if not IMAGE_SUFFIX.search(text):
-        return [], []
     images: list[tuple[Path, bytes]] = []
     problems: list[str] = []
     seen: set[Path] = set()
-    for match in IMAGE_RE.finditer(text):
-        raw = match.group(1) or match.group(2) or match.group(3)
-        path = _image_file(raw, cwd, shell_escaped=match.group(3) is not None)
+    for raw, shell_escaped in _iter_image_candidates(text):
+        path = _image_file(raw, cwd, shell_escaped=shell_escaped)
         if path is None or path in seen:
             continue
         seen.add(path)

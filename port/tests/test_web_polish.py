@@ -935,8 +935,10 @@ def test_the_find_bar_keeps_a_single_close_mark_and_no_text_glyphs(page):
         try { return [...sheet.cssRules]; } catch { return []; }
       }).some(rule => rule.selectorText === '#findtext::-webkit-search-cancel-button'
                        && rule.style.display === 'none');
-      return buttons.length === 3 && close.length === 1 && close[0].id === 'findclose' && fields.length === 1
-        && buttons.every(button => button.querySelectorAll('svg.i').length === 1 && !button.textContent.trim())
+      const icons = buttons.filter(button => button.id !== 'findwork');
+      return icons.length === 4 && close.length === 1 && close[0].id === 'findclose' && fields.length === 1
+        && icons.every(button => button.querySelectorAll('svg.i').length === 1 && !button.textContent.trim())
+        && $('findwork').hidden && buttons.length === 5
         && !bar.textContent.includes('✕') && !bar.textContent.includes('↑') && !bar.textContent.includes('↓')
         && !bar.querySelector('img, link, use[href], image') && hidden;
     })()""")
