@@ -41,6 +41,7 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -183,10 +184,10 @@ def cost_of(pr: dict[str, Any], inp: int, cached: int, written: int, out: int) -
             + out * float(rate.get("output", 0)))
 
 
-def cached_pricing(model: str) -> dict[str, Any] | None:
-    """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
+@lru_cache(maxsize=128)
+def _cached_pricing(path: str, _stamp: Any, model: str) -> dict[str, Any] | None:
     try:
-        data = json.loads((_auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
         models = data.get("models") if isinstance(data, dict) else None
         if not isinstance(models, dict):
             return None
@@ -198,6 +199,18 @@ def cached_pricing(model: str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         pass
     return None
+
+
+def cached_pricing(model: str) -> dict[str, Any] | None:
+    """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING.
+
+    Parsed once per file version: the usage panel asks for a price on every recorded call."""
+    path = _auth.home() / "models.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return _cached_pricing(str(path), (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0)), model)
 
 
 def base_model(model: Any) -> str:

@@ -144,3 +144,17 @@ def test_removing_a_session_without_confirmation_keeps_it(tmp_path, monkeypatch,
     assert cli.main(["sessions", "rm", d.name]) == 1
     assert "nothing was deleted" in capsys.readouterr().err
     assert d.is_dir()
+
+
+def test_reopening_a_trace_learns_its_hashes_from_the_request_log(tmp_path):
+    directory = calltrace.trace_dir(tmp_path / "session")
+    trace = calltrace.Trace(directory)
+    value = {"big": "x" * 100_000}
+    h = trace.put(value)
+    trace._write({"n": 1, "kind": "request", "ts": 0, "turn": 0, "frame": h, "key": "input", "keep": 0,
+                  "add": [h], "items": 1, "sha": "s", "bytes": 1})
+    before = (directory / "blobs.jsonl").read_text(encoding="utf-8").count("\n")
+    again = calltrace.Trace(directory)
+    assert again.seen >= {h}
+    assert again.put(value) == h                       # no duplicate blob written for an unchanged value
+    assert (directory / "blobs.jsonl").read_text(encoding="utf-8").count("\n") == before

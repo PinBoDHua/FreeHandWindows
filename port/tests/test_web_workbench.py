@@ -989,3 +989,26 @@ def test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_noth
     assert said.startswith("Not a Git repository") and "fatal" not in said
     assert not chrome_page.eval("Boolean(document.querySelector('#drawer-body .workbench :is(button, .wb-error)'))")
     assert not chrome_page.exceptions
+
+
+def test_cua_preview_polls_slowly_while_the_conversation_is_idle(client, chrome_page):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      window.__cuaPolls = 0;
+      const real = window.fetch;
+      window.fetch = function(input, ...rest) {
+        if (String(input).includes('/cua-preview')) __cuaPolls++;
+        return real.call(this, input, ...rest);
+      };
+      view.state = Object.assign({}, view.state, {busy: false, elsewhere: false});
+      return true;
+    })()""")
+    chrome_page.eval("new Promise((resolve) => setTimeout(resolve, 700))")
+    before = chrome_page.eval("__cuaPolls")
+    chrome_page.eval("new Promise((resolve) => setTimeout(resolve, 700))")
+    assert chrome_page.eval("__cuaPolls") - before <= 1     # not four requests a second while nothing runs
+    chrome_page.eval("view.state = Object.assign({}, view.state, {busy: true}); true")
+    before = chrome_page.eval("__cuaPolls")
+    chrome_page.eval("new Promise((resolve) => setTimeout(resolve, 800))")
+    assert chrome_page.eval("__cuaPolls") - before >= 2     # working turns go back to the quick preview poll

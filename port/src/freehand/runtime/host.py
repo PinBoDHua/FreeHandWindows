@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from functools import lru_cache
 from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -718,11 +719,18 @@ _HELD: dict[str, int] = {}
 _HELD_LOCK = threading.Lock()
 
 
-def _lock_key(path: Path) -> str:
+@lru_cache(maxsize=8192)
+def _resolved_path_text(path: str) -> str:
+    # Path.resolve() is a system call (GetFinalPathNameByHandle on Windows). The same session and workspace paths
+    # are resolved on every poll and every lock probe, so keep the answer per spelling.
     try:
-        return str(path.resolve())
+        return str(Path(path).resolve())
     except OSError:
-        return str(path.absolute())
+        return str(Path(path).absolute())
+
+
+def _lock_key(path: Path) -> str:
+    return _resolved_path_text(os.fspath(path))
 
 
 def _lock_shared_windows(fd: int) -> None:
@@ -797,8 +805,9 @@ class FileLock:
                     mode |= fcntl.LOCK_NB
                 fcntl.flock(self._fd, mode)
             self._locked = True
+            key = _lock_key(self.path)
             with _HELD_LOCK:
-                _HELD[_lock_key(self.path)] = _HELD.get(_lock_key(self.path), 0) + 1
+                _HELD[key] = _HELD.get(key, 0) + 1
             return True
         except BlockingIOError:
             self.release()
@@ -1052,9 +1061,14 @@ def configure_stdio() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 
 
+@lru_cache(maxsize=8192)
+def _lock_digest(path: str) -> str:
+    return hashlib.sha256(os.fsencode(os.path.normcase(_resolved_path_text(path)))).hexdigest()[:20]
+
+
 def _directory_lock(path: Path, name: str) -> Path:
     # A locked file must not prevent moving the session or become part of a project's snapshot.
-    digest = hashlib.sha256(os.fsencode(os.path.normcase(path.resolve()))).hexdigest()[:20]
+    digest = _lock_digest(os.fspath(path))
     return Path(tempfile.gettempdir()) / "freehand-locks" / f"{name}-{digest}.lock"
 
 

@@ -94,7 +94,8 @@ const activityGlyph = () => {
 const desktop = window.freehandDesktop || null;
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
-  cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
+  cwd: undefined, overview: null, sidebarDrawn: undefined, session: null, state: null, stream: null,
+  text: null, tool: null,
   group: null, liveSummary: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
@@ -2455,6 +2456,143 @@ function drawHistory(history, busy = false, older = null, previews = []) {
 }
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
+// While a reply streams, only the unfinished last block is rendered again: the blocks before it stay in the DOM,
+// and their Markdown is never parsed again. This is what keeps long answers smooth at the paced frame rate.
+const MD_FENCE = /^\s*(```+|~~~+)\s*([\w+#.-]*)/;
+const MD_ITEM = /^\s*([-*+]|\d+[.)])\s+/;
+const MD_BARE = /^\s*\\begin\{(equation\*?|align\*?|gather\*?)\}/;
+
+// Where the finished blocks end: the start of a line after a blank line, outside a code fence, display math or a
+// list that continues across the blank. Cutting there renders the same whether the text is parsed whole or in two.
+function markdownCut(src) {
+  const lines = src.split("\n");
+  let fence = "", math = "", list = false, seen = false, at = 0, cut = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], blank = !line.trim();
+    if (fence) {
+      if (line.trim().startsWith(fence)) fence = "";
+      at += line.length + 1;
+      continue;
+    }
+    if (math) {
+      if (line.includes(math)) math = "";
+      at += line.length + 1;
+      continue;
+    }
+    const opener = line.match(MD_FENCE);
+    if (opener) {
+      fence = opener[1];
+      seen = true;
+      at += line.length + 1;
+      continue;
+    }
+    const open = /^\s*(\$\$|\\\[)/.exec(line), bare = !open && MD_BARE.exec(line);
+    if (open || bare) {
+      const close = bare ? `\\end{${bare[1]}}` : open[1] === "$$" ? "$$" : "\\]";
+      const rest = bare ? line : line.slice(open.index + open[0].length);
+      if (!rest.includes(close)) {
+        math = close;
+        seen = true;
+        at += line.length + 1;
+        continue;
+      }
+    }
+    if (blank) {
+      const next = lines[i + 1];
+      if (list) {
+        if (next !== undefined && (MD_ITEM.test(next) || /^\s{2,}\S/.test(next))) {
+          at += line.length + 1;
+          continue;
+        }
+        list = false;
+      }
+      if (seen && next !== undefined) cut = at + line.length + 1;
+      at += line.length + 1;
+      continue;
+    }
+    if (MD_ITEM.test(line)) {
+      list = true;
+      seen = true;
+      at += line.length + 1;
+      continue;
+    }
+    if (list) {
+      if (/^\s+/.test(line)) {
+        at += line.length + 1;
+        continue;
+      }
+      list = false;
+    }
+    seen = true;
+    at += line.length + 1;
+  }
+  return cut;
+}
+
+function mdFragment(source) {
+  const template = document.createElement("template");
+  template.innerHTML = source ? markdown(source) : "";
+  return document.adoptNode(template.content);
+}
+
+function mdImageKey(img) {
+  return JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
+}
+
+// Horizontal scroll positions of code blocks, kept from scroll events: reading scrollLeft forces a layout flush,
+// and the streaming path must not do that on every frame of a long conversation.
+const codeScrolls = new WeakMap();
+document.addEventListener?.("scroll", (event) => {
+  const target = event.target;
+  if (typeof HTMLElement !== "undefined" && target instanceof HTMLElement && target.tagName === "PRE") {
+    codeScrolls.set(target, target.scrollLeft);
+  }
+}, { capture: true, passive: true });
+
+// The code blocks and pictures inside some top-level nodes, in document order, with what must survive a redraw.
+function mdCollect(roots, readScroll = false) {
+  const codes = [], scrolls = [], images = new Map();
+  for (const root of roots) {
+    if (root.nodeType !== 1) continue;
+    for (const block of root.matches(".code") ? [root] : [...root.querySelectorAll(".code")]) {
+      codes.push(block);
+      scrolls.push(readScroll ? block.querySelector("pre").scrollLeft : null);
+    }
+    for (const img of root.matches("img.md-img, code.md-img-error") ? [root]
+      : [...root.querySelectorAll("img.md-img, code.md-img-error")]) {
+      const key = mdImageKey(img), list = images.get(key) || [];
+      list.push(img);
+      images.set(key, list);
+    }
+  }
+  return { codes, scrolls, images };
+}
+
+// Put the old code blocks (with their wrap, copy button and scroll) and image nodes into the freshly parsed markup.
+function mdReuse(fragments, old) {
+  let next = 0;
+  const scrolled = [];
+  for (const frag of fragments) {
+    for (const block of frag.querySelectorAll(".code")) {
+      const previous = old.codes[next], saved = old.scrolls[next++], code = block.querySelector("code");
+      if (!previous || !code) continue;
+      const keep = previous.querySelector("code"), pre = previous.querySelector("pre");
+      if (keep.innerHTML !== code.innerHTML) keep.innerHTML = code.innerHTML;
+      previous.querySelector(".code-bar > span").textContent = block.querySelector(".code-bar > span").textContent;
+      block.replaceWith(previous);
+      const scroll = saved ?? codeScrolls.get(pre);
+      if (scroll) scrolled.push([previous, scroll]);
+    }
+  }
+  for (const frag of fragments) {
+    for (const img of frag.querySelectorAll("img.md-img")) {
+      const previous = old.images.get(mdImageKey(img))?.shift();
+      if (previous) img.replaceWith(previous);
+    }
+  }
+  return scrolled;
+}
+
 function renderMarkdown(node, text) {
   clearTimeout(node._renderTimer);
   // Checking the document selection can lay out the transcript again during replay of detached replies.
@@ -2467,47 +2605,65 @@ function renderMarkdown(node, text) {
       return;
     }
   }
-  if (!node.hasChildNodes()) {
-    node.innerHTML = markdown(text);
-    bindReplyImages(node);
-    return;
+  const src = String(text).replace(/\r\n?/g, "\n");
+  const previous = node._md;
+  if (previous && src === previous.source) return;
+  if (previous && src.startsWith(previous.source)) {
+    const cut = markdownCut(src);
+    if (cut >= previous.cut && growMarkdown(node, previous, src, cut)) return;
   }
-  const template = document.createElement("template");
-  template.innerHTML = markdown(text);
-  // Moving a live image into a template's inert document restarts its load, even if its src is unchanged.
-  const content = document.adoptNode(template.content);
+  fullMarkdown(node, src);
+}
+
+function fullMarkdown(node, src) {
+  const copyButton = node.querySelector(":scope > .copy-all"), foot = node.querySelector(":scope > .foot");
+  const changed = node.querySelector(":scope > .note.changed");   // folded in while it still flowed
   const focus = node.contains(document.activeElement) ? document.activeElement : null;
-  const old = [...node.querySelectorAll(".code")];
-  const scrolls = old.map((block) => block.querySelector("pre").scrollLeft);
-  content.querySelectorAll(".code").forEach((block, i) => {
-    const previous = old[i];
-    if (!previous) return;
-    const code = previous.querySelector("code"), next = block.querySelector("code");
-    if (code.innerHTML !== next.innerHTML) code.innerHTML = next.innerHTML;
-    previous.querySelector(".code-bar > span").textContent = block.querySelector(".code-bar > span").textContent;
-    block.replaceWith(previous);
-  });
-  const images = new Map();
-  const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
-  for (const img of node.querySelectorAll("img.md-img, code.md-img-error")) {
-    const key = imageKey(img), matches = images.get(key) || [];
-    matches.push(img);
-    images.set(key, matches);
-  }
-  content.querySelectorAll("img.md-img").forEach((img) => {
-    // Each occurrence owns a node, including failed loads so each token cannot start another failing request.
-    const previous = images.get(imageKey(img))?.shift();
-    if (previous) img.replaceWith(previous);
-  });
-  const foot = node.querySelector(":scope > .foot"), copyButton = node.querySelector(":scope > .copy-all");
-  const changed = node.querySelector(":scope > .note.changed");   // folded in by foldTurn while it still flowed
-  node.replaceChildren(content);
-  old.forEach((block, i) => { block.querySelector("pre").scrollLeft = scrolls[i]; });
+  const old = mdCollect([node], true);
+  const cut = markdownCut(src);
+  const headFrag = mdFragment(src.slice(0, cut)), tailFrag = mdFragment(src.slice(cut));
+  const scrolled = mdReuse([headFrag, tailFrag], old);
+  const headNodes = [...headFrag.childNodes], tailNodes = [...tailFrag.childNodes];
+  if (headNodes.length && tailNodes.length) tailNodes.unshift(document.createTextNode("\n"));
+  node.replaceChildren(...headNodes, ...tailNodes);
   if (copyButton) node.prepend(copyButton);
   if (changed) node.append(changed);
   if (foot) node.append(foot);
+  for (const [block, scroll] of scrolled) if (block.isConnected) block.querySelector("pre").scrollLeft = scroll;
   if (focus?.isConnected) focus.focus({ preventScroll: true });
   bindReplyImages(node);
+  node._md = { source: src, cut, headNodes, tailNodes };
+}
+
+// Growing text: the unfinished tail is rendered again, and newly finished blocks join the frozen head.
+function growMarkdown(node, state, src, cut) {
+  const tail = state.tailNodes.filter((n) => n.parentNode === node);
+  if (tail.length !== state.tailNodes.length) return false;       // something else changed the node: render in full
+  const anchor = node.querySelector(":scope > .note.changed") || node.querySelector(":scope > .foot") || null;
+  const focus = node.contains(document.activeElement) ? document.activeElement : null;
+  const old = mdCollect(tail);
+  const advance = cut > state.cut;
+  const fragments = advance ? [mdFragment(src.slice(state.cut, cut)), mdFragment(src.slice(cut))]
+    : [mdFragment(src.slice(cut))];
+  const scrolled = mdReuse(fragments, old);
+  let headNodes = state.headNodes, added = [];
+  if (advance) {
+    const segment = [...fragments[0].childNodes], grew = [];
+    if (headNodes.length && segment.length) grew.push(document.createTextNode("\n"));
+    grew.push(...segment);
+    added = grew;
+    headNodes = headNodes.concat(grew);
+  }
+  const content = [...fragments[fragments.length - 1].childNodes], tailNodes = [];
+  if (headNodes.length && content.length) tailNodes.push(document.createTextNode("\n"));
+  tailNodes.push(...content);
+  for (const n of tail) n.remove();
+  for (const n of [...added, ...tailNodes]) node.insertBefore(n, anchor);
+  for (const [block, scroll] of scrolled) if (block.isConnected) block.querySelector("pre").scrollLeft = scroll;
+  if (focus?.isConnected) focus.focus({ preventScroll: true });
+  bindReplyImages(node);
+  node._md = { source: src, cut, headNodes, tailNodes };
+  return true;
 }
 
 // Keep a character at the same screen height when wrapping changes, not merely the old scrollTop in pixels.
@@ -3745,7 +3901,7 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   applyTheme(data.theme);
   if (!view.state || pickerName() !== previousName) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
-  drawSessions();
+  if (view.sidebarDrawn !== sidebarSignature(data)) drawSessions();
   if (view.sidebar && refreshSidebar) loadSidebarPage();
   return data;
 }
@@ -4096,11 +4252,23 @@ function drawSidebarPage(page) {
   }
 }
 
+// What the sidebar draws from an overview. The 3-second poll compares this and leaves the DOM alone when nothing
+// changed, so a working turn (or another window's) does not rebuild every row, icon and listener three times a second.
+function sidebarSignature(o) {
+  if (!o) return "";
+  const rows = (list) => (list || []).map((s) => [s.id, s.title, s.updated, s.asked, s.project, s.busy,
+    s.question_count, s.pinned, s.archived, s.branch, s.calls]);
+  return JSON.stringify([o.cwd, o.projects_total, rows(o.pinned),
+    o.no_project ? [o.no_project.count, o.no_project.archived, rows(o.no_project.sessions)] : null,
+    (o.projects || []).map((p) => [p.path, p.name, p.count, p.archived, p.missing, rows(p.sessions)])]);
+}
+
 function drawSessions() {
   const active = document.activeElement, root = $("sessions"), scroll = root.scrollTop;
   const focused = root.contains(active) ? active.closest?.(".row") : null;
   const menu = focused?.querySelector("[data-menu]")?.dataset.menu;
   drawSessionLists();
+  view.sidebarDrawn = sidebarSignature(view.overview);
   if (menu) {
     const button = [...root.querySelectorAll("[data-menu]")].find((b) => b.dataset.menu === menu);
     const target = active.tagName === "BUTTON" ? button : button?.closest(".row");
@@ -8106,6 +8274,7 @@ window.addEventListener("hashchange", () => {
 
 // ---- Computer Use live preview ------------------------------------------------------------------------------------
 const CUA_PREVIEW_POLL_MS = 250;
+const CUA_PREVIEW_IDLE_MS = 2000;   // nothing is running: no need to ask for a Computer Use preview four times a second
 const CUA_PREVIEW_HIDE_MS = 1200;    // outlive the end of a turn by a moment, so the panel does not blink
 const cuaPreviewState = { box: null, stage: null, frames: [], front: null, pointer: null, title: null, status: null,
   frame: null, frameKey: "", loadingKey: "", seq: 0, session: null, dismissed: null, busy: false, seen: false,
@@ -8281,6 +8450,10 @@ async function pollCuaPreview() {
     return;
   }
   if (cuaPreviewState.busy) return;
+  const fast = Boolean(atWork(view.state)) || cuaPreviewState.seen;
+  const now = Date.now();
+  if (!fast && now - (cuaPreviewState.at || 0) < CUA_PREVIEW_IDLE_MS) return;
+  cuaPreviewState.at = now;
   cuaPreviewState.busy = true;
   try {
     const response = await fetch(authURL(`/api/sessions/${encodeURIComponent(sid)}/cua-preview`),

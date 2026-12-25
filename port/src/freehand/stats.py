@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -62,15 +63,37 @@ def _lines(path: Path) -> Iterable[dict[str, Any]]:
         return
 
 
+def _usage_key(s: dict[str, Any], model: str | None, pricing: dict[str, Any] | None) -> tuple[Any, ...]:
+    journal = s["path"] / "log" / "journal.jsonl"
+    try:
+        st = journal.stat()
+        stamp = (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0))
+    except OSError:
+        stamp = ()
+    meta = s.get("meta") or {}
+    pack = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return (str(journal), stamp, pack(meta), str(model or ""), pack(pricing or {}), float(s.get("updated") or 0))
+
+
 def session_usage(s: dict[str, Any], model: str | None,
                   pricing: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Get the calls made by this session, excluding any journal copied from its parent. Calls recorded before
     their model had a price are estimated from their tokens at today's rates."""
-    meta = s.get("meta") or {}
+    cached = _session_usage_at(_usage_key(s, model, pricing))
+    return [dict(record) for record in cached]
+
+
+@lru_cache(maxsize=512)
+def _session_usage_at(key: tuple[Any, ...]) -> tuple[dict[str, Any], ...]:
+    # The key holds the journal's version and every input that shapes the result; the cache is checked before
+    # reading the (possibly many megabytes) journal again.
+    journal_text, _stamp, meta_json, model, pricing_json, updated = key
+    meta = json.loads(meta_json) if meta_json else {}
+    pricing = json.loads(pricing_json) if pricing_json else None
     inherited = meta.get("inherited_usage") or {}
-    records = []
+    records, prices = [], {}
     try:
-        with (s["path"] / "log" / "journal.jsonl").open("rb") as stream:
+        with Path(journal_text).open("rb") as stream:
             stream.seek(int(inherited.get("journal_bytes") or 0))
             for line in stream:
                 if b'"model_call"' not in line:
@@ -88,8 +111,10 @@ def session_usage(s: dict[str, Any], model: str | None,
                     if isinstance(recorded, (int, float)):
                         cost, known = float(recorded), True
                     else:
-                        estimated = estimate(name, inp, cached, written, out, pricing)
-                        cost, known = (estimated, True) if estimated is not None else (0.0, False)
+                        if name not in prices:
+                            prices[name] = pricing_for(name, pricing)
+                        pr = prices[name]
+                        cost, known = (cost_of(pr, inp, cached, written, out), True) if pr else (0.0, False)
                     records.append({"model": name, "updated": float(event["ts"]), "calls": 1,
                                     "input": inp, "cached": cached, "written": written, "output": out,
                                     "cost": cost, "cost_known": known})
@@ -113,13 +138,13 @@ def session_usage(s: dict[str, Any], model: str | None,
         cost = max(0.0, billed - sum(r["cost"] for r in records))
         known = bool(meta.get("cost_known", True))
         if not known:
-            estimated = estimate(model, inp, cached, written, out, pricing)
-            if estimated is not None:
-                cost, known = estimated, True
-        records.append({"model": model, "updated": s["updated"], "calls": max(0, missing),
+            pr = prices.get(model, pricing_for(model, pricing))
+            if pr:
+                cost, known = cost_of(pr, inp, cached, written, out), True
+        records.append({"model": model, "updated": updated, "calls": max(0, missing),
                         "input": inp, "cached": cached, "written": written, "output": out,
                         "cost": cost, "cost_known": known})
-    return records
+    return tuple(records)
 
 
 def freehand(since: float, by: dict[str, Totals]) -> None:

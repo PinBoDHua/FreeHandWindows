@@ -327,3 +327,51 @@ def test_twenty_commands_sample_changes_once_then_refresh_the_open_drawer_at_tur
     page.wait_for("window.scans === 2")
     assert page.eval("!view.changedTimer && !view.liveSummary")
     assert page.eval("new Promise(resolve => setTimeout(() => resolve(window.scans), 850))") == 2
+
+
+def test_overview_poll_leaves_the_sidebar_alone_when_nothing_changed(page, tmp_path):
+    page.wait_for("Boolean(view.overview)")
+    page.eval("loadOverview(undefined, undefined, false).then(() => true)")
+    page.eval("(() => { window.__sidebarDraws = 0; const real = drawSessionLists;"
+              " drawSessionLists = () => { __sidebarDraws++; real(); }; return true; })()")
+    page.eval("loadOverview(undefined, undefined, false).then(() => true)")
+    assert page.eval("__sidebarDraws") == 0            # an unchanged 3-second poll no longer rebuilds every row
+    extra = tmp_path / "extra-project"
+    extra.mkdir()
+    page.eval(f"api(withCwd('/api/projects'), {{path: {json.dumps(str(extra))}, listed: true}}).then(() => true)")
+    page.eval("loadOverview(undefined, undefined, false).then(() => true)")
+    assert page.eval("__sidebarDraws") >= 1
+
+
+def test_streaming_reply_keeps_finished_blocks_and_matches_a_fresh_render(page):
+    page.call("Emulation.setEmulatedMedia", MOTION)
+    page.eval("log.replaceChildren(); window.node = el('div', 'say'); log.append(window.node); true")
+    opening = "## Head\n\nFirst **para**.\n\n- a\n- b\n\n"
+    closing = "```js\nconst x = 1;\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nLast *line*"
+    page.eval(f"renderMarkdown(node, {json.dumps(opening)})")
+    page.eval("window.headNode = node.querySelector('h2'); window.codeNode = null; true")
+    page.eval(f"renderMarkdown(node, {json.dumps(opening + closing)})")
+    assert page.eval("node.querySelector('h2') === window.headNode")
+    page.eval(f"window.codeNode = node.querySelector('.code');"
+              f" renderMarkdown(node, {json.dumps(opening + closing + '!')})")
+    assert page.eval("node.querySelector('.code') === window.codeNode")
+    incremental = page.eval("node.innerHTML")
+    fresh = page.eval(f"(() => {{ const other = el('div'); renderMarkdown(other,"
+                      f" {json.dumps(opening + closing + '!')}); return other.innerHTML; }})()")
+    assert incremental == fresh
+
+
+def test_incremental_markdown_matches_the_full_parse_at_every_cut(page):
+    page.call("Emulation.setEmulatedMedia", STILL)
+    source = ("Intro with a list:\n\n- one\n\n- two\n\n```py\nx = 1\n\ny = 2\n```\n\n"
+              "$$\na = b\n$$\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nEnd **bold**\n")
+    page.eval("log.replaceChildren(); window.node = el('div', 'say'); log.append(window.node); true")
+    # Stream one character at a time through the block boundaries that can be mistaken for finished blocks.
+    page.eval(f"""(() => {{
+      const text = {json.dumps(source)};
+      for (let i = 1; i <= text.length; i++) renderMarkdown(node, text.slice(0, i));
+      return true;
+    }})()""")
+    fresh = page.eval(f"(() => {{ const other = el('div'); renderMarkdown(other, {json.dumps(source)});"
+                      " return other.innerHTML; })()")
+    assert page.eval("node.innerHTML") == fresh

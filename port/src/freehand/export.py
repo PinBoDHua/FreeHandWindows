@@ -104,6 +104,48 @@ _KIND_JOURNAL = re.compile(
     rb'\A\s*\{\s*"ts"\s*:\s*[^,}\s]+\s*,\s*(?:"turn"\s*:\s*[^,}\s]+\s*,\s*)?"kind"\s*:\s*"([^"\\]*)"')
 
 
+def visible_texts(d: Path) -> Iterator[str]:
+    """The person's and the model's messages as the timeline shows them, in order, after rewinds.
+
+    Only those records are parsed; tool calls and their (often huge) output are skipped by reading the kind at the
+    front of each journal line. Search reads every session this way, so one query must not parse 50MB of output."""
+    entries: list[str] = []
+    starts: list[int] = []
+    known: dict[str, Any] | None = None
+    wanted = (b"user", b"assistant", b"rewind")
+    for raw in _journal_lines(d):
+        m = _KIND_JOURNAL.match(raw) or _KIND_FIRST.match(raw)
+        if m and m.group(1) not in wanted:
+            continue
+        try:
+            ev = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("kind")
+        if kind == "user":
+            if ev.get("context_only"):
+                continue
+            text = user_text(str(ev.get("text", "")))
+            if not ev.get("queued"):
+                starts.append(len(entries))
+            entries.append(text)
+        elif kind == "assistant":
+            text = str(ev.get("text", ""))
+            if len(text) == OLD_TEXT_CUT:
+                if known is None:
+                    known = _known_calls(d)
+                text = known.get("text:" + text) or text
+            entries.append(text)
+        elif kind == "rewind":
+            n = max(0, int(ev.get("users") or 0))
+            if n < len(starts):
+                del entries[starts[n]:]
+                del starts[n:]
+    yield from entries
+
+
 def asked_count(d: Path) -> int:
     """How many messages the person sent as turns, without rebuilding the timeline."""
     count = 0

@@ -33,7 +33,7 @@ def command_dirs(cwd: Path, project: bool = True) -> list[Path]:
     dirs = [auth.home() / "commands"]
     if project:
         cwd = cwd.resolve()
-        for base in dict.fromkeys([session.git_root(cwd) or cwd, cwd]):
+        for base in dict.fromkeys([session.cached_git_root(cwd) or cwd, cwd]):
             dirs.append(base / ".freehand" / "commands")
     return dirs
 

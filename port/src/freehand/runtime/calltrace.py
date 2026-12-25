@@ -73,11 +73,9 @@ class Trace:
         self.blobs, self.requests = self.dir / "blobs.jsonl", self.dir / "requests.jsonl"
         self.seen: set[str] = set()
         self.n, self.last = 0, []                       # the last request's number and item hashes
-        if self.blobs.exists():
-            with open(self.blobs, encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith('{"h":"'):
-                        self.seen.add(line[6:70])
+        # Hashes are taken from requests.jsonl, not by reading every (possibly huge) blob line again: it names
+        # every frame, added item, response output and edited item. A blob orphaned by a crash may be written once
+        # more, which changes nothing for Reader.
         self._offset = 0
         self.refresh()
 
@@ -97,10 +95,17 @@ class Trace:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if rec.get("kind") == "request":
+                kind = rec.get("kind")
+                if kind == "request":
                     self.n, self.last = rec["n"], self.last[:rec["keep"]] + rec["add"]
                     self.seen.update(rec["add"])
                     self.seen.add(rec["frame"])
+                elif kind == "response" and isinstance(rec.get("output"), list):
+                    self.seen.update(rec["output"])
+                elif kind == "edit":
+                    for name in ("removed", "added", "after"):
+                        if isinstance(rec.get(name), list):
+                            self.seen.update(rec[name])
 
     def put(self, value: Any) -> str:
         text = _json(value)

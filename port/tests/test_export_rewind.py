@@ -115,3 +115,17 @@ def test_html_shows_what_the_person_sent_as_a_bubble_on_the_right_and_links_in_a
     assert ".mine { display:flex; flex-direction:column; align-items:flex-end; }" in page
     # a browser's own link blue cannot be read on the dark page, so each theme names its own
     assert "a { color:var(--link);" in page and len(re.findall(r"--link:#[0-9a-f]{6}", page)) == 2
+
+
+def test_visible_texts_skips_tool_records_and_applies_rewinds(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    a = Agent(d)
+    a.journal("user", text="<context>demo</context>\nFirst")
+    a.journal("tool_call", tool="bash", args=json.dumps({"command": "echo hidden"}))
+    a.journal("tool_result", tool="bash", output="hidden output " * 500)
+    a.journal("assistant", text="First answer")
+    a.journal("user", text="Discarded")
+    a.journal("assistant", text="Discarded answer")
+    a.journal("rewind", users=1)
+    a.journal("user", text="Second")
+    assert list(export.visible_texts(d)) == ["First", "First answer", "Second"]

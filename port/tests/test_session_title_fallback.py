@@ -112,3 +112,41 @@ def test_refresh_reuses_history_summaries_until_the_files_change(tmp_path, monke
     assert reads == ["messages.json", "transcript.json"] * 2
     history.unlink()
     assert not session.all_sessions()
+
+
+def test_a_huge_transcript_takes_its_title_from_the_opening_only(tmp_path, monkeypatch):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    transcript = {"items": [
+        {"role": "user", "content": "<context>demo</context>\nBig conversation\nSecond line"},
+        {"role": "assistant", "content": "x" * (session.TRANSCRIPT_TITLE_FULL + 5000)},
+    ]}
+    (saved / "transcript.json").write_text(json.dumps(transcript), encoding="utf-8")
+    reads = []
+    real = Path.read_text
+
+    def tracked(path, *args, **kwargs):
+        if path.parent == saved:
+            reads.append(path.name)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracked)
+    assert session.first_user_text(saved) == "Big conversation"
+    assert "transcript.json" not in reads               # the whole (large) file was never decoded for its title
+
+
+def test_a_huge_first_message_still_gives_its_title(tmp_path):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    content = [{"type": "text", "text": "<context>demo</context>\nHuge opening\n" + "y" * 400_000}]
+    (saved / "transcript.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": content}]}), encoding="utf-8")
+    assert session.first_user_text(saved) == "Huge opening"
+
+
+def test_a_malformed_large_transcript_has_no_title(tmp_path):
+    saved = session.create(tmp_path, interactive=True)
+    (saved / "messages.json").write_text('[{"time": 1, "text": "hello"}]', encoding="utf-8")
+    (saved / "transcript.json").write_text('{"items": [{"role": "user", "content": "' + "z" * 300_000,
+                                                    encoding="utf-8")
+    assert session.first_user_text(saved) == ""

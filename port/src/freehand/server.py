@@ -77,6 +77,7 @@ FILES_MAX = 20000              # files looked through for an @ mention
 FILES_TTL = 3.0                # reuse a project scan while the person is typing a file name
 # what the page may change in config.json, and the values each takes (None: back to the default)
 CONTROLLER_CACHE_MAX = 32
+GIT_ROOT_TTL_S = 30.0                   # a folder becoming (or leaving) a repository is noticed within this
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
@@ -383,6 +384,8 @@ class Hub:
         self._sequence = count()
         self._watch_stop = threading.Event()
         self._mentions = lru_cache(maxsize=4)(_MentionIndex)
+        self._git_roots: dict[Path, tuple[float, Path | None, bool, bool]] = {}
+        self._git_roots_lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
@@ -550,15 +553,34 @@ class Hub:
         found.sort(key=lambda s: s["asked"], reverse=True)
         return found
 
+    def git_root(self, folder: Path) -> Path | None:
+        """The repository root of *folder*, cached briefly: every sidebar poll asks, and git is a process to start."""
+        marker = (folder / ".git").exists()
+        now = time.monotonic()
+        with self._git_roots_lock:
+            cached = self._git_roots.get(folder)
+        if cached and cached[0] > now and cached[2] == marker:
+            root = cached[1]
+            if root is None or cached[3] == (root / ".git").exists():
+                return root
+        root = session.git_root(folder)
+        root_marker = root is not None and (root / ".git").exists()
+        with self._git_roots_lock:
+            if len(self._git_roots) > 256:
+                self._git_roots.clear()
+            self._git_roots[folder] = (now + GIT_ROOT_TTL_S, root, marker, root_marker)
+        return root
+
     def projects(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = (),
-                 found: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+                 found: list[dict[str, Any]] | None = None,
+                 settings: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """The sidebar's projects, each a folder with its sessions: every folder an interactive session was started
         in and every folder added by hand, less the ones taken off the list. *cwd*, the folder being looked at, is
         always there. Folders with sessions come first, the one written to last at the top (a session that is working
         does not move it), then folders without a session yet. The first *limit* projects are listed, each with its
         first MAX_LISTED sessions, or all of them for a folder in *every* (the page asked for them); pinned sessions
         come first in their project, and archived ones are left out (search finds them)."""
-        saved = session.load_settings().get("web_projects") or {}
+        saved = (session.load_settings() if settings is None else settings).get("web_projects") or {}
         rows: dict[str, list[dict[str, Any]]] = {}
         found = self.listed_sessions() if found is None else found
         archived: dict[str, int] = {}
@@ -628,13 +650,11 @@ class Hub:
             if needle not in title.lower() and needle not in row["project"].lower():
                 d = session.sessions_dir() / s["id"]
                 try:
-                    raw = (d / "log" / "journal.jsonl").read_text(encoding="utf-8", errors="replace")
+                    said = export.visible_texts(d)
+                    line = next((ln.strip() for text in said for ln in text.splitlines()
+                                 if needle in ln.lower()), "")
                 except OSError:
                     continue
-                if needle not in raw.lower():                   # most sessions are passed over without parsing
-                    continue
-                said = (e.get("text") or "" for e in export.timeline(d) if e["kind"] in ("user", "assistant"))
-                line = next((ln.strip() for text in said for ln in text.splitlines() if needle in ln.lower()), "")
                 if not line:
                     continue                                    # only in commands or their output
                 at = line.lower().index(needle)
@@ -690,7 +710,8 @@ class Hub:
 
     def overview(self, cwd: Path | None, limit: int = MAX_LISTED, every: Any = ()) -> dict[str, Any]:
         found = self.listed_sessions()
-        projects = self.projects(cwd, limit=10**6, every=every, found=found)
+        settings = session.load_settings()
+        projects = self.projects(cwd, limit=10**6, every=every, found=found, settings=settings)
         listed = {p["path"] for p in projects}           # a project taken off the sidebar takes its pins with it
         loose = [s for s in found if s.get("interactive") and session.project_path(s) is None]
         archived = sum(bool(s.get("archived")) for s in loose)
@@ -703,14 +724,13 @@ class Hub:
                   and (session.project_path(s) is None or session.project_path(s) in listed)]
         total, projects = len(projects), projects[:max(limit, 1)]
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
-        settings = session.load_settings()
         profiles = settings.get("connections")
         # An open conversation can still use a different connection from the new-session default.
         names = {cid: p["name"] for cid, p in profiles.items()
                  if isinstance(p, dict) and isinstance(p.get("name"), str)} if isinstance(profiles, dict) else {}
-        fresh = session.new_config(cwd or self.cwd, interactive=True)
+        fresh = session.new_config(cwd or self.cwd, interactive=True, settings=settings)
         folder = cwd.resolve() if cwd else None
-        git_root = session.git_root(folder) if folder else None
+        git_root = self.git_root(folder) if folder else None
         project = str(git_root or folder) if folder else None
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,

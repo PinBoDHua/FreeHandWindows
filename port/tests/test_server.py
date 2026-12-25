@@ -2083,3 +2083,24 @@ def test_returned_image_builds_the_composer_payload():
     assert base64.b64decode(image["data"]) == png
     assert image["url"].startswith("data:image/png;base64,")
     assert base64.b64decode(image["url"].split(",", 1)[1]) == png
+
+
+def test_overview_reuses_a_git_root_between_polls_and_rechecks_when_git_appears(tmp_path, monkeypatch):
+    folder = tmp_path / "work"
+    folder.mkdir()
+    roots = []
+
+    def git_root(cwd):
+        roots.append(cwd)
+        return tmp_path
+
+    monkeypatch.setattr(session, "git_root", git_root)
+    hub = server.Hub(tmp_path)
+    assert hub.overview(folder)["project"] == str(tmp_path)
+    assert roots == [folder.resolve()]
+    for _ in range(4):
+        hub.overview(folder)
+    assert roots == [folder.resolve()]                  # the sidebar poll no longer starts git every 3 seconds
+    (folder / ".git").mkdir()
+    hub.overview(folder)
+    assert len(roots) == 2                             # a repository appearing in the folder is noticed

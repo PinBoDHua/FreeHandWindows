@@ -1,6 +1,7 @@
 """The person's workbench: files, Git, terminals and app management. No agent tools or context changes."""
 from __future__ import annotations
 
+import copy
 import csv
 import contextlib
 import hashlib
@@ -18,6 +19,7 @@ import time
 from codecs import BOM_UTF16_BE, BOM_UTF16_LE
 from itertools import islice
 from operator import itemgetter
+from functools import lru_cache
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
@@ -48,12 +50,22 @@ def require(condition: Any, message: str, status: int = 400) -> None:
         raise WorkbenchError(message, status)
 
 
-def read_json(path: Path) -> dict:
+@lru_cache(maxsize=4096)
+def _read_json_at(path: Path, _version: tuple[int, ...]) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def read_json(path: Path) -> dict:
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    version = (st.st_size, st.st_mtime_ns, getattr(st, "st_ino", 0), st.st_ctime_ns)
+    return copy.deepcopy(_read_json_at(path, version))
 
 
 def decode_preview_text(data: bytes) -> str:

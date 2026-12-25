@@ -5,14 +5,15 @@ config.json, transcript.json, log/, .state/) plus session.json (cwd, created, mo
 """
 from __future__ import annotations
 
+import codecs
 import contextlib
-import copy
 import hashlib
 import json
 import os
 import platform
 import re
 import subprocess
+import threading
 import time
 import uuid
 from functools import lru_cache
@@ -584,12 +585,23 @@ def discovery_target(cfg: dict[str, Any], submitted_key: str | None = None) -> t
     return base, submitted_key or providers.request_key(str(env or "")), False
 
 
-def models_cache() -> dict[str, Any]:
+@lru_cache(maxsize=8)
+def _models_cache_at(path: Path, _version: tuple[int, ...]) -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads(host.read_text_retry(path))
         return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError):
         return {}
+
+
+def models_cache() -> dict[str, Any]:
+    """The cached model metadata, parsed once per version of models.json (sidebar polls read it repeatedly)."""
+    path = auth.home() / "models.json"
+    try:
+        version = _file_version(path)
+    except OSError:
+        return {}
+    return _clone_json(_models_cache_at(path, version))
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
@@ -730,9 +742,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -886,13 +900,23 @@ def edit(agent: Any, *, restore: Path | None = None, version: str | None = None)
         yield
 
 
+def _clone_json(value: Any) -> Any:
+    # copy.deepcopy walks Python's generic dispatch for every string and dict; cached records are plain JSON,
+    # so a direct copy is several times cheaper on every sidebar poll.
+    if isinstance(value, dict):
+        return {k: _clone_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_json(v) for v in value]
+    return value
+
+
 def _session_record(path: Path) -> tuple[Any, float]:
     try:
         version = _file_version(path)
     except PermissionError:
         return _read_session_record(path)  # retain the sharing-violation retry during a Windows rename
     data, modified = _cached_session_record(path, version)
-    return copy.deepcopy(data), modified
+    return _clone_json(data), modified
 
 
 @lru_cache(maxsize=8192)
@@ -962,20 +986,115 @@ def first_user_text(d: Path) -> str:
         return ""
 
 
+TRANSCRIPT_TITLE_FULL = 256 * 1024    # small transcripts are read as before; a huge one only needs its first message
+TRANSCRIPT_TITLE_LIMIT = 8 * 1024 * 1024
+
+
+def _user_title(content: Any) -> str:
+    # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+    else:
+        text = ""
+    text = text.rsplit("</context>", 1)[-1].strip()
+    return clip_title(text.splitlines()[0]) if text else ""
+
+
+def _first_user_state(text: str, complete: bool) -> tuple[str, str] | None:
+    """The title of the first user item in a transcript prefix; None means the prefix ends inside a value."""
+    decoder = json.JSONDecoder()
+    size = len(text)
+
+    def skip(pos: int) -> int:
+        while pos < size and text[pos] in " \t\r\n":
+            pos += 1
+        return pos
+
+    def value(pos: int) -> tuple[Any, int]:
+        pos = skip(pos)
+        if pos >= size:
+            raise ValueError("truncated")
+        return decoder.raw_decode(text, pos)
+
+    try:
+        pos = skip(0)
+        if pos >= size:
+            return None if not complete else ("none", "")
+        if text[pos] == "[":
+            pos += 1
+        elif text[pos] == "{":
+            pos += 1
+            while True:
+                pos = skip(pos)
+                if pos < size and text[pos] == ",":
+                    pos += 1
+                    continue
+                if pos < size and text[pos] == "}":
+                    return "none", ""
+                key, pos = value(pos)
+                pos = skip(pos)
+                if pos >= size or text[pos] != ":":
+                    raise ValueError("expected colon")
+                pos = skip(pos + 1)
+                if key == "items":
+                    if pos >= size:
+                        raise ValueError("truncated")
+                    if text[pos] != "[":
+                        return "none", ""
+                    pos += 1
+                    break
+                _unused, pos = value(pos)
+        else:
+            return "none", ""
+        while True:
+            pos = skip(pos)
+            if pos >= size:
+                return None if not complete else ("none", "")
+            if text[pos] == ",":
+                pos = skip(pos + 1)
+                continue
+            if text[pos] == "]":
+                return "none", ""
+            item, pos = decoder.raw_decode(text, pos)
+            if isinstance(item, dict) and item.get("role") == "user":
+                return "found", _user_title(item.get("content"))
+    except ValueError:
+        return None if not complete else ("none", "")
+
+
+def _streamed_title(path: Path) -> str:
+    # Read geometrically larger prefixes so even a multi-megabyte first message is parsed once near its full size.
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    text, read, want = "", 0, 64 * 1024
+    try:
+        with path.open("rb") as stream:
+            while True:
+                chunk = stream.read(max(1, min(want, TRANSCRIPT_TITLE_LIMIT - read)))
+                if not chunk:
+                    text += decoder.decode(b"", final=True)
+                    state = _first_user_state(text, True)
+                    return state[1] if state and state[0] == "found" else ""
+                read += len(chunk)
+                text += decoder.decode(chunk, final=False)
+                state = _first_user_state(text, False)
+                if state and state[0] == "found":
+                    return state[1]
+                if read >= TRANSCRIPT_TITLE_LIMIT:
+                    return ""
+                want = min(want * 2, TRANSCRIPT_TITLE_LIMIT - read)
+    except (OSError, ValueError):
+        return ""
+
+
 @lru_cache(maxsize=4096)
 def _transcript_title(path: Path, _version: tuple[int, ...]) -> str:
+    if _version[2] > TRANSCRIPT_TITLE_FULL:
+        return _streamed_title(path)
     for it in _transcript_items(path):
         if it.get("role") == "user":
-            content = it.get("content") or []
-            # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
-            if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
-            else:
-                text = ""
-            text = text.rsplit("</context>", 1)[-1].strip()
-            return clip_title(text.splitlines()[0]) if text else ""
+            return _user_title(it.get("content"))
     return ""
 
 
@@ -1338,9 +1457,34 @@ def git_root(cwd: Path) -> Path | None:
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
 
 
+_GIT_ROOTS: dict[Path, tuple[float, Path | None, bool]] = {}
+_GIT_ROOTS_LOCK = threading.Lock()
+GIT_ROOT_TTL_S = 15.0
+
+
+def cached_git_root(cwd: Path) -> Path | None:
+    """git_root() remembered briefly: starting git costs about 30ms on Windows, and skills, commands, trust and
+    the session's context all ask for the same folder. A .git marker appearing or going re-checks at once."""
+    folder = cwd.resolve()
+    marker = (folder / ".git").exists()
+    now = time.monotonic()
+    with _GIT_ROOTS_LOCK:
+        cached = _GIT_ROOTS.get(folder)
+    if cached and cached[0] > now and cached[2] == marker:
+        root = cached[1]
+        if root is None or root == folder or (root / ".git").exists() or (root / "HEAD").exists():
+            return root
+    root = git_root(folder)
+    with _GIT_ROOTS_LOCK:
+        if len(_GIT_ROOTS) > 256:
+            _GIT_ROOTS.clear()
+        _GIT_ROOTS[folder] = (now + GIT_ROOT_TTL_S, root, marker)
+    return root
+
+
 def project_key(cwd: Path) -> str:
     """What a trust decision is recorded for: the repository a folder is in, or the folder itself."""
-    return str(git_root(cwd.resolve()) or cwd.resolve())
+    return str(cached_git_root(cwd) or cwd.resolve())
 
 
 def trust(cwd: Path) -> bool | None:
@@ -1456,7 +1600,7 @@ def skill_dirs(cwd: Path, project: bool = True) -> dict[Path, str]:
     dirs[managed / "skills"] = "freehand"
     if project:
         cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
+        for base in dict.fromkeys([cached_git_root(cwd) or cwd, cwd]):
             # A trusted home is not a project override, even when using an isolated profile.
             if base == home.resolve():
                 continue
