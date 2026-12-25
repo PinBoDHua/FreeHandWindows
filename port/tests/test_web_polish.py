@@ -3,9 +3,11 @@ where the appearance is, and a message that waits for a model instead of being a
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import browser_ui as ui
 import test_web_timeline as timeline
+from freehand import server, session
 
 page = timeline.page
 
@@ -48,6 +50,101 @@ def test_what_a_turn_changed_sits_with_its_answer_above_its_copy_and_time(page):
     page.eval(f"drawHistory({json.dumps(turn(['ls'], changed=False))})")
     page.wait_for("Boolean(document.querySelector('#log .say.final .foot'))")
     assert page.eval("document.querySelector('#log .note.changed')") is None
+
+
+def conversation(page, answers=1):
+    at = 1732500000
+    events = [{"type": "user", "n": 0, "at": at, "text": "What changed in the importer?"},
+              {"type": "assistant", "at": at + 1, "text": "\n\n".join(["It reads the file row by row."] * answers)},
+              {"type": "turn_end", "at": at + 2}]
+    page.eval(f"drawHistory({json.dumps(events)})")
+    page.wait_for("Boolean(document.querySelector('#log > .say'))")
+
+
+def test_a_notice_is_as_wide_as_its_words_and_not_one_more_outlined_box_over_the_input(page):
+    conversation(page)
+    page.set_viewport(1440, 900)
+    page.eval("notice('The folder /Users/demo/reports does not exist.')")
+    assert page.eval("""(() => {
+      const box = n => n.getBoundingClientRect();
+      const note = $('notice'), n = box(note), field = box($('composer')), style = getComputedStyle(note);
+      const words = box(note.firstChild), mark = box(note.querySelector('.mark')), close = note.querySelector('.close');
+      return n.width < field.width / 2 && n.height < 40                            // one line, short of the input
+        && Math.abs((n.left + n.right) / 2 - (field.left + field.right) / 2) < 1   // over its middle
+        && style.borderTopWidth === '0px'
+        && style.backgroundColor !== getComputedStyle($('composer')).backgroundColor
+        && mark.right <= words.left && words.right <= box(close).left              // mark, words, then the ✕
+        && Boolean(close.querySelector('svg')) && !close.textContent               // drawn, as every other ✕ is
+        && note.textContent === 'The folder /Users/demo/reports does not exist.';
+    })()""")
+    page.set_viewport(390, 844)                           # on a phone the same words wrap inside the input's width
+    assert page.eval("""(() => {
+      const n = $('notice').getBoundingClientRect(), field = $('composer').getBoundingClientRect();
+      return n.left >= field.left && n.right <= field.right && document.documentElement.scrollWidth <= innerWidth;
+    })()""")
+    page.set_viewport(1440, 900)
+    page.eval("view.diag.push({at: '', where: 'ui', detail: 'x'});"
+              " notice('It did not answer in time. '.repeat(12), {copyDiag: true})")
+    assert page.eval("""(() => {
+      const box = n => n.getBoundingClientRect(), note = $('notice'), n = box(note), field = box($('composer'));
+      const words = box(note.firstChild), button = box(note.querySelector('.btn'));
+      return n.left >= field.left && n.right <= field.right && n.height > 40        // many words wrap inside it
+        && words.right <= button.left && button.right <= box(note.querySelector('.close')).left
+        && n.bottom <= field.top;
+    })()""")
+    ui.click(page, "#notice .close")
+    assert page.eval("$('notice').hidden && document.activeElement === input")
+
+
+def test_a_passing_notice_stands_clear_of_the_composer_and_over_the_conversation(page, tmp_path):
+    page.set_viewport(1440, 900)
+    clear = """(() => {
+      const box = n => n.getBoundingClientRect(), t = box($('toasts')), dock = box($('dock'));
+      const field = box($('composer')), latest = $('latest').hidden ? null : box($('latest'));
+      return [t.bottom <= field.top || t.top >= dock.bottom,                         // not on the input or its keys
+              Math.abs((t.left + t.right) / 2 - (field.left + field.right) / 2) <= 1, // over the conversation's middle
+              !latest || t.bottom <= latest.top, t.top > 0];
+    })()"""
+    page.eval("toast('Image copied')")                    # the welcome page: the input is mid-window, the foot is free
+    assert page.eval(clear) == [True, True, True, True]
+    assert page.eval("innerHeight - $('toasts').getBoundingClientRect().bottom") <= 30
+    page.eval("$('toasts').replaceChildren()")
+    session.set_trust(tmp_path, True)                     # "Back to latest" belongs to an open session
+    page.eval("api('/api/sessions', {}).then((made) => openSession(made.id)).then(() => true)")
+    page.wait_for("Boolean(view.session && view.state)")
+    conversation(page, answers=60)
+    page.eval("toast('“Tidy the importer” is done', ['Open', () => {}], 'done')")
+    assert page.eval(clear) == [True, True, True, True]
+    assert page.eval("$('dock').getBoundingClientRect().top - $('toasts').getBoundingClientRect().bottom") <= 16
+    page.eval("setInput('one\\ntwo\\nthree\\nfour\\nfive\\nsix'); grow()")     # the input grows under it
+    page.wait_for(f"{clear}[0]")
+    page.eval("log.scrollTop = 0")                        # "Back to latest" comes while the notice is up
+    page.wait_for(f"!$('latest').hidden && {clear}[2]")
+    assert page.eval(clear) == [True, True, True, True]
+    page.eval("void openSettings('defaults')")
+    page.wait_for("dialog.open && $('toasts').parentElement === dialog")
+    assert page.eval("""(() => {                          // over a dialog there is no input to keep clear of
+      const t = $('toasts').getBoundingClientRect();
+      return Math.abs((t.left + t.right) / 2 - innerWidth / 2) <= 1 && innerHeight - t.bottom <= 30;
+    })()""")
+    page.eval("$('toasts').replaceChildren(); dialog.close()")
+
+
+def test_notice_and_toast_styles_stay_off_the_composer_and_sized_to_words():
+    web = Path(server.__file__).parent / "web"
+    css = (web / "app.css").read_text(encoding="utf-8")
+    notice = css[css.index("#notice {"):css.index("#composer {")]
+    assert "width: fit-content" in notice and "border-radius: 12px" in notice
+    assert "border: 1px solid" not in notice
+    assert "background: color-mix(in srgb, var(--amber) 13%, var(--bg))" in notice
+    assert "#notice .mark" in notice and "order: -1" in notice
+    toasts = css[css.index("#toasts {"):css.index("#toasts[popover]")]
+    assert "left: var(--toast-x, 50%)" in toasts
+    assert "bottom: var(--toast-bottom, max(24px, env(safe-area-inset-bottom)))" in toasts
+    js = (web / "app.js").read_text(encoding="utf-8")
+    assert "function clearOfComposer(page)" in js
+    assert 'host.style.setProperty("--toast-bottom"' in js
+    assert 'new ResizeObserver(() => placeToasts()).observe($("dock"))' in js
 
 
 def test_the_send_button_steps_back_while_there_is_nothing_to_send(page):
@@ -343,6 +440,38 @@ def test_while_the_model_works_its_line_stays_at_the_foot_and_what_it_says_comes
     assert page.eval("log.querySelector('.turn > summary').textContent").startswith("Worked")
 
 
+def test_the_button_that_deletes_can_be_read_on_either_theme(page):
+    contrast = """(() => {
+      const lum = c => {
+        const v = c.match(/[\\d.]+/g).slice(0, 3).map(x => x / 255)
+          .map(x => x <= .03928 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4);
+        return .2126 * v[0] + .7152 * v[1] + .0722 * v[2];
+      };
+      const style = getComputedStyle(document.querySelector('#dialog .btn.danger'));
+      const [a, b] = [lum(style.color), lum(style.backgroundColor)].sort((x, y) => y - x);
+      return (a + .05) / (b + .05);
+    })()"""
+    page.eval("void confirmDialog('Delete this conversation?', 'It moves to the trash.', 'Delete', {danger: true})")
+    page.wait_for("Boolean(document.querySelector('#dialog .btn.danger'))")
+    try:
+        for theme in ("dark", "light"):
+            page.eval(f"applyTheme('{theme}')")
+            page.wait_for(f"document.documentElement.dataset.theme === '{theme}'")
+            assert page.eval(contrast) >= 4.5, theme
+    finally:
+        page.eval("dialog.close(); applyTheme('system')")
+
+
+def test_delete_button_contrast_rules_use_page_ground_on_red():
+    css = (Path(server.__file__).parent / "web" / "app.css").read_text(encoding="utf-8")
+    rewind = css[css.index(".rewind-dialog .rewind-confirm.danger"):]
+    rewind = rewind[:rewind.index("}") + 1]
+    assert "background: var(--red)" in rewind and "color: var(--bg)" in rewind and "#fff" not in rewind
+    dialog = css[css.index("dialog:not(.settings):not(.rewind-dialog) .row .btn.danger {"):]
+    dialog = dialog[:dialog.index("}") + 1]
+    assert "background: var(--red)" in dialog and "color: var(--bg)" in dialog and "#fff" not in dialog
+
+
 def test_the_window_edges_are_not_drag_regions_under_an_open_dialog_or_menu(page):
     # macOS works the drag regions out from the page under a dialog, and they win over it: Settings' close button,
     # over the header in a window 800 points tall, moved the window instead of closing Settings
@@ -528,12 +657,39 @@ def test_models_rows_wear_brand_marks_and_keep_lesser_actions_out_of_sight(page)
     # a quiet tile for the brand's mark (its initial until the mark is known), not a letter on a coloured tint
     assert page.eval("[...document.querySelectorAll('#dialog .svc-mark')]"
                      ".every(m => !m.style.getPropertyValue('--tint'))")
+    # every service offered has a mark to show under the name the icon catalog gives it: none is left a letter
+    from freehand import modelicons
+    assert modelicons.icon_for(page.eval("serviceBrand('copilot')")) == "githubcopilot"
     # make default waits for the row to be pointed at or reached by keyboard
     hidden = page.eval("[...document.querySelectorAll('#dialog .model-conn .reveal')]"
                        ".map(b => [b.textContent, getComputedStyle(b).opacity])")
     assert hidden == [["Make default", "0"]]
     page.eval("document.querySelector('#dialog .model-conn .reveal').focus()")
     page.wait_for("getComputedStyle(document.activeElement).opacity === '1'")
+
+
+def test_copilot_service_tile_shows_its_local_theme_aware_brand_mark(page):
+    theme = page.eval("document.documentElement.dataset.theme || ''")
+    page.eval("""(() => {
+      const host = el('div'); host.id = 'brand-probe'; host.append(serviceTile('copilot', 'G'));
+      document.body.append(host);
+    })()""")
+    try:
+        page.wait_for("Boolean(document.querySelector('#brand-probe .svc-copilot .model-logo.mono'))")
+        logo = "document.querySelector('#brand-probe .svc-copilot .model-logo')"
+        assert page.eval(f"{logo}.style.getPropertyValue('--logo')") == (
+            'url("/api/model-icons/githubcopilot.svg")')
+        assert page.eval("fetch('/api/model-icons/githubcopilot.svg').then(r => r.text()).then(svg => "
+                         "svg.startsWith('<svg fill=\"currentColor\"') && !svg.includes('<image') "
+                         "&& !svg.includes('href='))")
+        page.eval("document.documentElement.dataset.theme = 'light'")
+        light = page.eval(f"getComputedStyle({logo}).backgroundColor")
+        page.eval("document.documentElement.dataset.theme = 'dark'")
+        dark = page.eval(f"getComputedStyle({logo}).backgroundColor")
+        assert light != dark
+    finally:
+        page.eval(f"document.documentElement.dataset.theme = {json.dumps(theme)}; "
+                  "document.getElementById('brand-probe')?.remove()")
 
 
 def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monkeypatch):
@@ -671,3 +827,42 @@ def test_a_menu_opened_while_the_new_session_page_is_drawn_again_stays_open(page
     assert page.eval("document.activeElement === document.querySelector('.pop.models input')")
     page.eval("closeMenus(); clearSession(true)")
     assert page.eval("document.activeElement.id") == "input"
+
+
+
+def test_the_find_bar_has_one_close_and_its_buttons_are_drawn_like_the_rest(page):
+    page.eval(f"drawHistory({json.dumps(turn(['ls'], changed=False))})")
+    page.wait_for("Boolean(document.querySelector('#log .turn > summary'))")
+    page.eval("openFind()")
+    page.call("Input.insertText", {"text": "convert"})
+    assert page.eval("['findprev', 'findnext', 'findclose'].every(id => $(id).querySelector('svg.i')"
+                     " && !$(id).textContent.trim() && $(id).getAttribute('aria-label'))")
+    # where a search field's own ✕ would be there is none: a click there clears nothing
+    spot = page.eval("(() => { const r = $('findtext').getBoundingClientRect();"
+                     " return {x: r.right - 10, y: r.top + r.height / 2}; })()")
+    for kind in ("mousePressed", "mouseReleased"):
+        page.call("Input.dispatchMouseEvent", {"type": kind, "button": "left", "clickCount": 1, **spot})
+    assert page.eval("$('findtext').value") == "convert"
+    ui.click(page, "#findclose")
+    assert page.eval("$('findbar').hidden")
+
+
+def test_the_find_bar_keeps_a_single_close_mark_and_no_text_glyphs(page):
+    page.eval(f"drawHistory({json.dumps(turn(['ls'], changed=False))})")
+    page.wait_for("Boolean(document.querySelector('#log .turn > summary'))")
+    page.eval("openFind()")
+    assert page.eval("""(() => {
+      const bar = $('findbar');
+      const buttons = [...bar.querySelectorAll('button')];
+      const close = bar.querySelectorAll('button[aria-label="Close"]');
+      const fields = [...bar.querySelectorAll('input')].filter(input => input.type === 'search');
+      const hidden = [...document.styleSheets].flatMap(sheet => {
+        try { return [...sheet.cssRules]; } catch { return []; }
+      }).some(rule => rule.selectorText === '#findtext::-webkit-search-cancel-button'
+                       && rule.style.display === 'none');
+      return buttons.length === 3 && close.length === 1 && close[0].id === 'findclose' && fields.length === 1
+        && buttons.every(button => button.querySelectorAll('svg.i').length === 1 && !button.textContent.trim())
+        && !bar.textContent.includes('✕') && !bar.textContent.includes('↑') && !bar.textContent.includes('↓')
+        && !bar.querySelector('img, link, use[href], image') && hidden;
+    })()""")
+    page.eval("closeFind()")
