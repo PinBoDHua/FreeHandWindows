@@ -1,6 +1,8 @@
 # Configuration
 
-Freehand keeps everything under `~/.freehand/` (or `$FREEHAND_HOME`).
+Freehand stores its files under `~/.freehand/` (or `$FREEHAND_HOME`). The default profile also reads shared
+personal skills from `~/.agents/skills/`. Set `FREEHAND_HOME` to a different directory for an isolated profile
+that uses only its own personal skills. Trusted project skills are still available.
 
 | Path | Contents |
 |---|---|
@@ -369,9 +371,13 @@ and the Windows option for isolated model commands.
 | Key | Values | Default | Meaning |
 |---|---|---|---|
 | `shell_environment_policy` | object | filter credential names | Controls variables inherited by model commands |
-| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
+| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `on_session_end`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
 | `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+
+The interactive terminal sends `on_session_end` with the `session` ID and `cwd` it is leaving, before the next
+`on_session_start` on a switch and once on normal exit. The saved session can still be resumed. Finishing a turn
+does not send this event, and a forced process kill cannot guarantee delivery.
 
 The environment policy supports `inherit` (`all`, `core` or `none`), `exclude`, `include_only` and `set`.
 `ignore_default_excludes: true` restores the credential variables filtered by default. MCP servers launched from

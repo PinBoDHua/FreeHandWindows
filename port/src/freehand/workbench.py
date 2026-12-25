@@ -822,7 +822,14 @@ class Workbench:
                 changed = {base / f["path"] for f in c.changes()["files"]}
             return directory_page(base, folder, data, changed)
         if action == "git":
-            return git_status(cwd)
+            try:
+                return git_status(cwd)
+            except WorkbenchError:
+                # A folder outside any repository is an ordinary place to talk: the page says so, where Git's own
+                # "fatal: not a git repository" read as something broken that trying again might mend.
+                if not host.path_executable("git") or session.git_root(cwd) is not None:
+                    raise
+                return {"repo": False}
         if action == "git-commit":
             revision = data.get("commit", "")
             require(isinstance(revision, str) and re.fullmatch(r"[a-fA-F0-9]{4,64}", revision), "Invalid commit ID.")

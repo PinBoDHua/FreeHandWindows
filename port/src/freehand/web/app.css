@@ -392,13 +392,16 @@ main:has(#log > .welcome) #dock::before { display: none; }
 .connect-status:empty { display: none; }
 
 /* ---- the conversation ---- */
-.you { position: relative; margin-top: 28px; margin-bottom: 30px; display: flex; flex-direction: column;
-  align-items: flex-end; gap: 10px; overflow-wrap: anywhere; }
+/* What the person sent sits on the right, only as wide as its words, so it reads as something said and is never
+   mistaken for the composer under it. The row itself stays full width: the timeline and the hover actions use it. */
+.you { position: relative; display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+       margin-top: 28px; margin-bottom: 30px; font-size: 14.5px; overflow-wrap: anywhere; }
 .you:first-child { margin-top: 10px; }
-.you > .text { max-width: min(100%, max(85%, 320px)); padding: 11px 16px; border: 1px solid var(--hair);
-  border-radius: 17px 17px 5px 17px; background: var(--tint); white-space: pre-wrap; line-height: 1.65; }
-.you.queued > .text { border-style: dashed; }
-.you .tag { display: block; font-size: 12px; color: var(--faint); }
+.you > .text { max-width: 80%; padding: 8px 14px; border: 1px solid transparent; border-radius: 18px;
+               background: color-mix(in srgb, var(--ink) 7%, var(--bg)); white-space: pre-wrap; }
+.you.queued > .text { border: 1px dashed color-mix(in srgb, var(--ink) 24%, transparent); }
+.you .tag { display: block; margin-bottom: -4px; font-size: 12px; color: var(--faint); }
+@media (max-width: 600px) { .you > .text { max-width: 92%; } }
 .you .pics, .you .sent-files, .note.queued .pics { display: flex; gap: 8px; flex-wrap: wrap; max-width: 100%; }
 .you .pics, .you .sent-files { justify-content: flex-end; }
 .note.queued .pics { margin-top: 8px; }
@@ -526,11 +529,15 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .turn > summary .took::before { content: "· "; }
 .turn > summary .retry { color: var(--amber); }
 .turn > summary .retry::before { content: "· "; }
-.retry-status { border-left: 3px solid var(--amber); padding: 10px 14px; margin: 12px 0; }
-.retry-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--amber); }
+/* tinted as the notice above the composer is: the app marks trouble with a fill and a mark, not a bar down the side */
+.retry-status { padding: 9px 12px; margin: 12px 0; border-radius: 12px;
+                background: color-mix(in srgb, var(--amber) 13%, var(--bg)); }
+.retry-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--ink); }
+.retry-title .mark { display: grid; place-items: center; color: var(--amber); }
+.retry-title .mark svg.i { width: 15px; height: 15px; }
 .retry-title .link { margin-left: auto; }
-.retry-count, .retry-countdown { font-variant-numeric: tabular-nums; }
-.retry-countdown { color: var(--muted); font-size: 13px; }
+.retry-count, .retry-countdown { color: var(--muted); font-variant-numeric: tabular-nums; }
+.retry-countdown { font-size: 13px; }
 .diagnostic { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow: auto;
               font-size: 13px; margin-top: 6px; color: var(--muted); }
 .transport-warning { border-left: 3px solid var(--amber); padding-left: 14px; }
@@ -598,7 +605,13 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .receipt, .note { font-size: 12.5px; color: var(--faint); margin-top: 8px; margin-bottom: 8px; display: flex;
                   gap: 10px; align-items: center; flex-wrap: wrap; }
 .receipt.ok::before { content: "✓"; color: var(--ok); margin-right: -4px; }
-.receipt.err { color: var(--red); white-space: pre-wrap; }
+.receipt.err { color: var(--soft); align-items: flex-start; flex-wrap: nowrap; gap: 8px; line-height: 20px; }
+.receipt.err .mark { flex: none; display: grid; place-items: center; height: 20px; color: var(--red); }
+.receipt.err .mark svg.i { width: 15px; height: 15px; }
+.receipt.err .said { flex: 0 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.receipt .again { flex: none; margin: -2px 0 -2px 4px; padding: 1px 9px; border: 1px solid var(--hair);
+                  border-radius: 6px; background: none; font: inherit; color: var(--soft); cursor: pointer; }
+.receipt .again:hover { background: var(--hover); color: var(--ink); }
 .note.warn { color: var(--amber); white-space: pre-wrap; }
 .note .link { border: 0; background: none; padding: 0; font: inherit; color: var(--muted); cursor: pointer;
               text-decoration: underline; text-underline-offset: 2px; }
@@ -922,6 +935,16 @@ dialog .choices { padding: 1px; margin-left: -1px; margin-right: -1px; }
   border: 1px solid var(--hair); border-radius: 9px; background: var(--side); color: var(--soft);
   font: 12.5px/1.45 var(--mono); overflow-wrap: anywhere; }
 .trust-folder .i { color: var(--muted); }
+.list { gap: 0; }
+/* a list that goes on past its edge fades out there, where its last row used to be cut in half */
+.menu.more-down::after, .list.more-down::after, .guide-list.more-down::after,
+.menu.more-up::before, .list.more-up::before, .guide-list.more-up::before {
+  content: ""; display: block; flex: none; position: sticky; z-index: 1; height: 28px; pointer-events: none; }
+.menu.more-down::after, .list.more-down::after, .guide-list.more-down::after {
+  bottom: 0; margin-top: -28px; background: linear-gradient(transparent, var(--raised)); }
+.menu.more-up::before, .list.more-up::before, .guide-list.more-up::before {
+  top: 0; margin-bottom: -28px; background: linear-gradient(var(--raised), transparent); }
+.menu, .list, .guide-list { scroll-padding-block: 22px; }     /* the row the keys move to stays clear of the fade */
 dialog.key-guide { width: min(560px, calc(100vw - 24px)); height: min(640px, calc(100dvh - 24px));
   max-height: none; border-radius: 18px; padding: clamp(14px, 3vw, 22px); }
 dialog.key-guide[open] { display: flex; flex-direction: column; gap: 12px; }
@@ -1641,7 +1664,9 @@ dialog.settings .usage-total .change { display: block; margin-top: 10px; font-si
   font-variant-numeric: tabular-nums; }
 dialog.settings .usage-head .seg { padding: 2px; }
 dialog.settings .usage-head .seg button { height: 26px; padding: 0 12px; font-size: 12.5px; }
-dialog.settings .usage-empty { padding: 56px 24px; text-align: center; font-size: 13px; color: var(--faint); }
+/* the card frames it already: the panel's dashed box here ran edge to edge and met the total above it */
+dialog.settings .usage-empty { padding: 56px 24px; border: 0; text-align: center; font-size: 13px;
+  color: var(--faint); }
 
 /* the chart runs to the card's edges; the line and its fade are the only colour on the page */
 dialog.settings .usage-chart { position: relative; margin-top: 30px; }

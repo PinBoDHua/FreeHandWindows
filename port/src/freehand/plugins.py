@@ -93,9 +93,20 @@ def _cross_validate(records: list[dict[str, Any]]) -> None:
                 owners.setdefault(name, record["id"])
 
 
+def _has_plugin_folder(root: Path) -> bool:
+    try:
+        return root.is_dir() and any(child.is_dir() for child in root.iterdir())
+    except OSError:
+        return False
+
+
 def discover(cwd: Path | None = None, project: bool = True) -> list[dict[str, Any]]:
     """Installed plugins, the person's first and then the current project's, with validation and warnings."""
-    records = _rt.discover(project_dirs(cwd, project))
+    dirs = project_dirs(cwd, project)
+    # Avoid reading config.json when there is nothing to discover (and keep skill scans from touching other files).
+    if not any(_has_plugin_folder(folder) for folder in (user_dir(), *dirs)):
+        return []
+    records = _rt.discover(dirs)
     for record in records:
         manifest = record.get("manifest") or {}
         if record["scope"] == "project":

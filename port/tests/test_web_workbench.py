@@ -574,6 +574,26 @@ def test_overview_commits_shows_the_branch_and_settings_is_one_window(client, ch
     assert not chrome_page.exceptions
 
 
+def test_skill_settings_keep_shared_skills_read_only_and_separate_from_project(default_profile, client, chrome_page):
+    for root, name in [(default_profile, "managed-notes"), (default_profile.parent / ".agents", "shared-notes"),
+                       (client.hub.cwd / ".agents", "project-notes")]:
+        skill = root / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\ndescription: Example skill\n---\n", encoding="utf-8")
+    start(chrome_page, client, create(client))
+    chrome_page.eval("void openSettings('skills')")
+    chrome_page.wait_for("document.body.innerText.includes('shared-notes')")
+    groups = chrome_page.eval("""Array.from(document.querySelectorAll('.pane > h3'), h => {
+        const card = h.nextElementSibling;
+        return [h.innerText, card.innerText.split('\\n')[0], card.querySelectorAll('button').length];
+    })""")
+    assert ["Shared personal skills (read-only)", "shared-notes", 0] in groups
+    assert ["From this project", "project-notes", 0] in groups
+    # The workbench fetches managed skills separately after Settings renders the other groups.
+    chrome_page.wait_for("document.querySelector('.pane .settings-more')?.innerText.includes('managed-notes')")
+    assert chrome_page.eval("document.body.innerText.split('managed-notes').length === 2")
+
+
 def test_context_settings_are_opt_in_and_save_current_or_new_defaults(client, chrome_page):
     sid = create(client)
     start(chrome_page, client, sid)
@@ -922,4 +942,50 @@ def test_computer_use_settings_and_live_preview_panel(client, chrome_page):
     session.save_setting("computer_preview", False)
     chrome_page.wait_for("document.querySelector('#cua-preview').hidden")
     assert client.request(f"/api/sessions/{sid}/cua-preview")[1]["active"] is False
+    assert not chrome_page.exceptions
+
+
+def test_drive_paths_are_navigable_and_match_git_in_changed_files(client, chrome_page, monkeypatch):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    root = 'C:/Work/Sample Project'
+    folder = root + '/src/组件'
+    real_get = client.hub.workbench.get
+    visited = []
+
+    def files(action, data):
+        if action != 'files':
+            return real_get(action, data)
+        visited.append(data.get('path'))
+        names = ('app.py',) if data.get('mode') == 'changed' else ('app.py', 'unchanged.py')
+        return {'folder': folder, 'root': root, 'items': [
+            {'path': folder + '/' + name, 'name': name, 'bytes': 1024, 'modified': 0, 'directory': False}
+            for name in names]}
+    monkeypatch.setattr(client.hub.workbench, 'get', files)
+    changes = {'files': [{'path': 'src/组件/app.py'}]}
+    monkeypatch.setattr(client.hub.controller(sid), 'changes', lambda commit, to: changes)
+    page = chrome_page
+    page.eval("freehandWorkbench.open('files')")
+    page.wait_for("document.querySelectorAll('.file-row').length === 2")
+    assert page.eval("[...document.querySelectorAll('.files-bar .crumb')].map(e=>e.textContent)") == [
+        'Sample Project', 'src', '组件']
+    assert page.eval('baseName(' + json.dumps(folder + r'\app.py') + ')') == 'app.py'
+    assert page.eval('baseName(' + json.dumps(r'/src/a\b.py') + ')') == r'a\b.py'
+    page.eval('document.querySelector(\'[aria-label="Folder actions"]\').click()')
+    page.eval("[...document.querySelectorAll('.pop button')].find(e=>e.textContent.includes('Changed files')).click()")
+    page.wait_for("document.querySelectorAll('.file-row').length === 1")
+    assert page.eval("document.querySelector('.file-row .file-name').textContent") == 'app.py'
+    page.eval("document.querySelectorAll('.files-bar .crumb')[1].click()")
+    wait_until(lambda: visited[-1] == root + '/src', what='native parent path')
+    assert not page.exceptions and not client.hub.controller(sid).agent.meta['model_calls']
+
+
+def test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_nothing_to_retry(client, chrome_page):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for("Boolean(document.querySelector('#drawer-body .panel-empty'))")
+    said = chrome_page.eval("document.querySelector('#drawer-body .workbench').textContent")
+    assert said.startswith("Not a Git repository") and "fatal" not in said
+    assert not chrome_page.eval("Boolean(document.querySelector('#drawer-body .workbench :is(button, .wb-error)'))")
     assert not chrome_page.exceptions

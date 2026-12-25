@@ -52,6 +52,38 @@ def test_what_a_turn_changed_sits_with_its_answer_above_its_copy_and_time(page):
     assert page.eval("document.querySelector('#log .note.changed')") is None
 
 
+def test_what_the_person_sent_is_a_bubble_on_the_right_as_wide_as_its_words(page):
+    at = 1732500000
+    events = [{"type": "user", "n": 0, "at": at, "text": "那就这样回复他吧"},
+              {"type": "assistant", "at": at + 1, "text": "Replied."}, {"type": "turn_end", "at": at + 2},
+              {"type": "user", "n": 1, "at": at + 3, "text": "the rates are still wrong after the last change " * 12},
+              {"type": "assistant", "at": at + 4, "text": "Looking."}, {"type": "turn_end", "at": at + 5}]
+    for width in (1440, 390):
+        page.set_viewport(width, 900)
+        page.eval(f"drawHistory({json.dumps(events)})")
+        page.wait_for("document.querySelectorAll('#log > .you > .text').length === 2")
+        assert page.eval("""(() => {
+          const box = n => n.getBoundingClientRect();
+          const [short, long] = [...document.querySelectorAll('#log > .you')].map(n => [box(n), box(n.firstChild)]);
+          const say = box(document.querySelector('#log > .say')), field = box(document.querySelector('#composer'));
+          const style = getComputedStyle(document.querySelector('#log > .you > .text'));
+          return short[1].width < short[0].width / 2 && short[1].height < 48        // a few words stay a few words
+            && Math.abs(short[1].right - short[0].right) < 1 && Math.abs(long[1].right - long[0].right) < 1
+            && Math.abs(short[0].left - say.left) < 1 && Math.abs(short[0].right - say.right) < 1
+            && long[1].left - long[0].left >= 16 && long[1].height > 60            // a long one wraps short of the row
+            && short[1].width < field.width / 2                                    // and is not a second composer
+            && style.borderTopColor === 'rgba(0, 0, 0, 0)' && document.documentElement.scrollWidth <= innerWidth;
+        })()""")
+    page.set_viewport(1440, 900)
+    ui.click(page, "#log > .you > .text")                 # the pointer over the words shows what can be done with them
+    assert page.eval("getComputedStyle(document.querySelector('#log > .you .acts')).opacity") == "1"
+    assert page.eval("""(() => {
+      const row = document.querySelector('#log > .you'), acts = row.querySelector('.acts').getBoundingClientRect();
+      return acts.top >= row.querySelector('.text').getBoundingClientRect().bottom
+        && acts.right <= row.getBoundingClientRect().right;
+    })()""")
+
+
 def conversation(page, answers=1):
     at = 1732500000
     events = [{"type": "user", "n": 0, "at": at, "text": "What changed in the importer?"},
@@ -145,6 +177,28 @@ def test_notice_and_toast_styles_stay_off_the_composer_and_sized_to_words():
     assert "function clearOfComposer(page)" in js
     assert 'host.style.setProperty("--toast-bottom"' in js
     assert 'new ResizeObserver(() => placeToasts()).observe($("dock"))' in js
+
+
+def test_a_failed_turn_is_read_in_plain_text_beside_a_red_mark_and_retried_with_a_button(page):
+    page.eval("drawHistory([]); show({type:'user', n:0, text:'Check this'}); show({type:'turn_end', status:'error',"
+              " summary:'The model service refused the request. See https://status.example.com/now for more.'})")
+    page.wait_for("Boolean(log.querySelector('.receipt.err .again'))")
+    look = page.eval("""(() => {
+      const box = log.querySelector('.receipt.err'), css = (n) => getComputedStyle(n);
+      const said = box.querySelector('.said'), again = box.querySelector('.again'), mark = box.querySelector('.mark');
+      const red = css(mark).color;
+      return {order: [...box.children].map(n => n.className), svg: Boolean(mark.querySelector('svg.i')),
+              plain: css(said).color !== red, link: said.querySelector('a')?.href, tag: again.tagName,
+              edge: css(again).borderTopWidth, line: css(again).textDecorationLine,
+              beside: again.getBoundingClientRect().left >= said.getBoundingClientRect().right};
+    })()""")
+    assert look == {"order": ["mark", "said", "again"], "svg": True, "plain": True, "tag": "BUTTON", "edge": "1px",
+                    "link": "https://status.example.com/now", "line": "none", "beside": True}, look
+    # a turn the person stopped was never an error: it stays a quiet line without a mark
+    page.eval("drawHistory([]); show({type:'user', n:0, text:'Check this'}); show({type:'turn_end',"
+              " status:'interrupted', summary:'Stopped by you.'})")
+    assert page.eval("[...log.querySelectorAll('.receipt')].map(r => [r.className.trim(), r.children.length])") \
+        == [["receipt", 0]]
 
 
 def test_the_send_button_steps_back_while_there_is_nothing_to_send(page):
@@ -829,6 +883,27 @@ def test_a_menu_opened_while_the_new_session_page_is_drawn_again_stays_open(page
     assert page.eval("document.activeElement.id") == "input"
 
 
+def test_small_things_of_dialogs_and_settings_read_as_the_rest_does(page):
+    # a dialog's title is a sentence, as every other one is
+    page.eval("void confirmRewind(view.session, 0)")
+    page.wait_for("Boolean(document.querySelector('#rewind-title'))")
+    assert page.eval("document.querySelector('#rewind-title').textContent") == "Confirm undo"
+    page.eval("dialog.close()")
+    ui.click(page, "#settings")
+    page.wait_for("dialog.open")
+    try:
+        # a page's first section is not named after the page
+        page.eval("document.querySelector('#dialog nav button[data-tab=\"appearance\"]').click()")
+        page.wait_for("[...document.querySelectorAll('#dialog .card')].some(r => r.textContent.startsWith('Theme'))")
+        heads = page.eval("[...document.querySelectorAll('#dialog :is(h1, h2, h3)')].map(h => h.textContent)")
+        assert heads.count("Appearance") == 1 and "Theme and spacing" in heads, heads
+        # with nothing spent, the card says so in words alone: no dashed box inside it up against the total
+        page.eval("document.querySelector('#dialog nav button[data-tab=\"usage\"]').click()")
+        page.wait_for("Boolean(document.querySelector('#dialog .usage-empty'))")
+        assert page.eval("getComputedStyle(document.querySelector('#dialog .usage-empty')).borderTopStyle") == "none"
+    finally:
+        page.eval("dialog.close()")
+
 
 def test_the_find_bar_has_one_close_and_its_buttons_are_drawn_like_the_rest(page):
     page.eval(f"drawHistory({json.dumps(turn(['ls'], changed=False))})")
@@ -866,3 +941,34 @@ def test_the_find_bar_keeps_a_single_close_mark_and_no_text_glyphs(page):
         && !bar.querySelector('img, link, use[href], image') && hidden;
     })()""")
     page.eval("closeFind()")
+
+
+def test_a_list_that_goes_on_past_its_edge_fades_there_instead_of_ending_on_half_a_row(page):
+    def edges(node):
+        return page.eval(f"(() => {{ const n = {node}; return [n.classList.contains('more-up'),"
+                         " n.classList.contains('more-down'), n.scrollHeight > n.clientHeight]; })()")
+
+    def fade(node, edge):
+        return page.eval(f"(() => {{ const s = getComputedStyle({node}, '::{edge}');"
+                         " return [s.position, s.pointerEvents, s.backgroundImage.startsWith('linear-gradient')]; })()")
+
+    page.set_viewport(1200, 640)
+    page.eval("void help()")
+    lst = "document.querySelector('#dialog .guide-list')"
+    page.wait_for(f"Boolean({lst}) && {lst}.classList.contains('more-down')")
+    try:
+        assert edges(lst) == [False, True, True] and fade(lst, "after") == ["sticky", "none", True]
+        page.eval(f"{lst}.scrollTop = {lst}.scrollHeight")
+        page.wait_for(f"!{lst}.classList.contains('more-down')")
+        assert edges(lst) == [True, False, True] and fade(lst, "before") == ["sticky", "none", True]
+    finally:
+        page.eval("dialog.close()")
+    page.eval("input.focus()")
+    page.call("Input.insertText", {"text": "/"})
+    page.wait_for("!$('popup').hidden && $('popup').classList.contains('more-down')")
+    assert edges("$('popup')") == [False, True, True]
+    page.call("Input.insertText", {"text": "rew"})          # a list that fits has no more to promise
+    page.wait_for("!$('popup').hidden && $('popup').children.length < 3")
+    page.wait_for("!$('popup').classList.contains('more-down')")
+    assert edges("$('popup')") == [False, False, False]
+    page.eval("setInput('')")

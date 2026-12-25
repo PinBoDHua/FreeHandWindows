@@ -1044,3 +1044,10 @@ def test_failed_background_turn_restores_only_undelivered_followups_until_draft_
     assert post(client, "state", changes={"freehand.drafts": {sid: "first\n\nsecond\n\nthird"}},
                 returns={remaining["return_id"]: sid})[0] == 200
     assert client.request(path)[1]["returned"] == []
+
+
+def test_a_folder_outside_any_repository_is_said_to_be_one_rather_than_a_failure(client):
+    sid = create(client)
+    assert get(client, "git", sid) == (200, {"repo": False})
+    git(client.hub.cwd, "init", "-b", "main")
+    assert get(client, "git", sid)[1]["branch"] == "main"

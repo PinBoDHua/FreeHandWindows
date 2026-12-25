@@ -98,3 +98,20 @@ def test_html_keeps_named_attachments_only_for_unrewound_messages(tmp_path):
     assert embedded == [images[0], images[2]]
     markdown = session.export_markdown(d)
     assert "Discarded" not in markdown and "Kept message" in markdown and "Kept replacement" in markdown
+
+
+def test_html_shows_what_the_person_sent_as_a_bubble_on_the_right_and_links_in_a_colour_of_the_theme(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    agent = Agent(d)
+    agent.journal("user", text="Convert <this> file")
+    agent.journal("assistant", text="See [the csv module](https://docs.python.org/3/library/csv.html).")
+    agent.journal("user", text="And the tests", queued=True)
+    page = export.export_html(d)
+    assert '<div class="entry mine"><div class="you">Convert &lt;this&gt; file</div></div>' in page
+    # the side it is on says whose it is; only a message sent while the model worked is still named
+    assert [label for label in re.findall(r'<div class="label">([^<]*)</div>', page)] == ["Sent while the model worked"]
+    rule = re.search(r"\n\.you \{([^}]*)\}", page).group(1)
+    assert "max-width:80%" in rule and "border-left" not in rule
+    assert ".mine { display:flex; flex-direction:column; align-items:flex-end; }" in page
+    # a browser's own link blue cannot be read on the dark page, so each theme names its own
+    assert "a { color:var(--link);" in page and len(re.findall(r"--link:#[0-9a-f]{6}", page)) == 2
