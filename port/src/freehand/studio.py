@@ -2452,6 +2452,9 @@ class Studio:
         with self.lock:
             if task.get("status") not in ("review", "doing"):
                 raise ValueError(f"{task['id']} is {task.get('status')}; nothing to return")
+            if task.get("status") == "doing" and str(task.get("session") or ""):
+                with contextlib.suppress(Exception):
+                    self.hub.controller(str(task["session"])).interrupt()
             task.update({"status": "todo", "worker": "", "turn_open": False, "review_note": reason, "started": 0.0,
                          "review_pending": False})
             self._task_event_locked(task, "returned", reason, actor="lead")

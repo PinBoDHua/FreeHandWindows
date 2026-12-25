@@ -449,3 +449,22 @@ def test_review_without_a_verdict_records_review_stalled(client, tmp_path, monke
         assert "review_stalled" in [e["kind"] for e in task["events"]]
     finally:
         srv.close()
+
+
+def test_returning_a_doing_task_interrupts_its_worker(client, tmp_path, monkeypatch):
+    session.set_trust(tmp_path, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    c = client.hub.controller(sid)
+    stopped = []
+    monkeypatch.setattr(c, "interrupt", lambda: stopped.append(True))
+    sup = client.hub.studio
+    now = time.time()
+    with sup.lock:
+        task = sup._new_task_locked({"title": "Running"})
+        task.update({"status": "doing", "worker": "worker-1-1", "session": sid, "turn_open": True,
+                     "started": now, "dispatched_at": now})
+        sup._save()
+    result = json.loads(sup._tool_return({"task_id": task["id"], "reason": "wrong direction"}))
+    assert (result["ok"], result["status"]) == (True, "todo")
+    assert stopped == [True]
+    assert task["status"] == "todo" and task["worker"] == ""
