@@ -68,6 +68,9 @@ if (!fs.readFileSync(path.join(source, webAsset)).equals(fs.readFileSync(path.jo
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-build-"));
 try {
   run(executable, ["--version"], { env: { ...env, FREEHAND_HOME: home } });
+  if (process.platform === "linux") {
+    run("uv", ["run", "python", "tests/check_linux_bundle.py", "desktop/runtime/freehand/freehand"]);
+  }
 } finally {
   fs.rmSync(home, { recursive: true, force: true });
 }

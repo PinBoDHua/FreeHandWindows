@@ -67,6 +67,10 @@ class McpError(Exception):
         super().__init__(redact_diagnostics(message, spec))
 
 
+class McpTimeout(McpError):
+    pass
+
+
 def expand(value: Any) -> str:
     """`${NAME}` from the environment; a name that is not set becomes nothing."""
     return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1), ""), str(value))
@@ -463,7 +467,7 @@ def _sock_call(sock_path: Path | str, payload: dict[str, Any], timeout: float, t
             while chunk := s.recv(65536):
                 buf.extend(chunk)
     except TimeoutError:
-        raise McpError(f"no answer from the server in {timeout:g} seconds") from None
+        raise McpTimeout(f"no answer from the server in {timeout:g} seconds") from None
     except OSError as exc:
         raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
     raw = buf.decode("utf-8", "replace").strip()
@@ -517,6 +521,10 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float | None = None) -
 def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
     """A daemon behind a 0600 Unix socket: only this account can open it."""
     sock_path = _socket_path(name, spec)
+    # Held while serving, so that calls made at the same time do not each leave a server running.
+    lease = host.FileLock(auth.home() / "mcp" / f"{sock_path.stem}.lock", blocking=False)
+    if not lease.acquire():
+        return 0
     sock_path.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock_id: tuple[int, int] | None = None
@@ -527,7 +535,7 @@ def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
         os.chmod(sock_path, 0o600)
     finally:
         os.umask(old_umask)
-    srv.listen(16)
+    srv.listen(128)                    # calls wait here while another one runs
     srv.settimeout(1.0)
     lock = threading.Lock()
     last_active = time.time()
@@ -538,6 +546,7 @@ def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
         except OSError:
             pass
         _unlink_socket(sock_path, sock_id)
+        lease.release()
 
     try:
         with Client(name, {**spec, "persistent": False}) as client:
@@ -588,6 +597,7 @@ def _serve_unix_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
                     if dead:
                         break
                 last_active = time.time()
+            _release_socket()          # closing the client can take seconds; a new call must not wait for this server
     finally:
         _release_socket()
     return 0
@@ -616,7 +626,7 @@ def _serve_tcp_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
 
     try:
         srv.bind(("127.0.0.1", 0))
-        srv.listen(16)
+        srv.listen(128)
         srv.settimeout(1.0)
         _write_daemon_state(state_path, {"url": f"tcp://127.0.0.1:{srv.getsockname()[1]}", "token": token,
                                          "pid": os.getpid(), "started": time.time()})
@@ -668,6 +678,7 @@ def _serve_tcp_daemon(name: str, spec: dict[str, Any], idle_s: float) -> int:
                 last_active = time.time()
                 if stop or dead:
                     break
+            release_proxy()        # closing the client can take seconds; a new call must not wait for this server
     finally:
         release_proxy()
     return 0
@@ -697,12 +708,19 @@ class PersistentClient:
         except (OSError, ValueError, KeyError, McpError):
             return False
 
+    def _answers(self) -> bool:
+        try:
+            address, token = self._address()
+            _sock_call(address, {"op": "ping"}, timeout=2.0, token=token)
+        except McpTimeout:
+            return True                # busy with another call or still starting; a stopped one refuses the connection
+        except (OSError, ValueError, KeyError, McpError):
+            return False
+        return True
+
     def _ensure(self) -> None:
-        sock_id = _socket_id(self.sock) if self.sock is not None else None
-        if self._ping():
+        if self._answers():
             return
-        if self.sock is not None:
-            _unlink_socket(self.sock, sock_id)
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
         log_path = _daemon_log_path(self.name, self.spec)
         try:
@@ -717,7 +735,7 @@ class PersistentClient:
                              stderr=log, **host.group_kwargs())
         deadline = time.time() + min(15.0, self.timeout)
         while time.time() < deadline:
-            if self._ping():
+            if self._answers():
                 return
             time.sleep(0.05)
         raise McpError("the persistent server did not start in time" + _log_tail(log_path))

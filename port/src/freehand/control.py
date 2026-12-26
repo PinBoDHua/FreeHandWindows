@@ -963,11 +963,12 @@ class Controller:
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
         pending, self.pending = self.pending, {}
+        connection = pending.pop("connection", None)
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
-                self.configure(key, value)
+                self.configure(key, value, connection if key == "model" else None)
             except ControlError as exc:
                 return str(exc)
         return None
@@ -1035,8 +1036,9 @@ class Controller:
             self._final_event = {"type": "turn_end", "status": "error", "summary": repr(exc), **unsent()}
             return False
         elapsed_s = round(time.time() - t0, 1)
+        warning = self.snaps.disabled if turn.gate is not None and turn.gate.expired else None
         event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
-                 "elapsed_s": elapsed_s}
+                 "elapsed_s": elapsed_s, "snapshot_warning": warning}
         if status == "error":
             self._final_event = event
         else:
@@ -1398,9 +1400,29 @@ class Controller:
                 "parts": {"system": system, "tools": tools, "messages": messages},
                 "path": str(self.dir / "transcript.json")}
 
-    def configure(self, key: str, value: Any) -> None:
+    def move(self, connection: Any, model: Any) -> None:
+        """Continue this conversation on *model* of another saved connection."""
+        from freehand import connections
+        from freehand.workbench import WorkbenchError
+        if not isinstance(model, str) or not model:
+            raise ControlError("model cannot be set here.")
+        try:
+            changes, removed = connections.session_route(
+                connection, model, Path(self.agent.cfg.get("workdir") or self.cwd),
+                self.agent.cfg.get("reasoning_effort"))
+            with session.edit(self.agent):
+                connections.move_session(self.agent, changes, removed)
+        except (WorkbenchError, SessionBusy, ValueError) as exc:
+            raise ControlError(str(exc)) from None
+        connections.write_session_route(self.dir / "config.json", changes, removed)
+        self.mine()                                  # the move is journaled
+
+    def configure(self, key: str, value: Any, connection: Any = None) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway."""
+        works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
+        *connection* moves this conversation there; the default for new conversations stays what it was."""
+        if key != "model" or connection == (self.agent.cfg.get("connection_id") or "current"):
+            connection = None
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
@@ -1421,8 +1443,15 @@ class Controller:
         with self.lock:
             if self.busy:
                 self.pending[key] = value
+                if key == "model":                   # the connection belongs to the model chosen last
+                    self.pending.pop("connection", None)
+                    if connection:
+                        self.pending["connection"] = connection
                 return
             self.suggestions.cancel()
+            if connection:
+                self.move(connection, value)
+                return
             try:
                 session.configure_session(self.agent, key, value)
             except (ValueError, SessionBusy, OSError) as exc:

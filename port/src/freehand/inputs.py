@@ -530,9 +530,15 @@ def shown_so_far(chunks: list[bytes], limit: int = LIVE_TAIL_BYTES) -> str:
 
 
 def stop_shell(proc: Any) -> None:
+    proc.stopped_by_person = True                 # Windows ends it with exit code 1, which says nothing: see stopped()
     # Windows' taskkill without /F only asks a console program to close, which `sleep` does not do; a stopped
     # command must stop now (the terminal shows it as stopped, not after its own delay).
     if os.name == "nt":
         host.kill_tree(proc)
     else:
         host.terminate_tree(proc)
+
+
+def stopped(proc: Any) -> bool:
+    """Whether the person's command ended because it was stopped: a signal on POSIX, stop_shell() on Windows."""
+    return proc.returncode is not None and (proc.returncode < 0 or getattr(proc, "stopped_by_person", False))

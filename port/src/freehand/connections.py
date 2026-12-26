@@ -11,7 +11,7 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, host, providers
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -296,10 +296,10 @@ def mutate(request: dict) -> dict:
             if request.get("model") is not None:
                 # A pick from the grouped picker for a connection without a default model: only the model is
                 # set on the stored profile, never a config snapshot from the client (edits made elsewhere survive).
-                require(isinstance(request["model"], str) and 0 < len(request["model"].strip()) <= 200,
-                        "Choose a model (1–200 characters).")
+                models = clean_models([request["model"]])
+                require(bool(models), "Choose a model (1–1000 characters).")
                 config = deepcopy(config)
-                config["model"] = request["model"].strip()
+                config["model"] = models[0]
                 profiles[cid]["config"] = config
             require(config.get("model") or session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES),
                     "Choose a default model before using this connection for new conversations.")
@@ -350,6 +350,53 @@ def _model_config(config: dict, cwd: Path) -> dict:
     if gw:
         cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
     return cfg
+
+
+def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[dict, list[str]]:
+    """What moves a running session to saved connection *cid* with *model*: the settings a new session there would
+    get, and the connection settings to drop because that connection does not set them. The session keeps its
+    reasoning *effort* where the model takes it."""
+    cfg = picker_config(cid, cwd)
+    profile = materialize(session.read_settings())["connections"][cid]
+    names = clean_models([model])
+    require(bool(names), "Choose a model (1–1000 characters).")
+    # A compatible endpoint may run without a key; every other service fails its first call when not signed in.
+    require(cfg.get("provider") == providers.CHAT or credential(profile["config"])["ready"],
+            f"Sign in to {profile['name']} in Settings before using its models.", 409)
+    cfg["model"] = names[0]
+    if cfg.get("gateway"):
+        cfg.update(session.gateway_route(names[0], cfg["gateway"]))
+    cfg["model_defaults"] = {k: cfg.get(k) for k in ("reasoning_effort", "context_window", "max_output_tokens",
+                                                     "image_max_bytes", "request_extra", "service_tier")}
+    if effort and not cfg.get("model_options"):
+        cfg["reasoning_effort"] = effort
+    cfg.update(session.model_changes(cfg, names[0]))
+    # Persistent, say, is one service's mode: what the session had becomes the nearest level this model takes.
+    cfg["reasoning_effort"] = session.fit_effort(cfg.get("reasoning_effort"), session.model_efforts(cfg, names[0]))
+    keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+    return {k: cfg[k] for k in keys if cfg.get(k) is not None}, [k for k in keys if cfg.get(k) is None]
+
+
+def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
+    """Point a running session at another saved connection, between turns. Another API format converts the
+    transcript, as a gateway's /model switch does. The same format only changes where requests go: reasoning the new
+    service rejects is removed by the runtime's own recovery. Returns whether the transcript was converted."""
+    before, provider = agent.cfg.get("connection_id"), changes["provider"]
+    converted = provider != agent.provider.name
+    agent.change_settings(changes, removed=removed)
+    if not converted:
+        # a connection kept open belongs to the old address; the same API format only changes where requests go
+        agent._reload_provider()
+    agent.journal("connection_switch", model=changes["model"], before=before, after=changes["connection_id"])
+    return converted
+
+
+def write_session_route(path: Path, changes: dict, removed: list[str]) -> None:
+    cfg = json.loads(host.read_text_retry(path))
+    cfg.update(changes)
+    for key in removed:
+        cfg.pop(key, None)
+    session._atomic_write_json(path, cfg)
 
 
 def models(request: dict, cwd: Path) -> dict:

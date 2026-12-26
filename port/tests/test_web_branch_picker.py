@@ -41,6 +41,9 @@ def test_long_branch_still_leaves_room_for_the_model_and_send_button(client, chr
     start(page, client, wb.create(client))
     page.set_viewport(320, 620)
     page.eval("freehandPanels.refresh({pr:false})")
+    # A lone connection's name is not repeated on the chip; two saved connections show the source to lay out here.
+    page.eval("view.overview = { ...view.overview, connection_names: { current: 'Fake', second: 'Gateway' } };"
+              " drawModel()")
     page.wait_for("document.querySelector('.chip.branch').textContent.startsWith('feature/')")
     page.eval("setInput('保留草稿'); grow()")
     assert page.eval("""(() => {

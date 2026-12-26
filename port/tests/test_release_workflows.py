@@ -49,11 +49,12 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
         assert command in quality
     browser = job(source, "browser")
     assert "--suite=browser --require-browser" in browser
-    assert "os: [ubuntu-latest, macos-latest, windows-latest]" in browser
-    assert "shard: [1, 2, 3]" in browser
-    assert "--shard=${{ matrix.shard }}/3" in browser
-    assert "exclude:" not in browser and "include:" not in browser
-    assert "Find the preinstalled Chrome on Windows" in browser
+    entries = re.findall(r"- \{os: ([\w-]+), shard: (\d+), total: (\d+)\}", browser)
+    expected = [(os, str(index), str(count))
+                for os, count in [('ubuntu-latest', 3), ('macos-latest', 4), ('windows-latest', 1)]
+                for index in range(1, count + 1)]
+    assert sorted(entries) == sorted(expected)
+    assert "--shard=${{ matrix.shard }}/${{ matrix.total }}" in browser
     assert "--python 3.9" in job(source, "runtime-python39")
     installer = job(source, "install-script")
     assert "os: [ubuntu-latest, windows-latest]" in installer
@@ -260,3 +261,12 @@ def test_windows_cli_uses_the_packaged_release_repository():
     assert cli.WINDOWS_RELEASES == f"https://github.com/{slug}/releases"
     assert cli.WINDOWS_RELEASES_API == f"https://api.github.com/repos/{slug}/releases?per_page=100"
     assert source.name in (ROOT / "pyproject.toml").read_text()
+
+
+def test_linux_bundle_starts_on_debian_12_before_packaging():
+    package = job((WORKFLOWS / "desktop-release.yml").read_text(), "package")
+    # The runner's system libpython may require a newer glibc than Debian 12 ships.
+    assert package.index("UV_MANAGED_PYTHON=1") < package.index("uv sync --locked")
+    assert 'debian:12@sha256:' in package
+    assert package.index("npm run bundle:cli") < package.index("/bundle/freehand --version") < package.index(
+        "npx electron-builder")

@@ -101,7 +101,7 @@ def test_timeout_cleans_up_lock_and_recovers_on_next_checkpoint(tmp_path, monkey
     assert (work / "a.txt").read_text() == "v3\n"
 
 
-def test_snapshots_can_recover_after_repeated_timeouts(tmp_path, monkeypatch):
+def test_two_timeouts_in_a_row_turn_undo_off_for_the_session(tmp_path, monkeypatch):
     _, snaps = _setup(tmp_path)
     assert snaps.checkpoint("initial")
 
@@ -118,10 +118,9 @@ def test_snapshots_can_recover_after_repeated_timeouts(tmp_path, monkeypatch):
     assert snaps.checkpoint("slow 1") is None
     assert snaps.disabled and "until the next checkpoint succeeds" in snaps.disabled
     assert snaps.checkpoint("slow 2") is None
-    assert snaps.disabled and "until the next checkpoint succeeds" in snaps.disabled
+    assert snaps.disabled and "for this session" in snaps.disabled
     assert calls["count"] == 2
-    assert snaps.checkpoint("recovered")
-    assert snaps.disabled is None
+    assert snaps.checkpoint("recovered") is None
     assert calls["count"] == 2
 
 

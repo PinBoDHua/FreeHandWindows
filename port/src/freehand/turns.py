@@ -19,6 +19,7 @@ class Turn:
                  wait_text: bool = False):
         self.owner, self.text, self.accepted, self.wait_text = owner, text, accepted, wait_text
         self.started = False
+        self.gate: Any = None
 
     @contextmanager
     def __call__(self, at: int, entry: dict[str, Any]) -> Iterator[None]:
@@ -88,7 +89,7 @@ class Turn:
         def finalize_text(ready: threading.Event, previous_settled: threading.Event | None,
                           settled: threading.Event, guard: contextlib.ExitStack) -> None:
             try:
-                ready.wait()
+                ready.done.wait()
                 if previous_settled is not None:
                     previous_settled.wait()
                 # The checkpoint lock keeps a deletion from racing the metadata write; the session lock keeps
@@ -114,8 +115,10 @@ class Turn:
         previous = getattr(owner, "_last_checkpoint", None)
         previous_settled = getattr(owner, "_last_snap", None)
         ready = snaps.checkpoint_async(label, record_done, lock=getattr(owner, "snap_lock", None), after=previous)
-        owner._last_checkpoint = ready
-        owner._last_snap = agent.tools_gate = ready
+        self.gate = ready
+        owner._last_checkpoint = ready.done
+        owner._last_snap = ready.done
+        agent.tools_gate = ready
         tools = agent.meta["tool_calls"]
         skipped = False
         completed = False
@@ -126,7 +129,7 @@ class Turn:
             completed = True
         except (Cancelled, KeyboardInterrupt):
             # No command can have passed an unfinished gate. Don't wait on a slow initial scan to stop.
-            skipped = not ready.is_set() or agent.meta["tool_calls"] == tools
+            skipped = not ready.done.is_set() or agent.meta["tool_calls"] == tools
             raise
         finally:
             agent.tools_gate = None
@@ -137,7 +140,7 @@ class Turn:
 
                 def discard() -> None:
                     try:
-                        ready.wait()
+                        ready.done.wait()
                         commit = state.get("commit")
                         if commit:
                             snaps.discard(commit)
@@ -147,12 +150,12 @@ class Turn:
                         done.set()
                         settle_after(previous_settled, settled)
 
-                if ready.is_set():
+                if ready.done.is_set():
                     discard()
                 else:
                     threading.Thread(target=discard, name="freehand-discard-snapshot", daemon=True).start()
             elif not completed or self.wait_text or agent.meta["tool_calls"] > tools:
-                ready.wait()
+                ready.done.wait()
                 with lock:
                     commit = state.get("commit")
                     if commit:
@@ -179,7 +182,7 @@ class Turn:
                     commit = state.get("commit")
                     if commit:
                         save_commit(commit)
-                    deferred = commit is None and not ready.is_set()
+                    deferred = commit is None and not ready.done.is_set()
                     owner._last_snap = settled
                 if deferred:
                     # A background checkpoint finishes its metadata under the session lock, before undo/rewind,
@@ -195,7 +198,7 @@ class Turn:
                         settled.set()
                         raise
                 else:
-                    ready.wait()
+                    ready.done.wait()
                     if commit:
                         finish_end(commit)
                     settle_after(previous_settled, settled)

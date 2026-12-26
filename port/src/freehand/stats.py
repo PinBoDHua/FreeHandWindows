@@ -47,6 +47,7 @@ class Totals:
 
 def estimate(model: str | None, inp: int, cached: int, written: int, out: int,
              pricing: dict[str, Any] | None = None) -> float | None:
+    """USD for these tokens at the model's rates, applying its long-context tier above the threshold."""
     pr = pricing_for(model, pricing)
     return cost_of(pr, inp, cached, written, out) if pr else None
 

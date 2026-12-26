@@ -565,52 +565,92 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if ok and rc == 0 else 1
 
 
+def startup_select(title: str, rows: list[tuple[str, str]], **options: Any) -> int | None:
+    """A picker shown before the session's own screen exists, in the colours of the terminal it is drawn on."""
+    from freehand import session, style, tui
+    setting = session.load_settings().get("theme")
+    styles = {name: style.pt_style(palette) for name, palette in style.PALETTES.items()}
+    if setting in style.PALETTES or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return tui.select(title, rows, style=styles[style.detect(setting)], **options)
+    from prompt_toolkit.input import create_input
+    from prompt_toolkit.output import create_output
+    from prompt_toolkit.styles import DynamicStyle
+    from freehand.terminal_theme import TerminalTheme
+
+    def changed(name: str) -> None:
+        style.terminal_background = name          # the session that follows starts in this palette
+        tui.redraw_questions()
+
+    # The terminal's answer has to be read by the picker's own input: read ahead of it, a late answer reached the
+    # picker as Escape and cancelled it, and the program left without a word.
+    pt_input, pt_output = create_input(), create_output()
+    theme = TerminalTheme(pt_input, pt_output, changed)
+    try:
+        with pt_input.raw_mode():                 # or the terminal's answer is echoed before the picker reads it
+            theme.set_auto(True)
+            theme.refresh()
+            return tui.select(title, rows, style=DynamicStyle(lambda: styles[style.detect(setting)]),
+                              input=pt_input, output=pt_output, **options)
+    finally:
+        theme.close()
+
+
 def ask_trust(cwd: Path) -> bool | None:
     """The first time in a folder: whether the person trusts what is in it. None when they backed out."""
-    from freehand import session, style, tui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
+    from freehand import session
     rows = [("Yes, I trust this folder", "its AGENTS.md and project skills are loaded"),
             ("No", "its AGENTS.md and project skills are left out")]
-    pick = tui.select("Do you trust the files in this folder?", rows, style=style.pt_style(palette), filterable=False,
-                      subtitle=f"{session.project_key(cwd)}\n Either way, commands run with your permissions: Freehand "
-                               "has no sandbox. Use a container for code you do not trust.")
+    pick = startup_select("Do you trust the files in this folder?", rows, filterable=False,
+                          subtitle=f"{session.project_key(cwd)}\n Either way, commands run with your permissions: "
+                                   "Freehand has no sandbox. Use a container for code you do not trust.")
     if pick is None:
         return None
     session.set_trust(cwd, pick == 0)
     return pick == 0
 
 
+def startup_error(problem: str, code: str, as_json: bool) -> int:
+    print(problem, file=sys.stderr)
+    if as_json:
+        print(json.dumps({"type": "result", "status": "error", "error_code": code, "summary": problem}), flush=True)
+    return 2
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
               resume: str | None = None, fork: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
-    task is the next message of an earlier session; `-` reads the task from standard input."""
+    task is the next message of an earlier session; *fork* goes on in a copy of it; `-` reads the task from
+    standard input."""
     from rich.console import Console
 
     from freehand import session, ui, usercommands
     if task.strip() == "-":
         task = sys.stdin.read()
     if not task.strip():
-        print("No task: give it after -p, or use `-p -` and write it to standard input.", file=sys.stderr)
-        return 2
+        return startup_error("No task: give it after -p, or use `-p -` and write it to standard input.",
+                             "empty_task", as_json)
     d: Path | None = None
     if resume:
-        d = session.find(resume)
-        if d is None:
-            print(f"No single session matches {resume!r} (see `freehand sessions --all`).", file=sys.stderr)
-            return 2
+        matches = session.matching_sessions(resume)
+        if len(matches) != 1:
+            return startup_error(f"No single session matches {resume!r} (see `freehand sessions --all`).",
+                                 "session_not_unique" if matches else "session_not_found", as_json)
+        d = matches[0]
     elif cont or resume is not None:
         found = session.for_cwd(cwd, interactive_only=False)
         if found:
             d = found[0]["path"]
         else:
             print("No earlier session in this directory; starting a new one.", file=sys.stderr)
+    if d is not None and fork:                          # --fork: go on in a copy; the session picked stays as it was
+        before = d.name
+        d = session.fork(d)
+        print(f"Forked {before} into {d.name}.", file=sys.stderr)
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
         try:
             ui.session_workdir(d)
-            if fork:
-                d = session.fork(d)
         except (OSError, ValueError, RuntimeError) as exc:
             print(f"Could not resume this session: {exc}", file=sys.stderr)
             return 2
@@ -631,10 +671,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         problem = session.credentials_problem(agent.cfg)
         if problem:                                  # before any request: the service would only answer 401
             ui.discard(d)
-            print(problem, file=sys.stderr)
-            if as_json:                              # a script reading the events still gets its result line
-                print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
-            return 2
+            return startup_error(problem, "credentials", as_json)
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
         task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
@@ -697,10 +734,8 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
         return None
     if latest:
         return found[0]["path"]
-    from freehand import style, tui, ui
-    palette = style.PALETTES[style.detect(session.load_settings().get("theme"))]
-    pick = tui.select("Resume a session", ui.session_rows(found), style=style.pt_style(palette),
-                      subtitle="Esc starts a new session")
+    from freehand import ui
+    pick = startup_select("Resume a session", ui.session_rows(found), subtitle="Esc starts a new session")
     return found[pick]["path"] if pick is not None else None
 
 
@@ -1880,6 +1915,7 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    json_run = args.task is not None and args.json and not args.command
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     if args.command != "web":  # The browser's recovery panel must open even with a broken config.
@@ -1887,8 +1923,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             session.read_settings()
         except session.SettingsError as exc:         # going on would mean the defaults, and writing over the file
-            print(exc, file=sys.stderr)
-            return 2
+            return startup_error(str(exc), "invalid_settings", json_run)
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()
@@ -1896,18 +1931,17 @@ def main(argv: list[str] | None = None) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example "
-              "--api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
-        return 2
+        return startup_error("--provider openai-chat needs --api-base and --model (for example --api-base "
+                             "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
+                             "invalid_request", json_run)
     if args.session_effort and not (args.cont or args.resume is not None):
         probe = session.new_config(cwd, interactive=False,
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
+            problem = (f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
+                       f"The reasoning effort of {probe.get('model')} cannot be set.")
+            return startup_error(problem, "invalid_request", json_run)
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides)

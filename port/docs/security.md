@@ -49,8 +49,12 @@ Freehand is a local tool. By default it acts with your permissions. Windows user
   Freehand commands. See [acp.md](acp.md) for the supported capabilities and connection lifetime.
 - **No telemetry.** Freehand sends no analytics or usage reports. Beyond the model service you configure and the MCP
   servers you add, the only external requests are:
-  - `freehand models --sync`, when you run it, reads `model_catalog_url` (default `https://models.dev/api.json`; set it
-    to `null` in `config.json` to disable);
+  - in the web and desktop interfaces, public web links in replies load site favicons from Google's favicon service
+    (`https://www.google.com/s2/favicons`, sent with `no-referrer`; private/internal hosts, IP addresses and major code
+    hosts are never sent, and model brand icons are bundled locally);
+  - at most once a day when it starts, and when you run `freehand models --sync`, Freehand reads `model_catalog_url`
+    (default `https://models.dev/api.json`) for model prices and limits: a plain GET that carries nothing about you
+    or your sessions beyond the `freehand/<version>` user agent (set it to `null` in `config.json` to disable);
   - installed desktop releases check GitHub Releases for updates (disabled in development builds).
   Links in replies use bundled icons. Opening a link visits that site in your browser.
 - **Safety refusals stop the turn.** When a provider's safety classifier stops a response, nothing from that response

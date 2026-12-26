@@ -1,5 +1,6 @@
 import io
 import threading
+import time
 
 import pytest
 from rich.console import Console
@@ -22,6 +23,10 @@ def test_resume_selects_saved_folder_before_hooks_shell_and_files(tmp_path, monk
     other = session.create(tmp_path, interactive=True)
     app.open(other)
     assert calls[-1] == app.cwd == tmp_path
+    deadline = time.monotonic() + 10
+    while any(t.name == "freehand-snapshot-warm" and t.is_alive() for t in threading.enumerate()):
+        assert time.monotonic() < deadline, "the warm-up scan did not finish"
+        time.sleep(0.02)
     a.rename(tmp_path / "moved")
     with pytest.raises(FileNotFoundError):
         app.open(d)
@@ -53,13 +58,17 @@ def test_print_forks_before_submitting(tmp_path, monkeypatch, switch, with_id):
     assert len(targets) == 1 and targets[0] != source
 
 
-def test_cli_fork_does_not_copy_an_in_progress_turn(tmp_path):
+def test_cli_fork_copies_a_session_in_use_by_another_process(tmp_path):
     from freehand.runtime.agent import Agent
     source = session.create(tmp_path, interactive=True)
+    (source / "log").mkdir(exist_ok=True)
+    whole = b'{"kind":"user","text":"whole"}' + bytes([10])
+    (source / "log" / "journal.jsonl").write_bytes(whole + b'{"kind":"reply","half":')
     with Agent(source)._session_lock():
-        with pytest.raises(RuntimeError):
-            session.fork(source)
-    assert list(session.sessions_dir().iterdir()) == [source]
+        branch = session.fork(source)
+    assert branch.is_dir() and branch != source
+    assert (branch / "log" / "journal.jsonl").read_bytes() == whole
+    assert set(session.sessions_dir().iterdir()) == {source, branch}
 
 
 def test_history_jump_and_background_print_finish_in_either_order(monkeypatch):

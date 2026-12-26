@@ -43,7 +43,7 @@ import urllib.request
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 try:
     import fcntl
@@ -862,6 +862,7 @@ class Agent:
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
+        self._summary_key = ""
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
@@ -1082,19 +1083,25 @@ class Agent:
         self._last_wire, self._keepalive_off = None, False
         self._ws_off = False
 
-    def change_settings(self, changes: dict[str, Any]) -> None:
+    def change_settings(self, changes: dict[str, Any], *, removed: Iterable[str] = ()) -> None:
         """Called under the session lock. Publish a model and all its route settings in one replacement."""
         path = self.h / "config.json"
         previous = path.read_bytes()
         settings = json.loads(previous)
         settings.update(changes)
+        for key in removed:
+            settings.pop(key, None)
         if changes.get("provider", self.provider.name) == self.provider.name:
             write_json(path, settings)
             self.cfg.update(changes)
+            for key in removed:
+                self.cfg.pop(key, None)
             if "progress_updates" in changes:
                 self.load_prompt()
         else:
             self._switch_api(settings, previous)
+            for key in removed:
+                self.cfg.pop(key, None)
         self._config_version = _revision(path)
 
     def _switch_api(self, settings: dict[str, Any], config: bytes) -> None:
@@ -1738,6 +1745,11 @@ class Agent:
         if prepared is None:
             return False
         self._check_cancel()
+        # A follow-up may change the retained tail without changing the paid summary request at all.
+        summary_key = _compaction.fingerprint([self.provider.name, self.cfg.get("model"), self.cfg.get("api_base"),
+                                               prepared["previous"], prepared["history"], prepared["prefix"]])
+        if summary_key == self.meta.get("rejected_compaction"):
+            return False
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
@@ -1799,10 +1811,10 @@ class Agent:
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
             self.save_meta()
         self._check_cancel()
-        kept = prepared["kept"]
-        if self.provider.name == _providers.ANTHROPIC:
-            # Thinking is bound to the old prefix. Strip it only on copies: the archive and rollback need the original.
-            kept = [item.copy() for item in kept]
+        # A recovery can replace content or remove fields in place. Keep the rollback history untouched.
+        kept = [item.copy() for item in prepared["kept"]]
+        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES):
+            # Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
@@ -1821,6 +1833,7 @@ class Agent:
         archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
         write_json(archive, {"items": original})
         self.trace.edit(self.meta["turn"], "compaction", original, replacement)
+        self._summary_key = summary_key
         self.items = replacement
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
@@ -2185,7 +2198,7 @@ class Agent:
                 self.items.append(item)
                 self._unbacked_inputs.append(item)
                 if rollback is not None:  # A message arrived while the forced summary was running.
-                    rollback[0].append(item)
+                    rollback[0].append(item.copy())
                 self.save_transcript(appended=True)
                 self.save_meta()
                 self.observe("delivered", text=text, images=images, pictures=entry.get("pictures", []),
@@ -2224,17 +2237,10 @@ class Agent:
                     window = f" of {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
-                if rollback is not None and exc.rejects_transcript_edit():
-                    # Retrying the restored, over-threshold history would pay for the same summary again.
-                    self.items, self.edited_pending = rollback
-                    self.context_est = _compaction.context_tokens(self)
-                    self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
-                    self.save_transcript()
-                    self.save_meta()
-                    return "error", ("The service rejected the compacted conversation. Restored the original and "
-                                     "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 last_good = self.state_dir / "transcript.last_good.json"
-                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
+                # Only a manual edit should revert immediately. A compacted tail may just need the same
+                # image, tool-pair or reasoning repair as an ordinary request, without paying for a new summary.
+                if rollback is None and self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
                     self.items = json.loads(_host.read_text_retry(last_good))["items"]
                     # Only roll back the edited history. New user turns and steering may include images.
                     self.items.extend(self._unbacked_inputs)
@@ -2273,6 +2279,16 @@ class Agent:
                     self.save_transcript()
                     self.save_meta()
                     continue
+                if rollback is not None and exc.rejects_transcript_edit():
+                    # Retrying the restored, over-threshold history would pay for the same summary again.
+                    self.meta["rejected_compaction"] = self._summary_key
+                    self.items, self.edited_pending = rollback
+                    self.context_est = _compaction.context_tokens(self)
+                    self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
+                    self.save_transcript()
+                    self.save_meta()
+                    return "error", ("The service rejected the compacted conversation. Restored the original and "
+                                     "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                    f"of it). Manage usage: {_auth.USAGE_URL}")
@@ -2286,6 +2302,7 @@ class Agent:
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
+            self.meta.pop("rejected_compaction", None)
             self.edited_pending = False      # the API accepted what we sent
             self._unbacked_inputs.clear()
             if resp.get("_steered"):

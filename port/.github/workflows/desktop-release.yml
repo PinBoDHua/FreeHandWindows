@@ -50,6 +50,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm xz-utils
+          # The runner's libpython requires a newer glibc than Debian 12. Bundle uv's portable Python instead.
+          echo "UV_MANAGED_PYTHON=1" >> "$GITHUB_ENV"
+          echo "UV_PYTHON=3.12" >> "$GITHUB_ENV"
       - run: uv sync --locked
       - run: npm ci
         working-directory: desktop
@@ -72,6 +75,12 @@ jobs:
       - name: Build the locked CLI runtime
         working-directory: desktop
         run: npm run bundle:cli
+      - name: Verify the bundled CLI starts on Debian 12
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        # The runner's system libpython may require a newer glibc than Debian 12 ships.
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp -e FREEHAND_HOME=/tmp/freehand             -v "$PWD/runtime/freehand:/bundle:ro"             debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6             /bundle/freehand --version
       - name: Require macOS signing credentials
         if: runner.os == 'macOS' && !inputs.allow_unsigned
         env:

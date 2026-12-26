@@ -70,7 +70,7 @@ def read_state() -> dict[str, Any] | None:
             raw = stream.read(STATE_MAX + 1)
         state = json.loads(raw) if len(raw) <= STATE_MAX else None
         return state if isinstance(state, dict) and _local_port(state) is not None else None
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, NotADirectoryError, ValueError, RecursionError):
         return None
 
 
@@ -165,7 +165,15 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
             time.sleep(0.1)
     # The previous socket may close just before its owner removes web.json and releases the lifetime lock.
     while host.is_locked(service_lock_path()):
-        current = read_state()
+        try:
+            current = read_state()
+        except PermissionError:
+            # A retiring server on Windows can still hold the state file. The lifetime lock says one exists:
+            # wait for it to be readable or released, never launch another.
+            if not host.IS_WINDOWS or time.monotonic() + 0.1 >= deadline:
+                raise
+            time.sleep(0.1)
+            continue
         if current and (answer is None or current != state):
             reply = ping(current)
             if reply is not None:
@@ -192,7 +200,15 @@ def _ensure_locked(cwd: Path, deadline: float) -> dict[str, Any]:
         process = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, env=pylaunch.child_env(),
                                    stdout=log, stderr=log, **host.group_kwargs())
     while time.monotonic() < deadline:
-        state = read_state()
+        try:
+            state = read_state()
+        except PermissionError:
+            # On Windows a retiring server can still hold the state file. Only wait after launch:
+            # an inaccessible file before launch must never be taken as permission to start another server.
+            if not host.IS_WINDOWS or time.monotonic() + 0.1 >= deadline:
+                raise
+            time.sleep(0.1)
+            continue
         reply = ping(state) if state and state.get("build") == build else None
         if reply is not None and reply.get("sandbox", "") == sandbox:
             return {"url": state["url"], "version": __version__, "reused": False, "stale": False}
