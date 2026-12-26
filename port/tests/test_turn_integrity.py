@@ -8,8 +8,7 @@ import pytest
 from fakes import FakeResponses, say
 from freehand import control, export, session
 from freehand.runtime.agent import Agent, Cancelled, ModelError, image_part
-
-PNG = b"\x89PNG\r\n\x1a\n"
+from test_anthropic_images import PNG                  # a complete image: captured snapshots are validated
 
 
 @pytest.fixture

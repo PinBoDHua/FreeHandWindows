@@ -881,6 +881,14 @@ class Controller:
                 if not self.turn(message, images):
                     break
                 with self.lock:
+                    # Apply the choice before taking a follow-up so a failed switch can return it unsent.
+                    changed = bool(self.pending)
+                    if changed:
+                        problem = self.apply_pending()
+                        if problem:
+                            finished = True
+                            self._finish_work(problem)
+                            return
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -892,6 +900,8 @@ class Controller:
                         self._followup = True
                         entry = self.forget_waiting(message, mode)
                         self._message_id = entry["id"] if entry else ""
+                        if changed:
+                            self.emit({"type": "queue_changed", "state": self.state()})
                     else:
                         # No gap for a reply to queue after the last drain but before becoming idle.
                         finished = True
@@ -924,7 +934,7 @@ class Controller:
             self.emit({"type": "returned", "texts": [text for text, _ in unsent],
                        "images": [im for _, images in unsent for im in images]})
 
-    def _finish_work(self) -> None:
+    def _finish_work(self, problem: str | None = None) -> None:
         if self.tail:
             self.tail.set()
         if self.stopping:
@@ -950,7 +960,7 @@ class Controller:
         self.queued.clear()
         self.waiting.clear()
         self.deferred.clear()
-        problem = self.apply_pending()
+        problem = problem or self.apply_pending()
         # Both "Stopped" and "Try again" allow an immediate rewind. Finish cleanup before either appears.
         final, self._final_event = self._final_event, None
         if final is not None:
@@ -968,7 +978,7 @@ class Controller:
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
-                self.configure(key, value, connection if key == "model" else None)
+                self.configure(key, value, connection if key == "model" else None, between_turns=True)
             except ControlError as exc:
                 return str(exc)
         return None
@@ -1308,7 +1318,7 @@ class Controller:
         listing = ", ".join(p for _, p in changes[:20]) + more
         if talk and cut is not None:
             with self.lock:
-                self.agent.items = self.agent.items[:cut]
+                self.agent.cut_items(cut)
                 self.agent.save_transcript()
                 self.questions.clear()
                 self.agent.journal("rewind", users=n)
@@ -1417,7 +1427,7 @@ class Controller:
         connections.write_session_route(self.dir / "config.json", changes, removed)
         self.mine()                                  # the move is journaled
 
-    def configure(self, key: str, value: Any, connection: Any = None) -> None:
+    def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
         *connection* moves this conversation there; the default for new conversations stays what it was."""
@@ -1441,7 +1451,7 @@ class Controller:
         elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
-            if self.busy:
+            if self.busy and not between_turns:
                 self.pending[key] = value
                 if key == "model":                   # the connection belongs to the model chosen last
                     self.pending.pop("connection", None)

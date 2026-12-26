@@ -15,13 +15,13 @@ Windows 安装包和便携版由本移植项目从该源码构建。
 桌面版已内置 Python。单独运行源码时，Python 3.10 终端可以直接发送符合模型大小限制的图片，
 需要自动压缩大图时请使用 Python 3.11 以上版本、Web 界面或桌面版。
 
-截至 2026-12-26，官方 `main` 的 [`faaeec5`](https://github.com/microsoft/FreeHand/commit/faaeec523becd49dfa66830495ff82f5993212ea) 已同步。
+截至 2026-12-26，官方 `main` 的 [`51617ce`](https://github.com/microsoft/FreeHand/commit/51617ce7b2dd50bf6e340a920ecb166b28b30683) 已同步（v0.2.0 Preview）。
 本移植包含 0.1.6 的主要改动：模型与认证请求不再跟随 HTTP 重定向；Harbor 使用模型定价并在成本未知时留空，
 无头与 Harbor 运行不请求 bash `description`；会话计数文件缺失时恢复对话与命令输出；删除会话前检查占用并
 处理交互确认；预算上限在历史花费未知时停止后续请求；摘要被拒后恢复原对话并停止重复计费；本地图片快照与
 不完整图片重放更可靠；API 密钥会去除首尾空白、拒绝无效字符且不回显；Python 3.10 终端大图改为提示使用
 Web/桌面版或升级 Python 3.11+（Pillow 13）；并包含 Web 附件分组、AI/ML API 预设、折叠会话指示点等改进。
-0.1.6 之后同步了 88 个官方提交：模型选择器一次只浏览一个连接并支持跨连接搜索与按连接收藏，调整推理强度无需
+0.1.6 之后同步了 96 个官方提交：模型选择器一次只浏览一个连接并支持跨连接搜索与按连接收藏，调整推理强度无需
 关闭选择器；`invalid_prompt` 流错误不再重试；纯文本回复无需等待文件检查点即可结束；Web 界面在快速命令后
 只刷新一次文件变更，并保护历史差异不受过期响应影响；新增 `instruction_fallbacks` 设置，可配置目录缺少
 `AGENTS.md` 时按顺序回退读取的项目指令文件名（默认 `CLAUDE.md`，设为 `[]` 关闭）；Web 界面多标签页保存
@@ -67,7 +67,14 @@ Markdown 与 HTML 导出遵循回退边界，被回退的消息和附件不再�
 文件夹或未跟踪文件，而是提示先移走；Web 界面把进行中发出的消息之前的工作折叠到该消息上方；Web 界面与导出
 页面统一字号与圆角变量、折叠每轮工作、支持代码高亮与本地文件链接降级，窄布局更紧凑；CI 对少量失败的测试
 重试一次并报告不稳定测试，macOS 浏览器测试分为四片；无头模式的启动错误与中断返回结构化 JSON 结果并保留退出码。
-[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.5...faaeec523becd49dfa66830495ff82f5993212ea)
+0.2.0 预览同步了最后 8 个官方提交：远程 MCP 服务器支持浏览器 OAuth 登录（`freehand mcp login/logout`，首次 401
+自动打开浏览器，令牌保存在 `~/.freehand/mcp-oauth.json` 并按需续期）；终端 `/model` 选择器显示标准的输入、缓存读、
+缓存写与输出价格（每百万 token，未知与零分开）；同轮内下一次保存前的第二次 transcript 编辑不再重复或丢条目；
+排队消息使用本轮中途切换的模型、连接与推理强度，切换失败时把排队消息原样退回；被 API 拒绝的 transcript 编辑会
+保留新增与排队的消息、附件和已完成的工具结果（重启后同样有效）；上游预览版发布加入 Windows x64 安装包
+（`Freehand-Setup-VERSION.exe`，安装、启动、重装、卸载后才允许发布）；终端每天后台检查 PyPI 新版本并提示
+`freehand update`（`update_check` 或 `FREEHAND_NO_UPDATE_CHECK=1` 可关）；版本号升至 0.2.0 Preview。
+[上游变更](https://github.com/microsoft/FreeHand/compare/v0.1.6...51617ce7b2dd50bf6e340a920ecb166b28b30683)
 
 ## Windows 本地更新 · 2026-12-24
 

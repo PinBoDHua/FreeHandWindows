@@ -310,6 +310,112 @@ def test_invalid_transcript_json_keeps_the_previous_context(tmp_path):
     assert meta(h)["status"] == "done"
 
 
+@pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resumed-edit"])
+def test_rejected_edit_keeps_the_new_message_and_attachment(tmp_path, resume):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            items = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            requests.append(items)
+            if resume and len(requests) == 2:
+                reply(self, 401, {"error": {"message": "Authentication failed"}})
+            elif any(i.get("call_id") == "orphan" for i in items):
+                error = {"code": "validation_error",
+                         "message": "No tool call found for function call output with call_id orphan."}
+                reply(self, 400, {"error": error})
+            else:
+                reply(self, 200, {"status": "completed", "output": [say("ok")],
+                                  "usage": {"input_tokens": 10, "output_tokens": 1}})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("first") == ("replied", "ok")
+        orphan = {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
+        (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
+        from test_anthropic_images import PNG
+        image = mod.image_part(PNG)
+        snapshot = {**image, "image_url": "freehand-image:" + mod.sha(PNG)}
+        if resume:
+            agent.queue_message("queued", [image])
+            assert agent.submit("next", [image])[0] == "error"
+            assert requests[-1][-1]["content"] == [{"type": "input_text", "text": "queued"}, image]
+            meta = (h / ".state" / "meta.json").read_text()
+            assert "data:image/" not in meta
+            tail = json.loads(meta)["transcript_edit_tail"]
+            assert [item["content"][-1] for item in tail if item.get("role") == "user"] == [snapshot, snapshot]
+            agent = mod.Agent(h)
+            agent.start()
+            agent.add_user_context("context before restart")
+            agent = mod.Agent(h)
+            agent.start()
+            assert agent.submit("again") == ("replied", "ok")
+        else:
+            assert agent.submit("next", [image]) == ("replied", "ok")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(requests) == (4 if resume else 3) and orphan in requests[-2]
+    expected = [[{"type": "input_text", "text": "first"}], [{"type": "input_text", "text": "next"}, image]]
+    if resume:
+        expected.append([{"type": "input_text", "text": "queued"}, image])
+        expected.extend([[{"type": "input_text", "text": text}] for text in ("context before restart", "again")])
+    for items in requests[-2:]:
+        assert [i["content"] for i in items if i.get("role") == "user"] == expected
+    stored = [[snapshot if part == image else part for part in content] for content in expected]
+    assert [i["content"] for i in transcript(h) if i.get("role") == "user"] == stored
+    assert orphan not in requests[-1] and orphan not in transcript(h)
+
+
+def test_rejected_edit_does_not_bring_back_a_rewound_message(tmp_path):
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            items = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["input"]
+            requests.append(items)
+            if len(requests) == 2:
+                reply(self, 401, {"error": {"message": "Authentication failed"}})
+            elif any(i.get("call_id") == "orphan" for i in items):
+                reply(self, 400, {"error": {"message": "No tool call found for function call output"}})
+            else:
+                reply(self, 200, {"status": "completed", "output": [say("ok")],
+                                  "usage": {"input_tokens": 10, "output_tokens": 1}})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        assert agent.submit("first") == ("replied", "ok")
+        orphan = {"type": "function_call_output", "call_id": "orphan", "output": "invalid edit"}
+        (h / "transcript.json").write_text(json.dumps({"items": [*transcript(h), orphan]}))
+        agent.add_user_context("kept")
+        before = len(agent.items)
+        assert agent.submit("rewound")[0] == "error"
+        agent.cut_items(before)
+        agent.save_transcript()
+        agent.save_meta()
+        assert agent.submit("again") == ("replied", "ok")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    texts = [i["content"][0]["text"] for i in requests[-1] if i.get("role") == "user"]
+    assert texts == ["first", "kept", "again"]
+
+
 @pytest.mark.parametrize("rejection", ["http-400", "response.failed", "error"])
 @pytest.mark.parametrize("resume", [False, True], ids=["same-run", "resumed-edit"])
 def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, rejection, resume):
@@ -365,6 +471,11 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
     assert result.returncode == 0, result.stderr
     assert len(requests) == 3
     assert requests[2]["input"][0] == requests[0]["input"][0]
+    completed = [i for i in requests[1]["input"] if i.get("call_id") == "call_bash_1"]
+    assert [i["type"] for i in completed] == ["function_call", "function_call_output"]
+    assert [i for i in requests[2]["input"] if i.get("call_id") == "call_bash_1"] == completed
+    saved = [i for i in transcript(h) if i.get("call_id") == "call_bash_1"]
+    assert saved == [{**completed[0], "id": "fc_bash_1"}, completed[1]]
     assert not any(i.get("call_id") == "orphan" for i in transcript(h))
     assert any("last accepted transcript was restored" in t for t in developer_texts(requests[2]["input"]))
     assert meta(h)["status"] == "done" and meta(h)["model_calls"] == 2
@@ -673,6 +784,38 @@ def test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_e
     assert mod.viewed_images(before, [before[0], *labelled[1:2], *before[2:]]) is None
     assert mod.viewed_images(before, [{"role": "user", "content": "rewritten"}, *before[1:], appended[-1]]) is None
     assert mod.viewed_images(before, [*before[1:], appended[-1]]) is None   # an item dropped as well
+
+
+@pytest.mark.parametrize("second_edit", [slice(1, None), slice(None)])
+def test_a_second_edit_before_a_save_does_not_repeat_or_drop_items(tmp_path, second_edit):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.items = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+    agent.save_transcript()
+    grown = agent.items + [{"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]
+    (h / "transcript.json").write_text(json.dumps({"items": grown}))
+    agent.load_transcript_if_edited()
+    agent.items.append({"role": "user", "content": "u3"})   # output of the current turn, not saved yet
+    (h / "transcript.json").write_text(json.dumps({"items": grown[second_edit]}, indent=1))
+    agent.load_transcript_if_edited(when="mid-turn")
+    assert [item["content"] for item in agent.items] == [item["content"] for item in grown[second_edit]] + ["u3"]
+
+
+def test_a_second_edit_after_shortening_history_keeps_the_unsaved_tool_call_and_result(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.items = [{"role": "user", "content": "question"}, {"role": "assistant", "content": "old answer"}]
+    agent.save_transcript()
+    path = h / "transcript.json"
+    path.write_text(json.dumps({"items": agent.items[:1]}))
+    agent.load_transcript_if_edited()
+    call = {"type": "function_call", "name": "bash", "call_id": "c1", "arguments": "{}"}
+    result = {"type": "function_call_output", "call_id": "c1", "output": "done"}
+    agent.items.extend([call, result])
+    edited = {"role": "user", "content": "revised question"}
+    path.write_text(json.dumps({"items": [edited]}))
+    agent.load_transcript_if_edited(when="mid-turn")
+    assert agent.items == [edited, call, result]
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["tool-call", "empty-retry"])
