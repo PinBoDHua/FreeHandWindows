@@ -357,6 +357,10 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .welcome .where b { font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; }
 .welcome .where .i { width: 16px; height: 16px; color: var(--violet); }
 .welcome .where .i:last-child { width: 13px; height: 13px; transform: rotate(90deg); color: var(--faint); }
+/* chosen, and its sessions and state still on their way (a slow service): the name is there, and shows it is coming */
+.welcome .where.loading b { background: linear-gradient(100deg, var(--muted) 38%, var(--ink) 50%, var(--muted) 62%)
+                            0 0 / 200% 100%; -webkit-background-clip: text; background-clip: text;
+                            -webkit-text-fill-color: transparent; animation: sweep 2.4s linear infinite; }
 main:has(#log > .welcome) {
   background: radial-gradient(ellipse 340px 250px at 40% 37%, #ff76600d, transparent),
               radial-gradient(ellipse 380px 290px at 60% 40%, #8167ff17, transparent), var(--bg);
@@ -2124,6 +2128,9 @@ dialog:not(.settings):not(.rewind-dialog) .row .btn.danger:hover { background: c
 #outbox .queue-preview { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 #outbox .queue-body { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); padding-left: 18px; }
 #outbox .link { flex-shrink: 0; }
+#outbox .starting { align-items: center; }
+#outbox .starting .queue-preview { flex: 1; min-width: 0; padding-left: 18px; }
+#outbox .starting .shimmer { flex-shrink: 0; font-size: var(--text-s); }
 #outbox .pics img { height: 64px; }
 
 /* Connection explanations need a full line on a phone, not a narrow column beside a fixed-width input. */

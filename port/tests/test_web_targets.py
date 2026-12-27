@@ -82,7 +82,9 @@ def test_failed_or_superseded_project_selection_never_sends_to_previous_folder(c
         page.eval('setInput("other draft")')
     page.eval("releaseProject(); attempt")
     assert page.eval("posted") == []
-    assert page.eval("input.value") == ("other draft" if replace else "keep me")
+    # a page back at the place it was shows that place's draft; what was written for the folder that did not open is
+    # kept as that folder's draft, with a toast to go back to it
+    assert page.eval("input.value") == ("other draft" if replace else "")
     assert page.eval("drafts['new:missing']") == "keep me"
 
 

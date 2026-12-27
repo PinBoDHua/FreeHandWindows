@@ -219,6 +219,10 @@ const saveBlob = (blob, name) => {
   saveURL(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 };
+// Where the page is. A project is the place from the moment it is chosen, before its sessions and state have come
+// (view.cwd follows when they do). A service that took seconds to answer left the page naming the project before,
+// as if the click had not been taken.
+const place = () => view.going ? view.going.cwd : view.cwd;
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
@@ -1014,11 +1018,11 @@ function scheduleRender() {
    PACE.catchup seconds), within a floor and a ceiling, so a long burst neither crawls nor lands all at once. A block
    that has ended keeps flowing to its end before it is finished off. Read back, or with reduced motion, it is simply
    there. */
-const PACE = { min: 45, max: 900, catchup: 1.2, frameMs: 1000 / 32 };
+const PACE = { min: 45, max: 900, catchup: 1.2 };
 let pacer = 0, pacedAt = 0;
 
 function paced(node, draw, end) {
-  const p = { node, draw, end, raw: "", shown: 0, drawn: 0, budget: 0, closed: false };
+  const p = { node, draw, end, raw: "", shown: 0, drawn: 0, due: 0, budget: 0, closed: false };
   view.paced.add(p);
   return p;
 }
@@ -1048,8 +1052,6 @@ function pace() {
 function paceFrame(now) {
   pacer = 0;
   const immediate = view.replaying || calm();
-  // Markdown is parsed again on each paint. Coalesce frames while keeping the pacing budget based on elapsed time.
-  if (!immediate && pacedAt && now - pacedAt < PACE.frameMs) { pace(); return; }
   // a frame long in coming (a tab in the background) does not turn into a burst
   const dt = pacedAt ? Math.min(now - pacedAt, 100) : 1000 / 60;
   pacedAt = now;
@@ -1075,11 +1077,16 @@ function paceFrame(now) {
       p.end();
       continue;
     }
-    if (p.shown !== p.drawn) {
+    if (p.shown !== p.drawn && now >= p.due) {
+      const began = performance.now();
       p.drawn = p.shown;
       p.draw(p.raw.slice(0, p.shown));
+      // A draw goes over all of the text so far, so on a long reply or a slow machine it would fill every frame and
+      // leave none for scrolling or typing: it waits three times as long as it took, a quarter of the time at most.
+      const ended = performance.now();
+      p.due = ended + 3 * (ended - began);
     }
-    more ||= p.shown < p.raw.length;
+    more ||= p.shown < p.raw.length || p.shown !== p.drawn;
   }
   if (stick) toBottom(); else syncLatest();
   if (more) pace(); else pacedAt = 0;
@@ -1984,6 +1991,8 @@ const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "c
   "retry_end", "transport_fallback"]);
 
 function show(ev) {
+  // A live stream can change the log independently of the last journal snapshot.
+  if (!view.replaying && !["external", "hello", "idle", "flags", "suggestion"].includes(ev.type)) view.replayed = null;
   if (ev.type === "user") {
     if (ev.message_id && view.sending?.id === ev.message_id && view.sending.key === view.session) {
       view.sending.accepted = true;
@@ -2225,10 +2234,8 @@ function showEvent(ev) {
       break;
     case "external": {                                // another Freehand process works on this session
       if (view.replaying) break;
-      const top = log.scrollTop, stick = nearBottom();
-      drawHistory(ev.history, atWork(ev.state));
+      followHistory(ev.history, atWork(ev.state));
       setState(ev.state);
-      if (!stick) { view.stuck = false; log.scrollTop = top; syncLatest(); }   // where the person was reading
       // "send it once that turn is done": it is done, and the note would stay to say otherwise
       if (!ev.state.elsewhere && $("notice").textContent.includes("another Freehand window or terminal")) notice("");
       if (atWork(ev.state)) refreshChangedSoon();
@@ -2370,9 +2377,12 @@ function withLinks(node, text) {
 }
 
 function replay(history, busy, root) {
-  Object.assign(view, { replayRoot: root, replaying: true, retry: null, callNodes: new Set(), liveSummary: null,
-    text: null, tool: null, group: null, editing: null, workDescription: "", paced: new Set(),
-    userMessages: new Set(), sent: [], asked: null, clock: 0 });
+  if (root !== log) {
+    Object.assign(view, { retry: null, callNodes: new Set(), liveSummary: null, text: null, tool: null, group: null,
+      editing: null, workDescription: "", paced: new Set(), userMessages: new Set(), sent: [], asked: null, clock: 0 });
+  }
+  view.replayRoot = root;
+  view.replaying = true;
   const last = history.at(-1);
   const running = busy && last?.type === "tool" && !last.done;   // opened mid-turn: this command is still going
   try {
@@ -2403,6 +2413,7 @@ function earlierButton(cursor, previews) {
       const page = await api(`/api/sessions/${view.session}?history=recent&before=${encodeURIComponent(cursor)}`);
       if (!current()) return false;
       const fragment = olderFragment(page.history);
+      if (view.replayed) view.replayed = page.history.concat(view.replayed);
       if (page.older) fragment.prepend(earlierButton(page.older, previews.slice(0, page.history[0].n)));
       const anchor = button.nextElementSibling, top = anchor.getBoundingClientRect().top;
       button.replaceWith(fragment);
@@ -2452,7 +2463,54 @@ async function loadThrough(n, wanted = () => true) {
   return false;
 }
 
-function drawHistory(history, busy = false, older = null, previews = []) {
+// The watcher sends the whole journal, even when only the last command has finished. Keep the loaded page,
+// including its open disclosures, images and selection, as long as the events behind it still match.
+function appendHistory(history, busy) {
+  const previous = view.replayed;
+  if (!previous?.length) return false;
+  if (log.querySelector(".earlier")) {
+    const start = history.findIndex((ev) => ev.type === "user" && ev.n === previous[0].n);
+    if (start < 0) return false;
+    history = history.slice(start);
+  }
+  if (history.length < previous.length) return false;
+  const count = previous.length - (view.tool ? 1 : 0);
+  for (let i = 0; i < count; i++) {
+    if (JSON.stringify(previous[i]) !== JSON.stringify(history[i])) return false;
+  }
+  if (view.tool) {
+    const result = history[count];
+    if (result.type !== "tool" || result.name !== previous[count].name ||
+        JSON.stringify(result.args) !== JSON.stringify(view.tool.args)) return false;
+    if (!result.done && busy && history.length === previous.length) return true;
+    const open = view.tool.box.open;
+    endTool(view.tool, result);
+    view.tool.box.open ||= open;
+    view.tool = null;
+    view.workDescription = toolDescription(result.args) || view.workDescription;
+    if (result.at) view.clock = result.at * 1000;
+  }
+  replay(history.slice(previous.length), busy, log);
+  view.replayed = history;
+  if (busy) { ensureLive(); foldLive(); }
+  return true;
+}
+
+function followHistory(history, busy) {
+  const top = log.scrollTop, stick = nearBottom();
+  const position = readingPosition();
+  if (appendHistory(history, busy)) {
+    restoreReading(position);
+    syncLatest();
+    if (!$("findbar").hidden) findMatches(false);
+  } else {
+    drawHistory(history, busy, null, [], false);
+    if (!stick) { view.stuck = false; log.scrollTop = lastScrollTop = top; syncLatest(); }
+  }
+}
+
+function drawHistory(history, busy = false, older = null, previews = [], arriving = true) {
+  view.replayed = history;
   backlog.at = -1;
   clearTimeout(view.retryTimer);
   view.waiting = [];
@@ -2466,9 +2524,9 @@ function drawHistory(history, busy = false, older = null, previews = []) {
   if (busy) { ensureLive(); foldLive(); }             // opened while the model works
   if (busy) view.clock = Date.now();
   toBottom();
-  log.classList.add("arriving");
+  log.classList.toggle("arriving", arriving);
   clearTimeout(view.arriving);
-  view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
+  if (arriving) view.arriving = setTimeout(() => log.classList.remove("arriving"), 260);
   findAgain();
 }
 
@@ -3887,14 +3945,27 @@ function hint() {
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
 async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
-  if (cwd === undefined && view.opening) return view.opening;
+  // Another choice can arrive while a refresh waits. Asking about the old project before the last choice
+  // settles would make its answer stale and send the first message to the old project.
+  while (cwd === undefined && view.opening) await view.opening.catch(() => {});
   const req = (loadOverview.req = (loadOverview.req || 0) + 1);
-  const where = cwd === undefined ? view.cwd : cwd;
+  const where = (loadOverview.where = cwd === undefined ? view.cwd : cwd);
   const query = new URLSearchParams();
   if (where === null) query.set("no_project", "1");
   else if (where) query.set("cwd", where);
-  const data = await api("/api/state" + (String(query) ? `?${query}` : ""));
-  if (req !== loadOverview.req || !current()) return data;
+  const waiting = (loadOverview.waiting ||= new Map());
+  waiting.set(req, Date.now());
+  let data;
+  try {
+    data = await api("/api/state" + (String(query) ? `?${query}` : ""));
+  } finally {
+    waiting.delete(req);
+  }
+  // An answer is left out when a later one is already shown or the page has since asked about another folder, not
+  // because a later request was made: where an overview takes seconds, requests overlap, and waiting for the last
+  // of them kept a session off the sidebar long after an answer that listed it had arrived (#1083).
+  if (req < (loadOverview.shown || 0) || where !== loadOverview.where || !current()) return data;
+  loadOverview.shown = req;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
   const previousName = pickerName();
@@ -3924,6 +3995,15 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   if (view.sidebarDrawn !== sidebarSignature(data)) drawSessions();
   if (view.sidebar && refreshSidebar) loadSidebarPage();
   return data;
+}
+
+// What the sidebar's timer asks. An answer still on its way is waited for: asking again every three seconds of a
+// server that takes longer than that only gives it more to do. Half a minute on, the answer is taken not to be coming.
+// Each request is waited for by its own age: one that hangs must not hold the timer back once a later one is answered.
+function pollOverview() {
+  const now = Date.now();
+  for (const asked of (loadOverview.waiting || new Map()).values()) if (now - asked < 30000) return;
+  loadOverview(undefined, undefined, false).catch(() => {});
 }
 
 function sessionGroups(data) {
@@ -4259,7 +4339,7 @@ function drawSidebarPage(page) {
     const period = kind === "projects" ? "Recently active" : sidebarPeriod(item, today);
     if (period !== previous) list.append(el("div", "period", period));
     previous = period;
-    list.append(kind === "projects" ? projectHead(item, item.path === view.cwd, true)
+    list.append(kind === "projects" ? projectHead(item, item.path === place(), true)
       : sessionRow(item, when(item.updated)));
   }
   if (page.failed) {
@@ -4353,10 +4433,10 @@ function drawSessionLists() {
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
   drawConversationDot();
-  const shown = recent(projects, RECENT.projects, (p) => p.path === view.cwd);
+  const shown = recent(projects, RECENT.projects, (p) => p.path === place());
   for (const p of shown) {
     const open = !view.folded.has(p.path);
-    const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
+    const box = el("section", "proj" + (open ? " open" : "") + (p.path === place() ? " here" : ""));
     box.append(projectHead(p, open));
     if (open) appendSessions(box, p);
     list.append(box);
@@ -4583,10 +4663,13 @@ function welcome(still = false) {
     const where = el("button", "chip where");
     where.type = "button";
     where.setAttribute("aria-haspopup", "dialog");
-    where.title = view.cwd === null ? "Each conversation has its own local folder" : short(view.cwd);
+    const at = place();
+    where.title = at === null ? "Each conversation has its own local folder" : short(at);
     // no project is just a conversation, not a place to "work in"
-    if (view.cwd === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
-    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "raw", baseName(view.cwd)), icon("chev"));
+    if (at === null) where.append(icon("folder"), el("b", "", "Conversation"), icon("chev"));
+    else where.append(icon("folder"), el("span", "", "Work in"), el("b", "raw", baseName(at)), icon("chev"));
+    // chosen, and its sessions and state still on their way: the name is already its own, and shows it is coming
+    if (view.going) { where.classList.add("loading"); where.setAttribute("aria-busy", "true"); }
     where.addEventListener("click", () => pickProject(where));
     box.append(where);
   }
@@ -4632,7 +4715,7 @@ function pickProject(anchor) {
     shown = projects.filter((p) => !q || `${p.name} ${p.path || ""}`.toLowerCase().includes(q));
     list.replaceChildren();
     shown.forEach((p, i) => {
-      const current = p.path === view.cwd;
+      const current = p.path === place();
       const row = el("button", (current ? "current" : "") + (p.path === null ? " loose" : ""));
       row.type = "button";
       row.tabIndex = -1;
@@ -4649,7 +4732,7 @@ function pickProject(anchor) {
       list.append(row);
     });
     if (!shown.length) list.append(el("p", "empty", "No project matches"));
-    at = q ? (shown.length ? 0 : -1) : shown.findIndex((p) => p.path === view.cwd);
+    at = q ? (shown.length ? 0 : -1) : shown.findIndex((p) => p.path === place());
     mark();
   };
   const keys = (event) => {
@@ -4720,7 +4803,7 @@ function restoreImageURLs(images) {
     image.url ||= `data:${type};base64,${image.data}`;
   }
 }
-const draftKey = () => view.session || `new:${(view.folderTarget ? view.folderTarget.folder : view.cwd) || ""}`;
+const draftKey = () => view.session || `new:${place() || ""}`;
 let draftTimer = 0, draftReady = false;
 const draftsTouched = new Set(), imagesTouched = new Set(), filesTouched = new Set();
 const draftFields = [
@@ -4840,17 +4923,19 @@ function putInInput(text) {
 
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
-function clearSession(loading = false, folderTarget = null) {
+// *going*: the project being opened (openFolder). The draft before is kept where it was written, and from here the
+// page is on the project: the welcome names it, and its draft is the one brought.
+function clearSession(loading = false, going = null) {
   window.freehandSuggestions?.leave();
   if (!loading) keepDraft();
   view.opening = null;
-  view.folderTarget = folderTarget;
+  if (going) view.going = going;
   keep("freehand.lastSession", "");
   stopListening();
   hideCuaPreview();
   clearTimeout(view.retryTimer);
   Object.assign(view, { liveSummary: null, retry: null, callNodes: new Set(), session: null, stream: null,
-    text: null, tool: null, group: null, waiting: [],
+    replayed: null, text: null, tool: null, group: null, waiting: [],
                        userMessages: new Set(), sent: [], workDescription: "" });
   bringDraft();
   setWorking(false);
@@ -4954,7 +5039,6 @@ async function openSession(id, carry = false, focus = true) {
       bringDraft();
     }
   }
-  view.folderTarget = null;
   markSeen(id);
   keep("freehand.lastSession", id);
   if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
@@ -5074,9 +5158,9 @@ async function createSession() {
 async function ensureSession(outgoing = null) {
   if (view.session) return Boolean(view.stream && !view.reconnecting && !sessionReady);
   const start = sessionLoad;
-  if (view.opening) await view.opening;
+  // the project just chosen, not the one before it; if it does not open the message is given back, not sent there
+  if (view.opening && !(await view.opening.then(() => true, () => false))) return false;
   if (start !== sessionLoad || view.session) return false;
-  if (view.folderTarget) throw new Error("That folder could not be opened. Choose a project before sending.");
   const id = await createSession();
   if (!id || start !== sessionLoad) return false;
   const opening = openSession(id, outgoing || true), load = sessionLoad;
@@ -5588,6 +5672,16 @@ function waitingNode(entry) {
   return node;
 }
 
+// A message on its way to a conversation that is not made yet, shown with the messages that wait. It is not in a
+// queue of the service's, so there is nothing to take back.
+function startingNode(text, files, images) {
+  const node = el("div", "note queued starting");
+  const preview = text.split("\n")[0] || [...files, ...images].map((file) => file.name).join(", ") || "Attached files";
+  node.append(el("span", "queue-preview", preview), el("span", "shimmer", "Starting the conversation…"));
+  node.setAttribute("role", "status");
+  return node;
+}
+
 function syncWaiting(state) {
   if (state && !Array.isArray(state.queued_messages) && !Array.isArray(state.queued)) return;
   const entries = state?.queued_messages || (state?.queued || []).map((text) => ({ text }));
@@ -5658,15 +5752,30 @@ async function send(mode = "steer") {
       if (files.length) filesTouched.add(key);
       saveDrafts();
       drawSessions();
+      const back = key.startsWith("new:") ? () => openFolder(key.slice(4) || null) : () => guard(openSession)(key);
+      toast("Message not sent. It is kept as a draft where you wrote it.", ["Go back", back]);
     }
   };
+  // The first message of a new conversation waits for its project to load and for the conversation to be made. The
+  // input is empty by then and the page is still the welcome, so on a slow service nothing showed it was on its way.
+  const starting = view.session ? null : startingNode(text, files, images);
+  const started = () => {
+    if (!starting) return;
+    const i = view.waiting.indexOf(starting);
+    if (i !== -1) view.waiting.splice(i, 1);
+    starting.remove();
+    syncOutbox();
+  };
+  if (starting) { view.waiting.push(starting); syncOutbox(); }
   input.value = "";
   view.images = [];
   view.files = [];
   drawThumbs();
   grow();
   try {
-    if (!(await ensureSession(outgoing)) || view.session !== outgoing.key) { giveBack(); return; }
+    const made = await ensureSession(outgoing);
+    started();
+    if (!made || view.session !== outgoing.key) { giveBack(); return; }
     // The model selected before the first send only takes effect once the session exists.
     const load = sessionLoad, budget = imageBudget();
     for (const [i, image] of images.entries()) {
@@ -5708,6 +5817,7 @@ async function send(mode = "steer") {
     notice(err.message);
     if (/freehand login/.test(err.message)) connect("chatgpt");
   } finally {
+    started();
     view.sending = false;
   }
 }
@@ -8002,25 +8112,59 @@ $("title").addEventListener("click", () => {
   title.addEventListener("blur", () => finish(true), { once: true });
 });
 
-// A project chosen takes a moment to load (its sessions, its state). A message sent meanwhile waits for it and goes
-// there (ensureSession), and the conversation it opens is left open; what is typed meanwhile stays in the input.
-// Before, the message went to the project before, and the page went back to the new one's start, empty.
+// A project chosen takes a moment to load (its sessions, its state), and seconds when the service is busy. The page is
+// on it from the click (place): the welcome names it and the input holds its draft, so what is typed meanwhile is its
+// draft too. Nothing is written into the input when the answer comes: that used to put back what had been typed, in
+// the middle of a word being composed with an input method, which then entered it a second time.
+// A message sent meanwhile waits for the project and goes there (ensureSession), and the conversation it opens is
+// left open.
+let folderLoad = 0;
 const openFolder = guard(async (folder) => {
   if (folder !== view.cwd) view.nextWorktree = null;
-  clearSession(false, { folder });
-  const load = sessionLoad, current = () => load === sessionLoad;
-  const loading = view.opening = loadOverview(folder, current);
-  try {
-    const data = await loading;
-    if (!current() || data !== view.overview) return;
-    view.folderTarget = null;
-  } catch (error) {
-    if (current()) throw error;
+  const load = ++folderLoad;
+  clearSession(false, { cwd: folder });
+  const key = draftKey(), brought = input.value;
+  const loading = view.opening = loadOverview(folder);
+  let failed = null;
+  try { await loading; } catch (error) { failed = error; }
+  if (view.opening === loading) view.opening = null;
+  if (load !== folderLoad) {                          // another project was chosen since
+    if (failed) throw failed;
     return;
-  } finally { if (view.opening === loading) view.opening = null; }
-  if (desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next time
-  if (!view.session) log.replaceChildren(welcome());
+  }
+  view.going = null;
+  if (!failed && desktop && desktop.rememberFolder) desktop.rememberFolder(view.cwd);   // where the app starts next
+  // a message sent meanwhile is the page, unless the project did not open: the page is back where it was
+  if (!view.session && (failed || !view.sending)) arrive(key, brought, !failed);
+  if (failed) throw failed;
 });
+
+// The project chosen has answered, and the page is still its welcome. Nearly always it is the place the page already
+// shows: the welcome is drawn again with what the service says of it, and the input is not touched.
+// It is another place when the project did not open (the page is back where it was) or when the service spells its
+// path otherwise (a link). An input left as it was takes the draft of that place. One typed in stays as it is, for
+// it is what is being written, and the draft that was brought is its project's as before.
+function arrive(key, brought, opened) {
+  const here = draftKey();
+  if (here !== key && (view.sending || input.value === brought)) bringDraft();
+  else if (here !== key) {
+    if (brought) drafts[key] = brought; else delete drafts[key];
+    draftsTouched.add(key);
+    if (!opened && hasDraft(here)) {
+      // The one time the input is written: a draft was here already, and comes back after what was typed. A word
+      // being composed is ended first, or the input method enters it again.
+      if (document.activeElement === input) { input.blur(); input.focus(); }
+      const typed = input.value;
+      bringDraft();
+      putInInput(typed);
+    }
+    keepDraft();
+  }
+  log.replaceChildren(welcome(true));
+  toBottom();
+  setState(null);
+  if (view.cwd && view.overview?.trust === true) api("/api/warm-snapshot", { cwd: view.cwd }).catch(() => {});
+}
 const newConversation = () => {
   $("app").classList.remove("nav");
   drawSideButtons();
@@ -8174,7 +8318,7 @@ function findTextRanges(query, scope) {
   }
   return ranges;
 }
-async function findMatches() {
+async function findMatches(reveal = true) {
   const q = $("findtext").value;
   $("findwork").hidden = true;
   finder.ranges = [];
@@ -8194,9 +8338,9 @@ async function findMatches() {
     if (!finder.includeWork && !finder.ranges.length) $("findwork").hidden = !findTextRanges(q, "work").length;
   }
   finder.at = finder.ranges.length ? Math.min(Math.max(finder.at, 0), finder.ranges.length - 1) : -1;
-  showMatch();
+  showMatch(reveal);
 }
-function showMatch() {
+function showMatch(reveal = true) {
   const marks = window.CSS && CSS.highlights;
   const here = finder.ranges[finder.at];
   if (marks) {
@@ -8205,7 +8349,7 @@ function showMatch() {
   }
   $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`
     : "No matches";
-  if (!here) return;
+  if (!here || !reveal) return;
   for (let n = here.startContainer.parentElement; n && n !== log; n = n.parentElement) {
     if (n.tagName === "DETAILS" && !n.open) n.open = true;
   }
@@ -8363,7 +8507,7 @@ window.addEventListener("hashchange", () => {
     if (!working && Date.now() - last < 20000) return;
     last = Date.now();
     // Poll the overview, not every page the user has already scrolled through.
-    loadOverview(undefined, undefined, false).catch(() => {});
+    pollOverview();
   }, 3000);
 })();
 

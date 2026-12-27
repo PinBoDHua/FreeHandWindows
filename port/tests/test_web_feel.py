@@ -265,27 +265,33 @@ def test_a_reply_flows_in_at_a_pace_a_person_can_read(page, tmp_path):
     assert page.eval(f"{reply}.textContent.includes('THE END') && !view.paced.size")
 
 
-def test_fast_displays_batch_markdown_paints_without_slowing_text(page):
+def test_fast_displays_draw_streaming_text_every_frame_without_slowing_it(page):
+    # A draw that costs little is made on every frame, even at 120 Hz; what a costly draw may not do is fill the
+    # frames one after another (tests/web_pacer.js, on a clock of its own). The text still flows at the same pace
+    # and never ends halfway through a character.
     page.call("Emulation.setEmulatedMedia", MOTION)
     pacing = page.eval("""(() => {
       const node = log.appendChild(el('div'));
       const request = window.requestAnimationFrame;
-      let paints = 0, broken = false;
+      const realNow = performance.now.bind(performance);
+      let now = 0, paints = 0, broken = false;
+      performance.now = () => now;
       window.requestAnimationFrame = () => 1;
       const reply = paced(node, (text) => { paints++; broken ||= !text.isWellFormed(); }, () => {});
       try {
         feed(reply, '🪴'.repeat(1400));
-        for (let frame = 1; frame <= 120; frame++) paceFrame(frame * 1000 / 120);
+        for (let frame = 1; frame <= 120; frame++) { now = frame * 1000 / 120; paceFrame(now); }
         return { paints, broken, shown: reply.shown };
       } finally {
+        performance.now = realNow;
         window.requestAnimationFrame = request;
         view.paced.delete(reply);
         pacer = pacedAt = 0;
         node.remove();
       }
     })()""")
-    assert 20 <= pacing["paints"] <= 32
-    assert 850 <= pacing["shown"] <= 950
+    assert pacing["paints"] == 120
+    assert 850 <= pacing["shown"] <= 1000
     assert not pacing["broken"]
 
 
@@ -389,3 +395,59 @@ def test_incremental_markdown_matches_the_full_parse_at_every_cut(page):
     fresh = page.eval(f"(() => {{ const other = el('div'); renderMarkdown(other, {json.dumps(source)});"
                       " return other.innerHTML; })()")
     assert page.eval("node.innerHTML") == fresh
+
+
+def test_external_progress_keeps_the_open_work_and_reading_position(page, tmp_path):
+    session(page, tmp_path)
+    page.call("Emulation.setEmulatedMedia", MOTION)
+    page.eval(f"window.past = {json.dumps(timeline.history(6))}")
+    page.eval("""
+      window.command = {type: 'tool', name: 'bash', args: {command: 'ls', description: 'List files'}, done: false};
+      past.push({type: 'user', n: 6, text: 'Check the files'}, command);
+      window.update = (history, elsewhere = true) =>
+        show({type: 'external', history, state: {...view.state, elsewhere}});
+      drawHistory(past.slice(6), true, '2:100', [{text: 'First'}, {text: 'Second'}]);
+    """)
+    page.wait_for("!log.classList.contains('arriving')")
+    page.eval("""
+      window.row = log.querySelector('.you');
+      window.detail = log.querySelector('.step');
+      log.querySelector('.turn').open = detail.open = true;
+      log.scrollTop = 300;
+    """)
+    page.wait_for("!view.stuck")
+    page.eval("""
+      window.y = row.getBoundingClientRect().top;
+      past = [...past.slice(0, -1), {...command, done: true, ok: true, output: 'notes.txt'}];
+      update(past);
+    """)
+    assert page.eval("row.isConnected && detail.isConnected && detail.open && detail.closest('.turn').open")
+    assert page.eval("detail.querySelector('.tool-output').textContent") == 'notes.txt'
+    assert page.eval("!view.stuck && Math.abs(row.getBoundingClientRect().top - y) < 1")
+    assert page.eval("!!log.querySelector('.earlier') && !log.classList.contains('arriving')")
+    page.eval("toBottom(); past.push({type: 'assistant', text: 'Found the notes.'}); update(past); update(past)")
+    assert page.eval("view.stuck && fromBottom() < 2 && log.querySelectorAll('.step').length === 1")
+    assert page.eval("log.querySelectorAll(':scope > .say').length === 5 && !log.classList.contains('arriving')")
+    page.eval("update([...past, {type: 'turn_end', status: 'done'}], false)")
+    assert page.eval("row.isConnected && !log.querySelector('.turn.live')")
+    assert page.eval("log.lastElementChild.matches('.say.final')")
+    # A rewrite is not an append: replace stale content, but do not play the session opening animation.
+    page.eval("update([{type: 'user', n: 0, text: 'Replacement'}], false)")
+    assert page.eval("!row.isConnected && log.innerText.includes('Replacement') && !log.classList.contains('arriving')")
+
+
+def test_watched_journal_append_does_not_jump_back_to_the_first_search_match(page):
+    sid = timeline.long_session(40)
+    page.eval(f'openSession("{sid}")')
+    page.eval("$('findtext').value = 'Answer'; openFind()")
+    page.wait_for("finder.ranges.length === 40")
+    page.eval("stepMatch(19); window.found = log.querySelector('[data-n=\"19\"]')")
+    page.wait_for("!view.stuck && !log.querySelector('.earlier')")
+    top = page.eval("found.getBoundingClientRect().top")
+    with (sessions.sessions_dir() / sid / 'log' / 'journal.jsonl').open('a', encoding='utf-8') as journal:
+        journal.write(json.dumps(dict(kind='user', text='New question', ts=1700000400)) + '\n')
+        journal.write(json.dumps(dict(kind='assistant', text='Answer 40', ts=1700000405)) + '\n')
+    page.wait_for("finder.ranges.length === 41")
+    assert page.eval("found.isConnected && finder.at === 19 && !view.stuck")
+    assert abs(page.eval("found.getBoundingClientRect().top") - top) < 2
+
