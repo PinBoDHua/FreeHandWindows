@@ -182,6 +182,73 @@ def _listed(d, title, asked):
     (d / "messages.json").write_text(json.dumps([{"items": 0, "commit": None, "text": title, "time": asked}]))
 
 
+def test_sidebar_skips_unrelated_histories_and_reuses_unchanged_summaries(tmp_path, monkeypatch):
+    hub = server.Hub(tmp_path)
+    batch = session.create(tmp_path, interactive=False)
+    other = session.create(tmp_path, interactive=True)
+    loose = session.create(None, interactive=True)
+    for d in (batch, other, loose):
+        (d / "messages.json").write_text('[{"time": 1}]')
+        (d / "transcript.json").write_text('[{"role":"user","content":"first words"}]')
+
+    reads = []
+    original = session.host.read_text_retry
+
+    def track(path, *args, **kwargs):
+        if path.is_relative_to(session.sessions_dir()):
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(session.host, "read_text_retry", track)
+    query = {"kind": "conversations"}
+    assert hub.sidebar(query)["rows"][0]["title"] == "first words"
+    assert not any(p.parent in (batch, other) and p.name != "session.json" for p in reads)
+    hub.overview(None)
+    assert not any(batch in p.parents and p.name != "session.json" for p in reads)
+    assert reads.count(loose / "transcript.json") == 1
+    reads.clear()
+    assert hub.sidebar({**query, "q": "FIRST"})["matches"] == 1
+    assert len(hub.search("words")) == 2
+    assert hub.projects(None)[0]["count"] == 1
+    assert not reads
+    # Usage and Activity still have to show the batch run and full metadata.
+    assert {s["id"] for s in hub.listed_sessions() if "meta" in s} == {batch.name, other.name, loose.name}
+    reads.clear()
+
+    # Edits from the terminal or a different server must be visible without explicit invalidation.
+    (loose / "transcript.json").write_text('[{"role":"user","content":"new"}]')
+    assert hub.sidebar(query)["rows"][0]["title"] == "new"
+    session.set_title(loose, "renamed")
+    (loose / "messages.json").write_text('[{"time": 25}]')
+    state = loose / ".state"
+    state.mkdir(exist_ok=True)
+    (state / "meta.json").write_text('{"turn": 6}')
+    row = hub.sidebar(query)["rows"][0]
+    assert (row["title"], row["asked"], row["calls"]) == ("renamed", 25, 6)
+    assert not any(other in p.parents for p in reads)
+    (loose / "session.json").unlink()
+    assert hub.sidebar(query)["total"] == 0
+
+
+def test_sidebar_assembles_only_visible_rows(tmp_path, monkeypatch):
+    hub = server.Hub(tmp_path)
+    for i in range(3):
+        _listed(session.create(tmp_path, interactive=True), f"talk {i}", i + 1)
+    monkeypatch.setattr(server, "MAX_LISTED", 1)
+    rendered = []
+    row = hub.row
+
+    def render(s):
+        rendered.append(s["title"])
+        return row(s)
+
+    monkeypatch.setattr(hub, "row", render)
+    assert hub.sidebar({"kind": "projects"})["rows"][0]["count"] == 3
+    assert not rendered
+    page = hub.sidebar({"kind": "sessions", "path": str(tmp_path), "offset": "1"})
+    assert page["total"] == 3 and rendered == ["talk 1"]
+
+
 def test_sessions_are_pinned_and_archived_and_the_sidebar_lists_every_project(tmp_path, isolated_home):
     client = Client(tmp_path / "home")
     try:
@@ -244,13 +311,13 @@ def test_overview_only_builds_sidebar_rows_for_requested_sessions(tmp_path, monk
     found = [{"id": f"{label}-{i}", "cwd": folder, "interactive": True, "project": project,
               "asked": i, "updated": i, "pinned": i == 0, "archived": i == count}
              for label, project in [("project", folder), ("loose", None)] for i in range(count, -1, -1)]
-    monkeypatch.setattr(hub, "listed_sessions", lambda: found)
+    monkeypatch.setattr(hub, "listed_sessions", lambda include=None: found)
     built = []
     original = hub.row
 
-    def row(record):
+    def row(record, names=None):
         built.append(record["id"])
-        return original(record)
+        return original(record, names)
 
     monkeypatch.setattr(hub, "row", row)
     first = hub.overview(tmp_path)
@@ -270,14 +337,15 @@ def test_sidebar_search_reads_saved_sessions_once(tmp_path, monkeypatch):
     try:
         d = session.create(client.hub.cwd, interactive=True)
         _listed(d, "Project notes", 1000.0)
-        original = session.all_sessions
+        hub = client.hub
+        original = hub.listed_sessions
         reads = []
 
-        def all_sessions():
+        def listed_sessions(include=None):
             reads.append(True)
-            return original()
+            return original(include)
 
-        monkeypatch.setattr(session, "all_sessions", all_sessions)
+        monkeypatch.setattr(hub, "listed_sessions", listed_sessions)
         status, found = client.request("/api/search?q=notes")
         assert status == 200
         assert [r["id"] for r in found["hits"]] == [d.name]

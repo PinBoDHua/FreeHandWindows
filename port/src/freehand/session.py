@@ -18,7 +18,7 @@ import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator
+from typing import Any, BinaryIO, Callable, Iterator
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, host, imagefiles, providers
@@ -249,9 +249,8 @@ def sync_connection(data: dict[str, Any]) -> None:
 
 
 def synced_efforts() -> dict[str, dict[str, str]]:
-    """The levels a catalog sync stored. Reading them parses all of models.json, megabytes once the catalog is
-    synced: who asks about many models reads them once and hands them to model_efforts."""
-    return modelmetadata.clean_efforts(models_cache().get("efforts"))
+    """The levels a catalog sync stored, validated once per version of the catalog."""
+    return models_cache().get("efforts", {})
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -610,8 +609,7 @@ def discovery_target(cfg: dict[str, Any], submitted_key: str | None = None) -> t
     return base, submitted_key or providers.request_key(str(env or "")), False
 
 
-@lru_cache(maxsize=8)
-def _models_cache_at(path: Path, _version: tuple[int, ...]) -> dict[str, Any]:
+def _read_models(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(host.read_text_retry(path))
         return data if isinstance(data, dict) else {}
@@ -619,14 +617,25 @@ def _models_cache_at(path: Path, _version: tuple[int, ...]) -> dict[str, Any]:
         return {}
 
 
+_models_lock = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _models_at(path: Path, stamp: tuple[int, ...]) -> dict[str, Any]:
+    data = _read_models(path)
+    if "efforts" in data:
+        data["efforts"] = modelmetadata.clean_efforts(data["efforts"])
+    return data
+
+
 def models_cache() -> dict[str, Any]:
-    """The cached model metadata, parsed once per version of models.json (sidebar polls read it repeatedly)."""
+    """Read-only snapshot. Writers read their own copy under the settings lock, never editing this one."""
     path = auth.home() / "models.json"
-    try:
-        version = _file_version(path)
-    except OSError:
-        return {}
-    return _clone_json(_models_cache_at(path, version))
+    # Creation, history and the live greeting all need the same multi-megabyte catalog. Serialize cache
+    # misses too: a sidebar refresh can be reading it at the same time as a new conversation.
+    with _models_lock:
+        stamp = _stamp(path)
+        return _models_at(path, stamp) if stamp is not None else {}
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
@@ -646,7 +655,7 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             for m in data.get("data") or [] if isinstance(m, dict)
         ]
     with _settings_lock():
-        previous = models_cache()
+        previous = _read_models(auth.home() / "models.json")
         known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
         for m in models:
             if not m.get("slug"):
@@ -728,7 +737,7 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
     if not updates:
         return 0
     with _settings_lock():
-        cache = models_cache()
+        cache = _read_models(auth.home() / "models.json")
         known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
         for slug, entry in updates.items():
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
@@ -927,13 +936,20 @@ def project_path(info: dict[str, Any]) -> str | None:
     return info.get("project", info.get("cwd"))
 
 
-def info(d: Path) -> dict[str, Any]:
+def _header(d: Path) -> dict[str, Any]:
     try:
         data, updated = _session_record(d / "session.json")
     except (FileNotFoundError, ValueError):
         return {}
-    if not isinstance(data, dict):
-        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def info(d: Path, *, include: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
+    data = _header(d)
+    return _details(d, data) if data and (not include or include(data)) else {}
+
+
+def _details(d: Path, data: dict[str, Any]) -> dict[str, Any]:
     try:
         meta, modified = _session_record(d / ".state" / "meta.json")
         if isinstance(meta, dict) and meta:
@@ -942,6 +958,11 @@ def info(d: Path) -> dict[str, Any]:
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
+    if not meta:
+        try:
+            _, updated = _session_record(d / "session.json")
+        except (FileNotFoundError, ValueError, PermissionError):
+            updated = 0.0
     data["turns"] = meta.get("turn", 0)
     data["updated"] = updated
     # when the person last sent a message: what lists are ordered by, so a session does not move while it works
@@ -1228,6 +1249,69 @@ def _session_records() -> list[dict[str, Any]]:
         return []
     with entries:
         return [info(Path(entry.path)) for entry in entries if entry.is_dir()]
+
+
+def _stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    # A rename can replace a file even within one tick of the filesystem clock.
+    return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class _SidebarEntry:
+    def __init__(self, d: Path, stamp: tuple[int, ...]) -> None:
+        self.stamp = stamp
+        self.header = _header(d)
+        self.files: tuple[Any, ...] = ()
+        self.summary: dict[str, Any] = {}
+
+    def read(self, d: Path) -> dict[str, Any]:
+        files = (_stamp(d / ".state" / "meta.json"), _stamp(d / "messages.json"),
+                 None if self.header.get("title") else _stamp(d / "transcript.json"))
+        if files != self.files:
+            summary = _details(d, self.header.copy())
+            summary.pop("meta")       # the sidebar needs the turn count, not the full run metadata
+            self.summary, self.files = summary, files
+        return self.summary
+
+
+class SidebarIndex:
+    """Per server. Check files even on a hit: another window, the CLI or trash can change them outside the hub."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[Path, _SidebarEntry] = {}
+
+    def read(self, include: Callable[[dict[str, Any]], bool]) -> list[dict[str, Any]]:
+        root = sessions_dir()
+        found = []
+        with self._lock:              # share cold reads without holding the hub's controller lock
+            entries = {}
+            if not root.is_dir():
+                self._entries.clear()
+                return []
+            with os.scandir(root) as dirs:
+                paths = [Path(item.path) for item in dirs if item.is_dir()]
+            for d in paths:
+                stamp = _stamp(d / "session.json")
+                if not stamp:
+                    continue
+                entry = self._entries.get(d)
+                if not entry or entry.stamp != stamp:
+                    entry = _SidebarEntry(d, stamp)
+                entries[d] = entry
+                if not include(entry.header):
+                    continue
+                try:
+                    s = entry.read(d)
+                except FileNotFoundError:        # moved to trash during this scan
+                    continue
+                if s.get("turns") or s.get("has_messages"):
+                    found.append(s)
+            self._entries = entries
+        return found
 
 
 def matching_sessions(prefix: str) -> list[Path]:

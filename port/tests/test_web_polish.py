@@ -180,7 +180,8 @@ def test_notice_and_toast_styles_stay_off_the_composer_and_sized_to_words():
 
 
 def test_a_failed_turn_is_read_in_plain_text_beside_a_red_mark_and_retried_with_a_button(page):
-    page.eval("drawHistory([]); show({type:'user', n:0, text:'Check this'}); show({type:'turn_end', status:'error',"
+    page.eval("drawHistory([]); show({type:'user', n:0, text:'Check this'}); "
+              "show({type:'turn_end', turn:1, status:'error',"
               " summary:'The model service refused the request. See https://status.example.com/now for more.'})")
     page.wait_for("Boolean(log.querySelector('.receipt.err .again'))")
     look = page.eval("""(() => {
@@ -199,6 +200,27 @@ def test_a_failed_turn_is_read_in_plain_text_beside_a_red_mark_and_retried_with_
               " status:'interrupted', summary:'Stopped by you.'})")
     assert page.eval("[...log.querySelectorAll('.receipt')].map(r => [r.className.trim(), r.children.length])") \
         == [["receipt", 0]]
+
+
+def test_a_failed_turn_is_tinted_as_the_retry_before_it_was_and_offers_to_try_again_in_chinese(page):
+    page.eval("drawHistory([]); show({type:'user', n:0, text:'Check this'}); show({type:'turn_end', status:'error',"
+              " turn:0, summary:'No answer from the service, still after retrying for 6s.'})")
+    page.wait_for("Boolean(log.querySelector('.receipt.err .again'))")
+    look = page.eval("""(() => {
+      const box = log.querySelector('.receipt.err'), style = getComputedStyle(box);
+      return {bar: style.borderLeftWidth, fill: style.backgroundColor, page: getComputedStyle(document.body)
+        .backgroundColor, round: parseFloat(style.borderTopLeftRadius), size: parseFloat(style.fontSize),
+        words: getComputedStyle(box.querySelector('.said')).color, ink: getComputedStyle($('input')).color};
+    })()""")
+    assert look["bar"] == "0px" and look["fill"] != look["page"] and look["round"] >= 8, look
+    assert look["words"] == look["ink"] and look["size"] >= 13, look
+    # the button is the interface's; what the service or the program said about the failure is left as it came
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("log.querySelector('.receipt.err .again').textContent === '重试'")
+    assert page.eval("log.querySelector('.receipt.err .again').title") == "从上次保存的进度继续"
+    assert page.eval("log.querySelector('.receipt.err .said').textContent") \
+        == "No answer from the service, still after retrying for 6s."
+    page.eval("freehandLanguage('en')")
 
 
 def test_the_send_button_steps_back_while_there_is_nothing_to_send(page):
@@ -352,6 +374,60 @@ def test_a_right_click_on_a_session_or_a_project_opens_its_menu(page):
     assert page.eval("document.querySelector('#project-list .row') !== null")   # not folded by the same click
 
 
+def test_rename_project_from_menu_and_keyboard_keeps_the_open_conversation(page, tmp_path):
+    d = session.create(tmp_path.resolve(), interactive=True)
+    (d / "messages.json").write_text('[{"time": 1}]')
+    page.eval(f"openSession('{d.name}')")
+    page.wait_for("Boolean(view.state)")
+    head = "#project-list .proj-head"
+    right_click(page, head)
+    buttons = "[...document.querySelectorAll('.pop button')]"
+    assert "Rename…" in page.eval(f"{buttons}.map(b => b.textContent)")
+    page.eval("drawSessions()")  # the regular sidebar refresh can also occur while the menu is open
+    page.eval(f"{buttons}.find(b => b.textContent === 'Rename…').click()")
+    page.call("Input.insertText", {"text": "Settings"})
+    page.eval("loadOverview()")
+    assert page.eval("document.activeElement.value") == "Settings"
+    ui.key(page, "Enter")
+    page.wait_for("$('crumb').textContent === 'Settings'")
+    page.eval("flagSession(view.session, 'pinned', true)")
+    page.eval("search(true)")
+    page.call("Input.insertText", {"text": "settings"})
+    page.wait_for("view.found?.q === 'settings'")
+    page.eval("freehandLanguage('zh')")  # user labels aren't interface strings
+    assert page.eval("document.querySelector('#session-search .row:not(.project) .meta').textContent") == "Settings"
+    page.eval("search(false); freehandLanguage('zh')")
+    assert page.eval("document.querySelector('#pinned-list .meta').textContent") == "Settings"
+    assert page.eval("$('crumb').textContent") == "Settings"
+    assert page.eval("$('crumb').title") == str(tmp_path.resolve())
+    assert page.eval(f"document.querySelector('{head} .name').textContent") == "Settings"
+    for finish in ("Escape", "Enter"):
+        page.eval(f"document.querySelector('{head}').focus()")
+        ui.key(page, "F2")
+        assert page.eval("document.activeElement.value") == "Settings"
+        page.eval("document.activeElement.value = ''")
+        ui.key(page, finish)
+    page.wait_for(f"$('crumb').textContent === {json.dumps(tmp_path.name)}")
+    assert page.eval("view.session") == d.name
+
+
+def test_enter_activates_a_project_row_in_the_sidebar_and_all_projects(page):
+    page.eval("document.querySelector('#project-list .proj-head').focus()")
+    ui.key(page, "Enter")
+    assert page.eval("document.querySelector('#project-list .proj:not(.open)') !== null")
+    ui.key(page, "Enter")
+    assert page.eval("document.querySelector('#project-list .proj.open') !== null")
+
+    page.eval("browseSidebar('projects')")
+    page.wait_for("Boolean(document.querySelector('#history-list .proj-head'))")
+    page.eval("document.querySelector('#history-list .proj-head').focus()")
+    ui.key(page, "F2")
+    assert page.eval("document.activeElement.matches('#history-list .proj-head input')")
+    ui.key(page, "Escape")
+    ui.key(page, "Enter")
+    assert page.eval("view.sidebar.kind") == "sessions"
+
+
 def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     page.eval("view.overview.ready = true")             # with a model to talk to, Settings opens on General
     ui.click(page, "#settings")
@@ -380,6 +456,12 @@ def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     # About has the version, and the sidebar no longer does
     page.eval("document.querySelector('#dialog nav button[data-tab=\"about\"]').click()")
     page.wait_for("document.querySelector('#dialog .about-hero')?.textContent.startsWith('Freehand ')")
+    link = "document.querySelector('#dialog .pane .card').querySelector('a')"
+    assert page.eval(f"{link}.href") == "https://github.com/microsoft/FreeHand/blob/main/docs/config.md"
+    assert page.eval(f"{link}.target === '_blank' && {link}.relList.contains('noreferrer')")
+    assert page.eval(f"{link}.textContent") == "Configuration reference"
+    page.eval("freehandLanguage('zh')")
+    assert page.eval(f"{link}.textContent") == "配置参考文档"
     assert page.eval("$('about').textContent") == ""
     page.eval("document.querySelector('#dialog .settings-close').click()")
     assert not page.eval("dialog.open")
@@ -820,7 +902,7 @@ def test_a_newcomer_adds_a_service_by_picking_it_and_pasting_its_key(page, monke
     assert auth.Store().api_keys()["OPENAI_API_KEY"] == "sk-fixture-only"
     page.wait_for("document.querySelector('#dialog .models-hero .status').textContent.endsWith('Ready')")
     rows = page.eval("[...document.querySelectorAll('#dialog .conn-sub .what b')].map(b => b.textContent)")
-    assert rows == ["API key", "Model", "Connection check", "Model list", "Thinking"]
+    assert rows == ["API key", "Model", "Connection check", "Models in the picker", "Thinking"]
     assert page.eval("[...document.querySelectorAll('#dialog .conn-links button')].map(b => b.textContent)") \
         == ["Advanced settings"]
 
@@ -1028,3 +1110,40 @@ def test_a_list_that_goes_on_past_its_edge_fades_there_instead_of_ending_on_half
     page.wait_for("!$('popup').classList.contains('more-down')")
     assert edges("$('popup')") == [False, False, False]
     page.eval("setInput('')")
+
+
+def test_a_narrow_settings_window_stacks_what_does_not_fit_side_by_side(page, monkeypatch):
+    monkeypatch.setattr("freehand.ui._fetch_models", lambda cfg: [])
+    from freehand import connections
+    from freehand.runtime import auth, providers
+    auth.Store().set_api_key("OPENROUTER_API_KEY", "sk-x")
+    chat = {"provider": providers.CHAT}
+    connections.mutate({"operation": "save", "name": "OpenRouter", "default": True, "config": {**chat,
+        "api_base": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY", "model": "a/b"}})
+    connections.mutate({"operation": "save", "name": "Gateway", "config": {**chat,
+        "api_base": "https://gateway.example/v1", "api_key_env": "GATEWAY_API_KEY", "model": "gpt-6.1-sol"}})
+    page.set_viewport(820, 800)
+    page.eval("void openSettings('account')")
+    page.wait_for("[...document.querySelectorAll('#dialog .model-conn b')].some(b => b.textContent === 'Gateway')")
+    line = page.eval("""(() => {
+      const row = [...document.querySelectorAll('#dialog .model-conn')]
+        .find(c => c.querySelector('b').textContent === 'Gateway');
+      const model = row.querySelector('.svc-detail'), state = row.querySelector('.state');
+      const cut = (n) => n.scrollWidth > n.clientWidth;
+      return {said: [model.textContent, state.textContent, row.querySelector('button').textContent],
+        cut: [cut(model), cut(state)], dot: getComputedStyle(state, '::before').content,
+        below: state.getBoundingClientRect().top >= model.getBoundingClientRect().bottom - 1};
+    })()""")
+    assert line["said"] == ["GPT-6.1 Sol", "Needs an API key", "Make default"]
+    # the model is not cut to a letter to keep its state and the button on one line: the state goes below it,
+    # without the dot that set the two apart
+    assert line["cut"] == [False, False] and line["below"] and line["dot"] == "none"
+    page.eval("void openSettings('usage')")
+    page.wait_for("document.querySelectorAll('#dialog .usage-stat').length === 4")
+    figures = page.eval("""[...document.querySelectorAll('#dialog .usage-stat')].map(box => {
+      const r = box.getBoundingClientRect();
+      return [Math.round(r.top), [...box.children].every(n => n.scrollWidth <= n.clientWidth + 1)];
+    })""")
+    # four figures in two rows of two, each label whole
+    assert len({top for top, _ in figures}) == 2 and figures[0][0] == figures[1][0] and all(ok for _, ok in figures)
+

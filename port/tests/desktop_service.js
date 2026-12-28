@@ -100,7 +100,11 @@ function harness(first, platform = "darwin") {
         BrowserWindow: FakeWindow,
         screen: { getAllDisplays: () => h.displays },
         ipcMain: { on() {}, handle(name, handler) { h.handlers[name] = handler; } },
-        Menu: { buildFromTemplate: (items) => ({ items, popup: (options) => { h.popup = options; } }),
+        Menu: { buildFromTemplate: (items) => ({ items, popup: (options) => {
+          if (options.callback) { h.popup = options; return; }
+          assert.equal(options.window, h.window);
+          h.menu = Array.from(items, item => item.role ? [item.role, item.enabled !== false] : item.type);
+        } }),
           setApplicationMenu(menu) { h.menuBuilds++; h.menu = menu; }, getApplicationMenu: () => h.menu },
       };
       if (name === "node:fs") return {
@@ -257,6 +261,31 @@ async function check() {
   }
 
   {
+    const h = harness({ url: NEW });
+    await h.launch();
+    const rightClick = (isEditable, selectionText, flags) => {
+      h.menu = null;
+      const editFlags = { canUndo: false, canRedo: false, canCut: false, canCopy: false,
+        canPaste: false, canSelectAll: false, ...flags };
+      h.window.webContents.emit("context-menu", {}, { isEditable, selectionText, editFlags });
+      return h.menu;
+    };
+    assert.deepEqual(rightClick(true, "", { canPaste: true }), [
+      ["undo", false], ["redo", false], "separator", ["cut", false], ["copy", false],
+      ["paste", true], "separator", ["selectAll", false],
+    ]);
+    const selected = { canUndo: true, canCut: true, canCopy: true, canSelectAll: true };
+    assert.deepEqual(rightClick(true, "draft", selected), [
+      ["undo", true], ["redo", false], "separator", ["cut", true], ["copy", true],
+      ["paste", false], "separator", ["selectAll", true],
+    ]);
+    assert.deepEqual(rightClick(false, "reply", { canCopy: true }), [["copy", true]]);
+    assert.equal(rightClick(false, "reply", {}), null);
+    assert.equal(rightClick(false, "", { canCopy: true }), null);
+  }
+
+
+  {
     const h = harness({ url: OLD, stale: false });
     await h.launch();
     h.backupGate = deferred(); h.diskGate = deferred();
@@ -276,7 +305,7 @@ async function check() {
     const h = harness({ url: NEW, stale: false }, "win32");
     h.buildMenu();
     await h.launch();
-    assert.equal(h.windowOptions.autoHideMenuBar, true);
+    assert.equal(h.windowOptions.titleBarStyle, "hidden");   // the page draws its own top edge; no title or menu bar
     const event = { sender: h.window.webContents, senderFrame: { url: NEW } };
     const showMenu = h.handlers["show-app-menu"], setMenuLanguage = h.handlers["set-menu-language"];
     const untrusted = { ...event, senderFrame: { url: "https://example.test" } };
@@ -285,7 +314,7 @@ async function check() {
     assert.equal(showMenu(event, NaN, 40), undefined);
     assert.equal(h.menu.items.map((item) => item.label).join(","), "文件,编辑,视图,窗口,帮助");
     for (const group of h.menu.items) for (const item of group.submenu) {
-      if (item.type !== "separator") assert.match(item.label, /[\p{Script=Han}]|^Git$/u);
+      if (item.type !== "separator" && item.visible !== false) assert.match(item.label, /[\p{Script=Han}]|^Git$/u);
     }
     assert.equal(h.menu.items[1].submenu.find((item) => item.role === "copy").label, "复制");
     assert.equal(h.menu.items[3].submenu.map((item) => item.role).join(","), "minimize,zoom,close");

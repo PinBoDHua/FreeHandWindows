@@ -146,13 +146,17 @@ def visible_texts(d: Path) -> Iterator[str]:
     yield from entries
 
 
+def journal_kind(raw: bytes) -> bytes | None:
+    """Skip huge records without decoding them when their kind is written up front."""
+    m = _KIND_JOURNAL.match(raw) or _KIND_FIRST.match(raw)
+    return m.group(1) if m else None
+
+
 def asked_count(d: Path) -> int:
     """How many messages the person sent as turns, without rebuilding the timeline."""
     count = 0
     for raw in _journal_lines(d):
-        # Skip huge tool/reply records without parsing them when their kind is written up front.
-        m = _KIND_JOURNAL.match(raw) or _KIND_FIRST.match(raw)
-        if m and m.group(1) not in (b"user", b"rewind"):
+        if journal_kind(raw) not in (None, b"user", b"rewind"):
             continue
         try:
             ev = json.loads(raw.decode("utf-8"))
@@ -267,7 +271,7 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
             else:
-                pending = {"kind": str(ev.get("tool")), "args": args, "result": None}
+                pending = {"kind": str(ev.get("tool")), "args": args, "result": None, "called": ev.get("ts")}
         elif kind == "tool_result":
             if pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
@@ -291,8 +295,10 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "rewind", "users": ev.get("users")}
         elif kind == "refusal":
             yield {"kind": "refusal", "details": ev.get("details")}
+        elif kind == "turn_resume":
+            yield {"kind": kind, "ts": ev.get("ts")}
         elif kind == "turn_end":
-            yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
+            yield {"kind": kind, "turn": ev.get("turn"), "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in (

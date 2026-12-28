@@ -6,5 +6,21 @@
     "desktop/build/icon.ico": "1fbb9d32ebfe51b6fbc6a4ffa4845156b781b14a7933693ea432ccc33b50fc1a"
   },
   "size": 1024,
-  "mac_tile": 824
+  "mac_tile": 824,
+  "disk_image": {
+    "sha256": {
+      "src/freehand/web/welcome-tagline.svg": "c9817d91c14e350cc5fec464070c04b11dab7419dab89358ca04914e2dd0a11e",
+      "desktop/build/dmg-background.tiff": "c65607a8cfce53bc2fafd816d150e7ec11d291c41d3c5704c63bdb558648a1ba"
+    },
+    "window": [
+      640,
+      440
+    ],
+    "slogan": {
+      "left": 126,
+      "top": 48,
+      "width": 388,
+      "height": 54
+    }
+  }
 }

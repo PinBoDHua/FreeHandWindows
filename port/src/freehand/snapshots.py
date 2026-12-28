@@ -7,7 +7,8 @@ checkpoints (snapshots.json), so a second session in a folder adds what changed,
 In a git repository the private one borrows the project's object store (objects/info/alternates): files the project
 has committed are already there and are not stored again. Nothing is ever written
 to the project's own repository, index or branches. Files the project's .gitignore excludes are not snapshotted (and
-so not restored). Sessions from before this keep their own <session>/snapshots.git.
+so not restored); a checkpoint lists them, so that undo does not take one for a new file once the rules change.
+Sessions from before this keep their own <session>/snapshots.git.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, BinaryIO, Iterator
 
 from freehand import gitpaths, safepath, session
@@ -43,6 +44,7 @@ MAX_FILE_BYTES = 1024 * 1024
 ALWAYS_LEFT_OUT = ["node_modules/", ".venv/", "venv/", "__pycache__/", "*.pyc", ".mypy_cache/", ".pytest_cache/",
                    ".ruff_cache/", ".tox/", ".DS_Store"]
 GIT_OPTIONS = ("-c", "core.quotePath=false", "-c", "core.autocrlf=false")   # paths as they are: 说明.md, not "\350…"
+LEFT_OUT = "left out: "                          # the last line of a checkpoint's message, before a JSON list of paths
 IDENTITY = ["-c", "user.name=freehand", "-c", "user.email=freehand@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -199,6 +201,7 @@ class Snapshots:
         self._permanent_disabled = False
         self._worker = threading.local()
         self._consecutive_timeouts = 0
+        self._left_out_at: dict[str, set[str]] = {}
         self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
         self._replacement: dict[str, Any] = {}
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
@@ -309,10 +312,10 @@ class Snapshots:
         # replace while another process reads the file on Windows.
         write_json(self.index, entries)
 
-    def _commit(self, message: str) -> str:
-        return self._capture(message)
+    def _commit(self, message: str, list_left_out: bool = False) -> str:
+        return self._capture(message, list_left_out=list_left_out)
 
-    def _capture(self, message: str | None = None, *, warm: bool = False) -> str:
+    def _capture(self, message: str | None = None, *, warm: bool = False, list_left_out: bool = False) -> str:
         """Stage in the private index. Only turn starts need a unique commit, even for identical files."""
         with self._locked():
             self._check_expired()
@@ -330,6 +333,8 @@ class Snapshots:
             if not warm and (self.git_dir / "warm-index").is_file():
                 pending = self._reuse_index()
             skip, files = self._skipped_paths(warm, pending)
+            if message is not None and list_left_out:
+                message += f"\n\n{LEFT_OUT}{json.dumps(self._ignored() + skip)}"
             # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
             # off). It is skipped only until it has a commit, so the restore check still sees it then.
             if (message is not None and initial and not warm and pending is None and host.IS_WINDOWS
@@ -347,6 +352,26 @@ class Snapshots:
     def _stage(self, *, warm: bool = False) -> None:
         """Stage the working folder in the private index without making a commit."""
         self._capture(None, warm=warm)
+
+    def _ignored(self) -> list[str]:
+        """The ignored files, and as "name/" the folders ignored as a whole. Unlike `ls-files --directory`, this does
+        not name a folder that only happens to hold nothing but ignored files: a turn may add others there."""
+        rows = self._git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching",
+                         "--ignore-submodules=all").split("\0")
+        return [row[3:] for row in rows if row.startswith("!! ")]
+
+    def _left_out(self, commit: str) -> set[str]:
+        """What was there at checkpoint *commit* but not saved in it; empty for a checkpoint from before this list."""
+        if commit not in self._left_out_at:
+            last = self._git("show", "-s", "--format=%B", commit).strip().rpartition("\n")[2]
+            self._left_out_at[commit] = set(json.loads(last[len(LEFT_OUT):]) if last.startswith(LEFT_OUT) else [])
+        return self._left_out_at[commit]
+
+    def _was_left_out(self, commit: str, path: str) -> bool:
+        """Whether *path*, absent from checkpoint *commit*, may be older than it. The rules that ignored it can change
+        during the turn (an edited .gitignore, another branch); it then looks like a file the turn added."""
+        left_out = self._left_out(commit)
+        return path in left_out or any(f"{folder}/" in left_out for folder in PurePosixPath(path).parents)
 
     def _reuse_index(self) -> str | None:
         # Git add refreshes edited files itself. Only newly ignored or oversized files must leave the index.
@@ -560,7 +585,7 @@ class Snapshots:
         gate = getattr(self._worker, "gate", None)
         try:
             with self._locked():
-                commit = self._commit(f"before: {label[:200]}")
+                commit = self._commit(f"before: {label[:200]}", list_left_out=True)
                 entries = self.entries()
                 # Do not race a cancelled turn into the undo history. Never take this lock during the file scan.
                 with gate.lock if gate else contextlib.nullcontext():
@@ -683,7 +708,7 @@ class Snapshots:
             how, source = "restore", now
             for entry in reversed(entries):
                 before, after = trees[entry["commit"]].get(path), trees[entry["end"]].get(path)
-                if before == after:
+                if before == after or before is None and self._was_left_out(entry["commit"], path):
                     continue
                 if result == after:
                     result, source = before, entry["commit"]
@@ -779,8 +804,9 @@ class Snapshots:
 
     def changes_since(self, commit: str, now: str | None = None) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,
-        D deleted since the checkpoint."""
-        return self._changes(commit, now or self._capture())
+        D deleted since the checkpoint. A file the checkpoint left out is not one that was added."""
+        return [(status, path) for status, path in self._changes(commit, now or self._capture())
+                if status != "A" or not self._was_left_out(commit, path)]
 
     def _changes(self, commit: str, now: str) -> list[tuple[str, str]]:
         return self._pairs(self._git("diff", "--name-status", "--no-renames", "-z", commit, now))
@@ -953,7 +979,10 @@ class Snapshots:
                 raise SnapshotError("The selected files changed. Review the latest changes and try again.")
             if self.overwritten == (commit, paths) and self._tree(now, paths) != self._replacement:
                 raise StalePreview()
-            done = self._restore(commit, [c for c in self._changes(commit, now) if c[1] in wanted])
+            # A file the checkpoint left out is not one this turn added: changing .gitignore must not delete it.
+            changes = [(status, path) for status, path in self._changes(commit, now)
+                       if path in wanted and (status != "A" or not self._was_left_out(commit, path))]
+            done = self._restore(commit, changes)
             if done:
                 self._keep_tree(now)
             return now, done

@@ -22,7 +22,7 @@ class Turn:
         self.gate: Any = None
 
     @contextmanager
-    def __call__(self, at: int, entry: dict[str, Any]) -> Iterator[None]:
+    def __call__(self, at: int, entry: dict[str, Any] | None) -> Iterator[None]:
         owner = self.owner
         agent, snaps = owner.agent, owner.snaps
         lock = owner.lock
@@ -39,16 +39,21 @@ class Turn:
         def save_messages(records: list[dict[str, Any]]) -> None:
             session.save_messages(directory, records)
 
-        record = {"id": entry["message_id"], "pictures": entry.get("pictures", []), "items": at,
-                  "commit": None, "text": self.text[:4000], "time": time.time()}
-        with lock:
-            records = read_messages()
-            slot = len(records)
-            save_messages(records + [record])
+        record = (None if entry is None else
+                  {"id": entry["message_id"], "pictures": entry.get("pictures", []), "items": at,
+                   "commit": None, "text": self.text[:4000], "time": time.time()})
+        slot = -1
+        if record is not None:
+            with lock:
+                records = read_messages()
+                slot = len(records)
+                save_messages(records + [record])
         label = (self.text.strip().splitlines() or [""])[0][:80]
         state: dict[str, Any] = {}
 
         def save_commit(commit: str) -> None:
+            if record is None:              # a retried call is a file boundary, not a new rewindable message
+                return
             records = read_messages()
             # Never write a late checkpoint's commit onto a later message at the same place.
             if slot < len(records) and records[slot].get("id") == record["id"] \

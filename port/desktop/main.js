@@ -22,7 +22,7 @@ const INSTALL = process.platform === "win32"
   ? "powershell -ExecutionPolicy Bypass -File .\\install.ps1"
   : "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
 let win = null;
-let unseenTurns = 0;
+let unseenTurns = 0, taskbarArt;
 let serviceBin = null, restarting = null, serviceStale = false;
 let recoveryPending = false, quittingForUpdate = false;
 let recoveryScope = "", unassignedBackup = false;
@@ -248,14 +248,34 @@ async function pickFolder() {
   return picked.filePaths[0];
 }
 
+// The window's own top edge. macOS: no title bar, the window's buttons sit in the sidebar. Windows: no title bar and
+// no menu bar (its shortcuts still work), only the three window buttons over the page's top strip: the system's light
+// title bar and a white menu bar sat on a dark page. Linux keeps what its desktop draws.
+// The buttons have no background of their own, so the page shows behind them, dimmed with it under a dialog; a
+// colour of theirs stayed a bright block in the corner.
+const TITLE_BAR_HEIGHT = 32, TITLE_BAR_CLEAR = "#00000000";
+function titleBarColors(dark) {
+  return { color: TITLE_BAR_CLEAR, symbolColor: dark ? "#ededef" : "#18181b" };
+}
+function windowChrome(platform, dark) {
+  if (platform === "darwin") return { titleBarStyle: "hiddenInset" };
+  if (platform !== "win32") return {};
+  return { titleBarStyle: "hidden", titleBarOverlay: { ...titleBarColors(dark), height: TITLE_BAR_HEIGHT } };
+}
+
 function buildMenu({ shortcuts = {}, menuLanguage } = readState()) {
   const mac = process.platform === "darwin";
+  const menuText = (en, zh) => chineseMenu ? zh : en;
   chineseMenu = process.platform === "win32" && menuLanguage !== "en";
   const accelerator = (name, fallback) => (shortcuts?.[name] || fallback).replace("Mod", "CmdOrCtrl");
   const native = (role, label) => chineseMenu ? { role, label } : { role };
   const rule = { type: "separator" };
   const settings = { label: menuText("Settings…", "设置…"), accelerator: accelerator("settings", "Mod+,"),
     click: () => tell("settings") };
+  // Electron's zoomIn answers to Ctrl+Plus, which a keyboard types as Ctrl+Shift+=: zooming out worked and zooming in
+  // did not. Ctrl+= zooms in as it does in a browser, and so do the number pad's keys.
+  const zoomKeys = mac ? [] : [["zoomIn", "CmdOrCtrl+="], ["zoomIn", "CmdOrCtrl+numadd"],
+    ["zoomOut", "CmdOrCtrl+numsub"]].map(([role, accelerator]) => ({ role, accelerator, visible: false }));
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(mac ? [{ role: "appMenu", submenu: [{ role: "about" }, { type: "separator" }, settings,
                                              { type: "separator" }, { role: "hide" }, { role: "hideOthers" },
@@ -285,7 +305,7 @@ function buildMenu({ shortcuts = {}, menuLanguage } = readState()) {
       rule, { label: menuText("Toggle Sidebar", "显示或隐藏侧边栏"), accelerator: accelerator("sidebar", "Mod+B"),
         click: () => tell("sidebar") },
       rule, native("reload", "重新加载"), native("toggleDevTools", "开发者工具"),
-      rule, native("resetZoom", "重置缩放"), native("zoomIn", "放大"), native("zoomOut", "缩小"),
+      rule, native("resetZoom", "重置缩放"), native("zoomIn", "放大"), native("zoomOut", "缩小"), ...zoomKeys,
       rule, native("togglefullscreen", "切换全屏"),
     ] },
     chineseMenu ? { label: "窗口", submenu: [native("minimize", "最小化"), native("zoom", "最大化或还原"),
@@ -326,9 +346,7 @@ function createWindow(url) {
     // resized, the window is the colour of the system's appearance
     minHeight: 480, show: false, title: "Freehand", icon: ICON,
     backgroundColor: nativeTheme?.shouldUseDarkColors ? "#0f0f11" : "#ffffff",
-    // on macOS the page draws its own top edge and the window's buttons sit in the sidebar
-    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
-    ...(process.platform === "win32" ? { autoHideMenuBar: true } : {}),
+    ...windowChrome(process.platform, nativeTheme?.shouldUseDarkColors),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
                       sandbox: true },
   });
@@ -354,9 +372,24 @@ function createWindow(url) {
   });
   win.on("focus", () => {
     notices.clear();
-    unseenTurns = 0;
     if (app.dock) app.dock.setBadge("");
-    win.flashFrame(false);
+    else if (process.platform === "win32") {
+      if (unseenTurns) win.setIcon(ICON);
+    } else win.flashFrame(false);
+    unseenTurns = 0;
+  });
+  win.webContents.on("context-menu", (_, { isEditable, selectionText, editFlags }) => {
+    if (isEditable) {
+      Menu.buildFromTemplate([
+        { role: "undo", enabled: editFlags.canUndo }, { role: "redo", enabled: editFlags.canRedo },
+        { type: "separator" },
+        { role: "cut", enabled: editFlags.canCut }, { role: "copy", enabled: editFlags.canCopy },
+        { role: "paste", enabled: editFlags.canPaste },
+        { type: "separator" }, { role: "selectAll", enabled: editFlags.canSelectAll },
+      ]).popup({ window: win });
+    } else if (selectionText && editFlags.canCopy) {
+      Menu.buildFromTemplate([{ role: "copy" }]).popup({ window: win });
+    }
   });
   // The window shows Freehand's own page and nothing else: links the model writes open in the browser.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
@@ -493,7 +526,18 @@ ipcMain.on("notice-pointer", (event, over) => notices.pointer(event.sender, over
 ipcMain.on("attention", (event) => {                 // a turn ended while the person was looking elsewhere
   if (!trusted(event) || !win || win.isFocused()) return;
   unseenTurns += 1;
-  if (app.dock) app.dock.setBadge(String(unseenTurns)); else win.flashFrame(true);
+  if (app.dock) app.dock.setBadge(String(unseenTurns));
+  else if (process.platform === "win32") {
+    // Windows fixes native overlays at the lower right. Compose the window icon for an upper-right count.
+    taskbarArt ??= nativeImage.createFromPath(ICON).resize({ width: 128 }).toDataURL();
+    win.webContents.send("taskbar-badge", unseenTurns, taskbarArt);
+  } else win.flashFrame(true);
+});
+ipcMain.on("taskbar-badge", (event, count, png) => {
+  // Drawing in the renderer takes a round trip. A focus change or another turn can supersede it.
+  if (process.platform !== "win32" || !trusted(event) || !win || win.isFocused() || !unseenTurns) return;
+  if (count !== unseenTurns || typeof png !== "string" || !png.startsWith("data:image/png;base64,")) return;
+  win.setIcon(nativeImage.createFromDataURL(png));
 });
 
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
@@ -730,6 +774,13 @@ async function checkUpdates(force = false) {
 ipcMain.handle("check-updates", (event) => {
   if (!trusted(event)) throw new Error("Untrusted window");
   return checkUpdates(true);          // the page's button is a person asking now
+});
+
+// The page's theme can differ from the system's: the window's buttons on Windows are drawn in the page's ink.
+ipcMain.on("title-bar", (event, symbolColor) => {
+  if (!trusted(event) || process.platform !== "win32" || typeof symbolColor !== "string"
+    || !/^#[0-9a-f]{6}$/i.test(symbolColor)) return;
+  win.setTitleBarOverlay({ color: TITLE_BAR_CLEAR, symbolColor, height: TITLE_BAR_HEIGHT });
 });
 
 ipcMain.handle("set-shortcuts", (event, keys) => {

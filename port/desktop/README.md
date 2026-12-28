@@ -85,7 +85,8 @@ npm run app        # desktop/dist/mac-arm64/Freehand.app (or the unpacked app fo
 frameworks can load without a Developer ID team. Do not distribute this build as a signed release.
 A reply that finishes while the app is in the background is announced by Freehand's own card in the top right
 corner (`notice.js`, `notice.html`), not a system notification: macOS delivers none to a build without an Apple
-team signature. A click on the card opens its session.
+team signature. A click on the card opens its session. These cards are on by default. Turn them off under
+**Settings → General → Notifications → When a reply is ready** without disabling the Dock or taskbar count.
 
 ## Build installers
 
@@ -107,11 +108,18 @@ npm run bundle:cli      # desktop/runtime/freehand/freehand.exe
 npm run dist -- --win   # desktop/dist/Freehand-<version>-x64.exe and -portable.exe
 ```
 
-`build/icon.png` is the logo's square icon, edge to edge, for Linux; `build/icon.ico` is the same icon at
-16–256 px for the Windows executable and installer. `build/icon-mac.png` is the same icon at 824 of 1024 pixels
-with a soft shadow, the margin every macOS icon has: without it the Dock's icon looks larger than its neighbours.
-All are generated from `src/freehand/web/favicon.svg`; regenerate them from the repository root with
-`uv run --no-project desktop/scripts/render-icons.py`.
+The macOS disk image opens as a window with the slogan above `Freehand.app` and the `Applications` link. The slogan
+is the background picture, `build/dmg-background.tiff`, and Finder gives the window the picture's size. The picture
+is a dot file in the volume, so `dmg.contents` also gives it a place below the window: a Finder that shows hidden
+files would otherwise lay it out beside the application. The volume has no icon of its own for the same reason.
+The two icons sit high enough to stay in view when Finder adds its tab, path and status bars to the window.
+
+`build/icon.png` is the logo's square icon, edge to edge, for Linux and Windows; `build/icon.ico` is the same
+icon at 16–256 px for the Windows executable and installer. `build/icon-mac.png` is the same
+icon at 824 of 1024 pixels with a soft shadow, the margin every macOS icon has: without it the Dock's icon looks
+larger than its neighbours. They are generated from `src/freehand/web/favicon.svg`, and the disk image's background
+from the welcome page's lettering, `src/freehand/web/welcome-tagline.svg`;
+regenerate them from the repository root with `uv run --no-project desktop/scripts/render-icons.py`.
 
 For signed distribution, supply your Developer ID and notarization credentials and run the explicit release
 workflow described below. Locally built installers default to the preview channel and manual macOS updates;
@@ -126,8 +134,8 @@ merely building an installer does not establish a working public update feed.
 - `lastFolder()` and `rememberFolder(folder)`: read and save the selected project, with `null` for **No project**.
 - `onCommand(listener)`: the application menu. File has New Session (`⌘N`), Open Folder… (`⌘O`) and Go Anywhere
   (`⌘K`, the same switcher as the page); Settings… (`⌘,`) is in the app menu on macOS and in File elsewhere.
-- `attention()`: called when a turn ends while the window is not in front; the Dock icon gets a dot (the taskbar
-  entry flashes on Windows and Linux) until the window is looked at again.
+- `attention()`: when a turn ends in the background, the macOS Dock and Windows taskbar show a count on the app
+  icon (up to `99+` on Windows). On Linux the taskbar entry flashes. Returning to the window clears the reminder.
 
 On macOS the window has no title bar: its buttons sit over the sidebar and the top edge of the page drags the
 window. The window's size and place are remembered. Links open in the default browser; the window never navigates

@@ -50,9 +50,10 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads
   a file after it changes; closing a tab does not delete the file. At most twelve previews are kept in page memory.
 - Text previews accept UTF-8 or UTF-16 with a byte order mark up to 2 MB. Image file previews are limited to 4 MB.
-  Unsupported documents, binary data, unreadable files and oversized files show an explanation.
-  Use the existing native-open/download actions instead.
-  The API retains the session working-directory, session-directory and temporary-directory boundaries.
+  Unsupported documents, binary data, unreadable files and oversized files show an explanation. Use native open or
+  download instead. Preview, download and opening in an app are limited to the working directory, its registered Git
+  worktrees, the session directory and temporary directories. For direct absolute links to other local files, the
+  menu offers only **Show in Finder** / **Show in folder** and **Copy path**.
 - Each fenced code block has independent wrap and copy controls. Wrapping does not alter what is copied or sent.
   Copy feedback appears on the clicked control, including message copy buttons.
 

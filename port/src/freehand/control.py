@@ -23,7 +23,7 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, questions, session, turns, ui
 from freehand.runtime import host
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.runtime.compaction import estimate as estimate_tokens
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -253,8 +253,11 @@ def _history_events(entries: Iterable[dict[str, Any]], *, asked: int = 0) -> lis
             out.append({"type": "interrupt", "at": e.get("ts")})
         elif k == "refusal":
             out.append({"type": "turn_end", "status": "stopped_refusal", "summary": ""})
+        elif k == "turn_resume":
+            out.append({"type": k, "at": e.get("ts")})
         elif k == "turn_end":
-            out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
+            out.append({"type": k, "status": e["status"], "summary": e["summary"], "at": e.get("ts"),
+                        "turn": e.get("turn")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
         elif k in ("bash", "apply_patch", "view_image", "request_user_input"):
@@ -270,6 +273,9 @@ def _history_events(entries: Iterable[dict[str, Any]], *, asked: int = 0) -> lis
                                      else f"exit {r.get('exit_code')} · {took}"))
             elif k == "request_user_input" and r:
                 entry["status"], entry["output"] = questions.receipt(r["result"])
+                entry["answers"] = questions.answered(r["result"])
+                entry["request"] = questions.pending_id(r["result"])
+                entry["asked_at"] = e.get("called")          # the wait for an answer is not the model's work
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -691,14 +697,16 @@ class Controller:
             if self.tail:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
+            event: dict[str, Any] = {"type": "tool_end", "name": data["name"]}
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
             elif data["name"] == "request_user_input":
+                event["answers"] = questions.answered(output)
+                event["request"] = questions.pending_id(output)
                 status, output = questions.receipt(output)
                 ok = bool(status)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok,
-                       "status": status, "stats": self.stats()})
-        elif kind == "compaction_start":
+            self.emit({**event, "output": clip(output), "ok": ok, "status": status, "stats": self.stats()})
+        elif kind in ("compaction_start", "turn_resume"):
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
@@ -770,21 +778,27 @@ class Controller:
                 return self._message_id
             return next((e["id"] for e in self.waiting if e["text"] == text and e["mode"] == "steer"), None)
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
+    def send(self, text: str | Resume, images: list[tuple[str, bytes]] | None = None, mode: str = "steer",
              message_id: str = "") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
-        text = text.strip()
-        if not text and not images:
-            raise ControlError("The message is empty.")
-        text = text or "(see the image)"
-        message_id = message_id or uuid.uuid4().hex
+        if isinstance(text, str):
+            text = text.strip()
+            if not text and not images:
+                raise ControlError("The message is empty.")
+            text = text or "(see the image)"
+            message_id = message_id or uuid.uuid4().hex
         with self.lock:
             if self.closed or not self.dir.is_dir():
                 raise ControlError("This session is closed.")
-            if self.busy:
+            if isinstance(text, Resume):
+                self.idle()  # A second click must never be queued as user input.
+                self.agent.sync()
+                if not self.agent.can_resume(text.turn):
+                    raise ControlError("This failed request is no longer current.")
+            elif self.busy:
                 if self._message_id == message_id or any(e["id"] == message_id for e in self.waiting):
                     raise ControlError("This message is already pending.")
                 parts = [image_part(data) for _, data in images or []]
@@ -845,6 +859,7 @@ class Controller:
                         self.waiting.remove(removed)
                         self._pending_images.pop(removed["id"], None)
                     self.queued.remove(text)
+                    self.questions.reopen(text)             # an answer goes back to its question, not to the input
                     self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
                                "state": self.state()})
                     return
@@ -855,6 +870,7 @@ class Controller:
             if text not in self.queued or not self.agent.unqueue(text):
                 raise ControlError("The model has read it already.")
             removed = self.forget_waiting(text, "steer", latest=True)
+            self.questions.reopen(text)
             self.emit({"type": "unqueued", "text": text, "queue_id": removed["id"] if removed else None,
                        "state": self.state()})
 
@@ -872,11 +888,11 @@ class Controller:
         """How many messages the person sent as turns, without rebuilding the timeline."""
         return export.asked_count(self.dir)
 
-    def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+    def work(self, text: str | Resume, images: list[tuple[str, bytes]]) -> None:
         finished = False
         try:
             self._followup = False
-            message: str | None = text
+            message: str | Resume | None = text
             while message:
                 if not self.turn(message, images):
                     break
@@ -983,8 +999,9 @@ class Controller:
                 return str(exc)
         return None
 
-    def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
-        asked = text
+    def turn(self, text: str | Resume, images: list[tuple[str, bytes]]) -> bool:
+        resuming = isinstance(text, Resume)
+        asked = text if isinstance(text, str) else "Try again"
 
         def accepted(entry: dict[str, Any]) -> None:
             self.mcp_refresh = None
@@ -1001,7 +1018,7 @@ class Controller:
                 return self.mcp_refresh + "\n\n" + text
             return text
 
-        turn = turns.Turn(self, asked, accepted)
+        turn = turns.Turn(self, asked, None if resuming else accepted)
         parts = [p for _, data in images if (p := image_part(data))]
         t0 = time.time()
         kept: dict[str, Any] | None = None
@@ -1022,12 +1039,13 @@ class Controller:
                 self.agent.save_transcript()
                 self.agent.save_meta()
 
+        status = ""
+
         def unsent() -> dict[str, Any]:
-            if turn.started:
+            if turn.started or resuming:
                 return {}
             return {"not_sent": [asked], "give_back": [asked],
                     "returned_images": [returned_image(name, data) for name, data in images]}
-
         try:
             status, summary = self.agent.submit(text, parts, clear_cancel=False, on_cancel=stopped, on_accept=turn,
                                                 prepare=prepare)
@@ -1045,9 +1063,12 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             self._final_event = {"type": "turn_end", "status": "error", "summary": repr(exc), **unsent()}
             return False
+        finally:
+            self.questions.finish_turn(status in ("replied", "done"))
         elapsed_s = round(time.time() - t0, 1)
         warning = self.snaps.disabled if turn.gate is not None and turn.gate.expired else None
-        event = {"type": "turn_end", "status": status, "summary": summary if status != "replied" else "",
+        event = {"type": "turn_end", "status": status, "turn": self.agent.meta["turn"],
+                 "summary": summary if status != "replied" else "",
                  "elapsed_s": elapsed_s, "snapshot_warning": warning}
         if status == "error":
             self._final_event = event
@@ -1321,6 +1342,7 @@ class Controller:
                 self.agent.cut_items(cut)
                 self.agent.save_transcript()
                 self.questions.clear()
+                self.agent.meta.update(status="idle", finish_summary=None)
                 self.agent.journal("rewind", users=n)
                 self.agent.save_meta()
                 self.mine()

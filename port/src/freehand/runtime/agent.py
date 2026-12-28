@@ -43,7 +43,7 @@ import urllib.request
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 try:
     import fcntl
@@ -762,6 +762,11 @@ def network_error(exc: BaseException) -> bool:
 
 class Cancelled(Exception):
     """The person stopped the turn (Agent.cancel from another thread)."""
+
+
+class Resume(NamedTuple):
+    """Retry this failed model call, not a new message from the person."""
+    turn: int
 
 
 class SessionBusy(RuntimeError):
@@ -2124,37 +2129,58 @@ class Agent:
         self.journal("user", text=text, **fields)
         return fields
 
-    def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
+    def can_resume(self, turn: int) -> bool:
+        return bool(self.items) and self.meta.get("status") == "error" and self.meta["turn"] == turn
+
+    def submit(self, text: str | Resume, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None,
-               on_accept: Callable[[int, dict[str, Any]], Any] | None = None,
+               on_accept: Callable[[int, dict[str, Any] | None], Any] | None = None,
                prepare: Callable[[], str] | None = None, *, interactive: bool = True) -> tuple[str, str]:
-        """Run one turn. A stop calls *on_cancel* (default: interrupted) under the session lock."""
+        """Run one turn or resume a failed call. A stop calls *on_cancel* (interrupted) under the session lock."""
         with self._session_lock(), contextlib.ExitStack() as turn:
+            started = False
             try:
                 self.sync()                 # A stop before the turn starts must save the latest session state.
                 if clear_cancel:
                     self.reset_cancel()
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
-                if prepare:
-                    text = prepare()
-                    self._check_cancel()
-                at = len(self.items)
-                entry = self._user_entry(text, images or [])
-                self.flush_notes()
-                self._append_user(text, images)
+                # Another process may have advanced the session since the button was clicked.
+                if isinstance(text, Resume) and not self.can_resume(text.turn):
+                    raise ValueError("This failed request is no longer current.")
+                accepted: tuple[int, dict[str, Any]] | None = None
+                if isinstance(text, Resume):
+                    self.flush_notes()
+                    self.journal("turn_resume")
+                    self.observe("turn_resume")
+                    accepted = (len(self.items), None)
+                else:
+                    if prepare:
+                        text = prepare()
+                        self._check_cancel()
+                    at = len(self.items)
+                    entry = self._user_entry(text, images or [])
+                    self.flush_notes()
+                    self._append_user(text, images)
+                    accepted = (at, entry)
                 self.meta["status"] = "running"
                 self.save_transcript(appended=True)
                 if self.edited_pending:
                     self.save_meta()
-                if on_accept:
-                    turn.enter_context(on_accept(at, entry))
+                started = True
+                if on_accept and accepted is not None:
+                    turn.enter_context(on_accept(*accepted))
                 status, summary = self.run_turn(interactive=interactive)
                 if status == "done":  # A headless follow-up still replies within a resumable session.
                     status = "replied"
             except (Cancelled, KeyboardInterrupt):
                 (on_cancel or self.interrupted)()
                 raise
+            except Exception as exc:
+                if not started:  # A stale resume or failed setup must not overwrite the previous turn's outcome.
+                    raise
+                # A live error alone disappears on reload. Never persist arbitrary SDK diagnostics in history.
+                status, summary = "error", f"The turn failed unexpectedly ({type(exc).__name__})."
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
